@@ -8,8 +8,8 @@ from sqlalchemy import delete, func, select
 
 from app.core.config.settings_cache import get_settings_cache
 from app.core.utils.time import utcnow
+from app.db.dialect_sql import cursor_rowcount, same_table_subquery
 from app.db.dialect_sql import dialect_name as db_dialect_name
-from app.db.dialect_sql import same_table_subquery
 from app.db.models import AccountUsageRollupState, AdditionalUsageHistory, RequestLog, UsageHistory
 from app.db.session import get_background_session, sqlite_writer_section
 from app.modules.accounts.usage_rollup import FOLD_LAG
@@ -149,7 +149,7 @@ async def _prune_request_logs(cutoff: datetime, *, now: datetime) -> int:
                 )
                 result = await session.execute(delete(RequestLog).where(RequestLog.id.in_(batch_ids)))
                 await session.commit()
-        deleted = int(result.rowcount or 0)
+        deleted = cursor_rowcount(result)
         total += deleted
         if deleted < BATCH_SIZE:
             return total
@@ -240,7 +240,7 @@ async def _batched_prune(model, *, cutoff_condition, protected_stmt) -> int:
                 )
                 result = await session.execute(delete(model).where(model.id.in_(batch_ids)))
                 await session.commit()
-        deleted = int(result.rowcount or 0)
+        deleted = cursor_rowcount(result)
         total += deleted
         if deleted < BATCH_SIZE:
             return total

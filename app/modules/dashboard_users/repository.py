@@ -20,7 +20,14 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased, selectinload
 
 from app.core.auth.dashboard_access import PRESET_ROLE_IDS, PresetRoleSlug
-from app.db.dialect_sql import conditional_count, delete_returning, dialect_name, is_mysql, update_returning
+from app.db.dialect_sql import (
+    conditional_count,
+    cursor_rowcount,
+    delete_returning,
+    dialect_name,
+    is_mysql,
+    update_returning,
+)
 from app.db.models import (
     ApiKey,
     ApiKeyDeactivatedReason,
@@ -453,7 +460,7 @@ class DashboardUsersRepository:
             .values(consumed_at=now)
             .execution_options(synchronize_session=False)
         )
-        return (result.rowcount or 0) > 0
+        return cursor_rowcount(result) > 0
 
     async def find_invite_expecting_identity(
         self, provider: str, provider_key: str, subject: str, now: datetime
@@ -587,7 +594,7 @@ class DashboardUsersRepository:
             .values(token_hash=token_hash, expires_at=expires_at, consumed_at=None, revoked_at=None)
             .execution_options(synchronize_session=False)
         )
-        return (result.rowcount or 0) > 0
+        return cursor_rowcount(result) > 0
 
     # --- writes ---
 

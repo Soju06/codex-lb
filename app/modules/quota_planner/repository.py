@@ -3,6 +3,7 @@ from __future__ import annotations
 from collections.abc import Collection
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from typing import Any
 from typing import cast as typing_cast
 
 from sqlalchemy import (
@@ -24,7 +25,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.utils.time import to_utc_naive, utcnow
-from app.db.dialect_sql import epoch_seconds, is_mysql
+from app.db.dialect_sql import cursor_rowcount, epoch_seconds, is_mysql
 from app.db.models import (
     Account,
     QuotaPlannerDecision,
@@ -260,7 +261,7 @@ class QuotaPlannerRepository:
                     await self._session.rollback()
                     inserted_id = None
                 else:
-                    primary_key = insert_result.inserted_primary_key
+                    primary_key = typing_cast(Any, insert_result).inserted_primary_key
                     inserted_id = primary_key[0] if primary_key else None
                     await self._session.commit()
             else:
@@ -411,7 +412,7 @@ class QuotaPlannerRepository:
             await self._session.commit()
         # rowcount is the dialect-neutral verdict (MySQL has no RETURNING); the
         # claim pins the decision id, which is the id to read back.
-        if (result.rowcount or 0) == 0:
+        if cursor_rowcount(result) == 0:
             return None
         return await self._session.get(QuotaPlannerDecision, decision_id, populate_existing=True)
 
@@ -464,7 +465,7 @@ class QuotaPlannerRepository:
         async with sqlite_writer_section():
             if is_mysql(self._dialect_name()):
                 result = await self._session.execute(stmt)
-                updated = (result.rowcount or 0) > 0
+                updated = cursor_rowcount(result) > 0
             else:
                 updated = (await self._session.scalar(stmt.returning(QuotaPlannerDecision.id))) is not None
             await self._session.commit()
@@ -507,7 +508,7 @@ class QuotaPlannerRepository:
             await self._session.commit()
         # rowcount is the dialect-neutral verdict (MySQL has no RETURNING); the
         # guarded update pins the row id, which is the id to read back.
-        if (result.rowcount or 0) == 0:
+        if cursor_rowcount(result) == 0:
             return None
         row = await self._session.get(QuotaPlannerDecision, decision_id)
         if row is None:

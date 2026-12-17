@@ -9,6 +9,7 @@ from app.core.usage.types import UsageWindowRow
 from app.db.models import Account, UsageHistory
 from app.db.session import detach_session_objects
 from app.modules.accounts.background_repository import BackgroundAccountsRepository
+from app.modules.proxy._load_balancer.types import AccountRoutingObservation
 from app.modules.proxy.helpers import (
     _credits_headers,
     _credits_snapshot,
@@ -33,7 +34,7 @@ from app.modules.usage.mappers import usage_history_to_window_row
 from app.modules.usage.updater import UsageUpdater
 
 if TYPE_CHECKING:
-    from app.modules.proxy.load_balancer import LoadBalancer
+    from app.modules.proxy.load_balancer import LoadBalancer, RuntimeState
 
 
 class _RateLimitServiceProtocol(Protocol):
@@ -77,6 +78,15 @@ def _has_available_usage_account(
 
 
 class _RateLimitMixin:
+    async def account_routing_observation(self, account_id: str) -> AccountRoutingObservation:
+        proxy = cast(_RateLimitServiceProtocol, self)
+        return await proxy._load_balancer.account_routing_observation(account_id)
+
+    def account_runtime_snapshot(self) -> dict[str, RuntimeState]:
+        proxy = cast(_RateLimitServiceProtocol, self)
+        balancer = proxy._load_balancer
+        return balancer.account_runtime_snapshot(routing_tunables=balancer.current_routing_tunables())
+
     async def record_account_probe_result(
         self,
         *,

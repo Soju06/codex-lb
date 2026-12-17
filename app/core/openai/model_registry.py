@@ -6,6 +6,7 @@ import time
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from fnmatch import fnmatchcase
+from pathlib import Path
 
 import anyio
 
@@ -74,6 +75,7 @@ class ModelRegistryExport:
 
 
 _BOOTSTRAP_WEBSOCKET_PREFERRED_MODEL_PATTERNS = (
+    "gpt-6-*",
     "gpt-5.6-*",
     "gpt-5.5",
     "gpt-5.5-*",
@@ -132,6 +134,7 @@ _BOOTSTRAP_AVAILABLE_IN_PLANS = frozenset(
         "free",
         "free_workspace",
         "quorum",
+        "self_serve_business_prolite",
         "self_serve_business_usage_based",
         "enterprise_cbp_usage_based",
     }
@@ -145,11 +148,41 @@ _BOOTSTRAP_CORE_AVAILABLE_IN_PLANS = frozenset(
 # (codex-rs/models-manager/models.json at rust-v0.145.0).
 _BOOTSTRAP_GPT56_AVAILABLE_IN_PLANS = frozenset(
     {
-        *_BOOTSTRAP_AVAILABLE_IN_PLANS,
+        *(plan for plan in _BOOTSTRAP_AVAILABLE_IN_PLANS if plan != "self_serve_business_prolite"),
         "edu_plus",
         "edu_pro",
         "enterprise_cbp_automation",
         "sci",
+    }
+)
+
+_BOOTSTRAP_GPT6_ASTRA_AVAILABLE_IN_PLANS = frozenset(
+    {
+        "business",
+        "edu",
+        "edu_plus",
+        "edu_pro",
+        "education",
+        "ent26",
+        "enterprise",
+        "enterprise_cbp_automation",
+        "enterprise_cbp_trial",
+        "enterprise_cbp_usage_based",
+        "finserv",
+        "free",
+        "free_workspace",
+        "go",
+        "hc",
+        "k12",
+        "plus",
+        "pro",
+        "prolite",
+        "promax",
+        "quorum",
+        "sci",
+        "self_serve_business_prolite",
+        "self_serve_business_usage_based",
+        "team",
     }
 )
 
@@ -180,6 +213,7 @@ def _bootstrap_model(
     visibility: str = "list",
     shell_type: str = "shell_command",
     priority: int = 0,
+    base_instructions: str = "",
     raw: dict[str, JsonValue] | None = None,
 ) -> UpstreamModel:
     raw_fields: dict[str, JsonValue] = {
@@ -196,6 +230,7 @@ def _bootstrap_model(
         slug=slug,
         display_name=display_name,
         description=description or display_name,
+        base_instructions=base_instructions,
         context_window=context_window,
         input_modalities=input_modalities,
         supported_reasoning_levels=reasoning_levels,
@@ -265,6 +300,57 @@ def _gpt56_raw(
     }
 
 
+_ASTRA_MODEL_MESSAGES: dict[str, JsonValue] = json.loads(
+    Path(__file__).with_name("gpt-6-astra-model-messages.json").read_text(encoding="utf-8")
+)
+_ASTRA_INSTRUCTIONS = _ASTRA_MODEL_MESSAGES["instructions_template"]
+assert isinstance(_ASTRA_INSTRUCTIONS, str)
+
+
+def _gpt6_astra_raw() -> dict[str, JsonValue]:
+    """Raw fields from OpenAI Codex rust-v0.158.0 models-manager/models.json."""
+    return {
+        "model_messages": _ASTRA_MODEL_MESSAGES,
+        "apply_patch_tool_type": "freeform",
+        "web_search_tool_type": "text_and_image",
+        "supports_image_detail_original": True,
+        "truncation_policy": {"mode": "tokens", "limit": 10_000},
+        "experimental_supported_tools": ["send_user_message_async", "clock"],
+        "tool_mode": "code_mode_only",
+        "multi_agent_version": "v2",
+        "multi_agent_reasoning_effort": "xhigh",
+        "use_responses_lite": True,
+        "supports_reasoning_effort_updates": True,
+        "supports_experimental_context": False,
+        "guardian": None,
+        "include_skills_usage_instructions": False,
+        "include_apps_usage_instructions": False,
+        "include_plugin_usage_instructions": False,
+        "node_repl_auto_review_required": True,
+        "node_repl_disabled": False,
+        "requires_sandboxed_review": False,
+        "auto_review_model_override": None,
+        "model_specialty": None,
+        "max_context_window": 872_000,
+        "auto_compact_token_limit": None,
+        "comp_hash": "3000",
+        "default_reasoning_summary": "none",
+        "availability_nux": None,
+        "upgrade": None,
+        "supports_search_tool": True,
+        "default_service_tier": None,
+        "service_tiers": [
+            {
+                "id": "priority",
+                "name": "Fast",
+                "description": "2x speed, increased usage",
+            }
+        ],
+        "additional_speed_tiers": ["fast"],
+        "supports_reasoning_summary_parameter": True,
+    }
+
+
 # Static bundled fallback models used before the first upstream registry refresh.
 # This mirrors Codex's model-manager pattern: ship a conservative catalog so
 # startup/offline paths have usable metadata, then treat the live upstream
@@ -275,6 +361,21 @@ def _gpt56_raw(
 # dropped from upstream's bundled catalog at rust-v0.144.x but are retained
 # here for older pinned clients; the upstream backend still serves them.
 _BOOTSTRAP_STATIC_MODELS: tuple[UpstreamModel, ...] = (
+    _bootstrap_model(
+        "gpt-6-astra",
+        "GPT-6-Astra",
+        description="Frontier intelligence for the most demanding work.",
+        prefer_websockets=True,
+        minimal_client_version="0.153.0",
+        reasoning_levels=_REASONING_LEVELS_ULTRA,
+        context_window=272_000,
+        default_reasoning_level="low",
+        shell_type="shell_command",
+        priority=1,
+        available_in_plans=_BOOTSTRAP_GPT6_ASTRA_AVAILABLE_IN_PLANS,
+        base_instructions=_ASTRA_INSTRUCTIONS,
+        raw=_gpt6_astra_raw(),
+    ),
     _bootstrap_model(
         "gpt-5.6-sol",
         "GPT-5.6-Sol",
@@ -368,6 +469,10 @@ _BOOTSTRAP_STATIC_MODELS: tuple[UpstreamModel, ...] = (
         raw={"max_context_window": 1_000_000},
     ),
 )
+
+# Telemetry allowlist: these slugs are shipped by the application and cannot
+# contain operator-configured models from the live registry snapshot.
+BOOTSTRAP_MODEL_SLUGS = frozenset(model.slug for model in _BOOTSTRAP_STATIC_MODELS)
 
 
 # Speed/service-tier metadata must aggregate (union) when the same slug is
@@ -527,6 +632,22 @@ class ModelRegistry:
     def note_applied_content_hash(self, content_hash: str | None) -> None:
         self._applied_content_hash = content_hash
 
+    def _with_astra_bootstrap_model_messages(
+        self, metadata_models: dict[str, UpstreamModel]
+    ) -> dict[str, UpstreamModel]:
+        """Backfill pinned Astra model_messages on persisted bootstrap metadata."""
+        bootstrap_astra = self._bootstrap_models.get("gpt-6-astra")
+        existing_astra = metadata_models.get("gpt-6-astra")
+        if bootstrap_astra is None or existing_astra is None or "model_messages" in existing_astra.raw:
+            return metadata_models
+        upgraded = dict(metadata_models)
+        upgraded["gpt-6-astra"] = replace(
+            existing_astra,
+            base_instructions=existing_astra.base_instructions or bootstrap_astra.base_instructions,
+            raw={**existing_astra.raw, "model_messages": _ASTRA_MODEL_MESSAGES},
+        )
+        return upgraded
+
     async def export_state(self) -> ModelRegistryExport:
         async with self._lock:
             return ModelRegistryExport(snapshot=self._snapshot, metadata_models=self._metadata_models)
@@ -535,7 +656,11 @@ class ModelRegistry:
         """Replace the registry state with a decoded persisted snapshot."""
         async with self._lock:
             self._snapshot = state.snapshot
-            self._metadata_models = state.metadata_models
+            self._metadata_models = (
+                self._with_astra_bootstrap_model_messages(state.metadata_models)
+                if state.metadata_models is not None
+                else None
+            )
             self._applied_content_hash = content_hash
 
     def get_snapshot(self) -> ModelRegistrySnapshot | None:
@@ -949,11 +1074,13 @@ class ModelRegistry:
                 }
                 bootstrap_floor_active = per_account_results is not None and not authoritative_account_catalogs
 
-                metadata_models = {
-                    slug: model
-                    for slug, model in (self._metadata_models or self._bootstrap_models).items()
-                    if slug in self._bootstrap_models
-                }
+                metadata_models = self._with_astra_bootstrap_model_messages(
+                    {
+                        slug: model
+                        for slug, model in (self._metadata_models or self._bootstrap_models).items()
+                        if slug in self._bootstrap_models
+                    }
+                )
                 if per_account_results is not None:
                     account_metadata_models: dict[str, UpstreamModel] = {}
                     for _account_id, (_plan_type, account_models) in per_account_results.items():
@@ -989,9 +1116,15 @@ def get_model_registry() -> ModelRegistry:
     return _model_registry
 
 
+def is_codex_shell_command_model(model: UpstreamModel) -> bool:
+    return model.raw.get("shell_type") == "shell_command"
+
+
 def is_public_model(model: UpstreamModel, allowed_models: set[str] | None) -> bool:
-    if not model.supported_in_api:
-        return False
     if allowed_models is None:
-        return True
-    return model.slug in allowed_models
+        return model.supported_in_api
+    if model.slug not in allowed_models:
+        return False
+    # An explicit allowlist entry opts a Codex shell-command model in even when
+    # upstream flags it API-unsupported; "all models" keeps upstream's flag.
+    return model.supported_in_api or is_codex_shell_command_model(model)

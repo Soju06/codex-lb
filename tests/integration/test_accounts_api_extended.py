@@ -1002,12 +1002,21 @@ async def test_accounts_list_maps_weekly_only_primary_to_secondary(async_client,
 
 
 @pytest.mark.asyncio
-async def test_accounts_list_exposes_monthly_only_free_quota(async_client, db_setup):
+@pytest.mark.parametrize("plan_type", ["free", "team"])
+@pytest.mark.parametrize("older_window", [None, "primary", "secondary"])
+async def test_accounts_list_exposes_monthly_only_quota(async_client, db_setup, plan_type, older_window):
     async with SessionLocal() as session:
         accounts_repo = AccountsRepository(session)
         usage_repo = UsageRepository(session)
 
-        await accounts_repo.upsert(_make_account("acc_free_monthly", "free-monthly@example.com", plan_type="free"))
+        await accounts_repo.upsert(_make_account("acc_free_monthly", "free-monthly@example.com", plan_type=plan_type))
+        if older_window is not None:
+            await usage_repo.add_entry(
+                "acc_free_monthly",
+                10.0,
+                window=older_window,
+                window_minutes=300 if older_window == "primary" else 10080,
+            )
         await usage_repo.add_entry(
             "acc_free_monthly",
             24.0,
@@ -1137,6 +1146,7 @@ async def test_accounts_list_missing_primary_row_is_not_optimistic(async_client,
 
 @pytest.mark.asyncio
 async def test_accounts_list_ignores_stale_monthly_quota_after_upgrade(async_client, db_setup):
+    now = utcnow()
     async with SessionLocal() as session:
         accounts_repo = AccountsRepository(session)
         usage_repo = UsageRepository(session)
@@ -1149,18 +1159,21 @@ async def test_accounts_list_ignores_stale_monthly_quota_after_upgrade(async_cli
             100.0,
             window="monthly",
             window_minutes=43200,
+            recorded_at=now - timedelta(minutes=2),
         )
         await usage_repo.add_entry(
             "acc_upgraded_monthly",
             10.0,
             window="primary",
             window_minutes=300,
+            recorded_at=now,
         )
         await usage_repo.add_entry(
             "acc_upgraded_monthly",
             20.0,
             window="secondary",
             window_minutes=10080,
+            recorded_at=now,
         )
 
     response = await async_client.get("/api/accounts")
@@ -1282,11 +1295,11 @@ async def test_accounts_list_recovers_zero_capacity_rate_limited_status(async_cl
 
 @pytest.mark.asyncio
 async def test_accounts_list_preserves_credit_backed_rate_limited_reset_guard(async_client, db_setup):
-    future_reset = int((utcnow() + timedelta(hours=2)).timestamp())
+    future_reset = naive_utc_to_epoch(utcnow() + timedelta(hours=2))
     account = _make_account("acc_credit_rate_limited", "credit-rate-limited@example.com")
     account.status = AccountStatus.RATE_LIMITED
     account.reset_at = future_reset
-    account.blocked_at = int((utcnow() - timedelta(minutes=10)).timestamp())
+    account.blocked_at = naive_utc_to_epoch(utcnow() - timedelta(minutes=10))
 
     async with SessionLocal() as session:
         accounts_repo = AccountsRepository(session)
@@ -1662,9 +1675,9 @@ async def test_accounts_list_stale_rate_limited_status_recovers_after_background
     stale = await async_client.get("/api/accounts")
     assert stale.status_code == 200
     stale_account = next(item for item in stale.json()["accounts"] if item["accountId"] == "acc_stuck_status")
-    assert stale_account["status"] == "rate_limited"
-    # The sample's reset elapsed, so the display shows the window as absent
-    # even while the stale status awaits reconciliation.
+    assert stale_account["status"] == "active"
+    # The badge now uses the router's elapsed-cooldown decision even before
+    # background reconciliation persists it. The expired window stays absent.
     assert stale_account["usage"]["primaryRemainingPercent"] is None
 
     async with SessionLocal() as session:

@@ -12,7 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import load_only, raiseload, selectinload
 
 from app.core.utils.time import utcnow
-from app.db.dialect_sql import epoch_seconds, is_mysql, statement_matched
+from app.db.dialect_sql import cursor_rowcount, epoch_seconds, is_mysql, statement_matched
 from app.db.models import (
     Account,
     AccountStatus,
@@ -334,7 +334,7 @@ class ApiKeysRepository:
         elif limit_type == LimitType.OUTPUT_TOKENS:
             value_expr = func.coalesce(RequestLog.output_tokens, RequestLog.reasoning_tokens, 0)
         elif limit_type == LimitType.COST_USD:
-            value_expr = cast(func.floor(func.coalesce(RequestLog.cost_usd, 0.0) * 1_000_000), BigInteger)
+            value_expr = cast(func.floor(func.coalesce(RequestLog.cost_usd, 0.0) * 1_000_000), BigInteger())
         else:
             return 0
 
@@ -615,10 +615,13 @@ class ApiKeysRepository:
         )
         await self._session.commit()
         # rowcount is the dialect-neutral verdict (MySQL has no RETURNING).
-        return (result.rowcount or 0) > 0
+        return cursor_rowcount(result) > 0
 
     async def reset_expired_limits(self, *, now: datetime) -> int:
         reset_count = 0
+        # Advance past guarded misses too: legacy SQLite timestamp text can
+        # parse to the same datetime without matching its bound representation.
+        last_id = 0
         while True:
             result = await self._session.execute(
                 select(
@@ -627,12 +630,14 @@ class ApiKeysRepository:
                     ApiKeyLimit.limit_window,
                 )
                 .where(ApiKeyLimit.reset_at < now)
-                .order_by(ApiKeyLimit.reset_at.asc(), ApiKeyLimit.id.asc())
+                .where(ApiKeyLimit.id > last_id)
+                .order_by(ApiKeyLimit.id.asc())
                 .limit(_EXPIRED_LIMIT_RESET_BATCH_SIZE)
             )
             expired_limits = result.all()
             if not expired_limits:
                 return reset_count
+            last_id = expired_limits[-1].id
 
             for limit in expired_limits:
                 update_stmt = (
@@ -677,7 +682,7 @@ class ApiKeysRepository:
             # read the row back for its POST-update values.
             update_result = await self._session.execute(update_stmt)
             row = None
-            if (update_result.rowcount or 0) > 0:
+            if cursor_rowcount(update_result) > 0:
                 row = (
                     await self._session.execute(
                         select(
@@ -735,7 +740,7 @@ class ApiKeysRepository:
         if delta < 0:
             stmt = stmt.where(ApiKeyLimit.current_value >= -delta)
         result = await self._session.execute(stmt.values(current_value=ApiKeyLimit.current_value + delta))
-        return (result.rowcount or 0) > 0
+        return cursor_rowcount(result) > 0
 
     async def create_usage_reservation(
         self,
@@ -767,6 +772,20 @@ class ApiKeysRepository:
                     expected_reset_at=item.expected_reset_at,
                 )
             )
+
+    async def update_reservation_item_reserved_delta(
+        self,
+        reservation_id: str,
+        *,
+        limit_id: int,
+        reserved_delta: int,
+    ) -> None:
+        await self._session.execute(
+            update(ApiKeyUsageReservationItem)
+            .where(ApiKeyUsageReservationItem.reservation_id == reservation_id)
+            .where(ApiKeyUsageReservationItem.limit_id == limit_id)
+            .values(reserved_delta=reserved_delta)
+        )
 
     async def get_usage_reservation(self, reservation_id: str) -> UsageReservationData | None:
         result = await self._session.execute(
@@ -807,7 +826,7 @@ class ApiKeysRepository:
             .where(ApiKeyUsageReservation.status == expected_status)
             .values(status=new_status)
         )
-        return (result.rowcount or 0) > 0
+        return cursor_rowcount(result) > 0
 
     async def upsert_reservation_item_actual(
         self,
@@ -880,6 +899,7 @@ class ApiKeysRepository:
         output_tokens: int | None,
         cached_input_tokens: int | None,
         cost_microdollars: int | None,
+        cache_write_input_tokens: int | None = None,
     ) -> None:
         # Reservation accounting keeps full commit durability. Settlement
         # (finalize/fail/release) is what puts completed-request usage on the
@@ -897,6 +917,7 @@ class ApiKeysRepository:
                 output_tokens=output_tokens,
                 cached_input_tokens=cached_input_tokens,
                 cost_microdollars=cost_microdollars,
+                cache_write_input_tokens=cache_write_input_tokens,
             )
         )
 
@@ -907,7 +928,7 @@ class ApiKeysRepository:
             .where(ApiKeyUsageReservation.status == "reserved")
             .values(updated_at=utcnow())
         )
-        return (result.rowcount or 0) > 0
+        return cursor_rowcount(result) > 0
 
     async def release_stale_usage_reservations(
         self,
@@ -988,7 +1009,7 @@ class ApiKeysRepository:
                                 cost_microdollars=None,
                             )
                         )
-                        if (claimed.rowcount or 0) == 0:
+                        if cursor_rowcount(claimed) == 0:
                             continue
 
                         for item in items_by_reservation_id[reservation_id]:

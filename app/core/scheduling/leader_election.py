@@ -10,7 +10,8 @@ from sqlalchemy import Float, Result, bindparam, delete, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config.settings import get_settings
-from app.db.dialect_sql import dialect_name, is_mysql
+from app.core.scheduling.task_shutdown import stop_task_after_grace
+from app.db.dialect_sql import cursor_rowcount, dialect_name, is_mysql
 from app.db.models import SchedulerLeader
 from app.db.session import get_background_session
 from app.db.sqlite_lock_retry import is_sqlite_lock_error, sqlite_error_name
@@ -69,7 +70,7 @@ _RELEASE_DRAIN_GRACE_SECONDS = 5.0
 _POSTGRES_ACQUIRE_SQL = text(
     """
     INSERT INTO scheduler_leader (id, leader_id, acquired_at, expires_at)
-    VALUES (1, :leader_id, clock_timestamp(), clock_timestamp() + make_interval(secs => :ttl))
+    VALUES (:lease_id, :leader_id, clock_timestamp(), clock_timestamp() + make_interval(secs => :ttl))
     ON CONFLICT (id) DO UPDATE SET
         leader_id = excluded.leader_id,
         acquired_at = clock_timestamp(),
@@ -98,7 +99,7 @@ _POSTGRES_RENEW_SQL = text(
     """
     UPDATE scheduler_leader
     SET expires_at = clock_timestamp() + make_interval(secs => :ttl)
-    WHERE id = 1 AND leader_id = :leader_id AND expires_at > clock_timestamp()
+    WHERE id = :lease_id AND leader_id = :leader_id AND expires_at > clock_timestamp()
     RETURNING extract(epoch FROM (expires_at - clock_timestamp()))
     """
 ).bindparams(bindparam("ttl", type_=Float))
@@ -144,7 +145,7 @@ _SQLITE_REMAINING = "((julianday(expires_at) - julianday('now')) * 86400.0)"
 _SQLITE_ACQUIRE_SQL = text(
     f"""
     INSERT INTO scheduler_leader (id, leader_id, acquired_at, expires_at)
-    VALUES (1, :leader_id, {_SQLITE_NOW}, {_SQLITE_NOW_PLUS_TTL})
+    VALUES (:lease_id, :leader_id, {_SQLITE_NOW}, {_SQLITE_NOW_PLUS_TTL})
     ON CONFLICT (id) DO UPDATE SET
         leader_id = excluded.leader_id,
         acquired_at = {_SQLITE_NOW},
@@ -164,7 +165,7 @@ _SQLITE_RENEW_SQL = text(
     f"""
     UPDATE scheduler_leader
     SET expires_at = {_SQLITE_NOW_PLUS_TTL}
-    WHERE id = 1 AND leader_id = :leader_id AND expires_at > {_SQLITE_NOW}
+    WHERE id = :lease_id AND leader_id = :leader_id AND expires_at > {_SQLITE_NOW}
     RETURNING {_SQLITE_REMAINING}
     """
 ).bindparams(bindparam("ttl", type_=Float))
@@ -174,7 +175,9 @@ _SQLITE_RENEW_SQL = text(
 # InnoDB row lock (``FOR UPDATE``) plus explicit INSERT/UPDATE, and the renewed
 # or acquired remaining lease is read on the database's own clock afterwards —
 # the same value the PostgreSQL/SQLite ``RETURNING`` forms yield.
-_MYSQL_REMAINING_SQL = text("SELECT TIMESTAMPDIFF(MICROSECOND, NOW(6), expires_at) FROM scheduler_leader WHERE id = 1")
+_MYSQL_REMAINING_SQL = text(
+    "SELECT TIMESTAMPDIFF(MICROSECOND, NOW(6), expires_at) FROM scheduler_leader WHERE id = :lease_id"
+)
 
 
 def _mysql_ttl_microseconds(ttl: float) -> int:
@@ -199,7 +202,7 @@ def _mysql_acquire_sql(*, ttl_us: int, mariadb: bool) -> str:
         row_alias = " AS new"
     return (
         "INSERT INTO scheduler_leader (id, leader_id, acquired_at, expires_at) "
-        f"VALUES (1, :leader_id, NOW(6), NOW(6) + INTERVAL {ttl_us} MICROSECOND){row_alias} "
+        f"VALUES (:lease_id, :leader_id, NOW(6), NOW(6) + INTERVAL {ttl_us} MICROSECOND){row_alias} "
         "ON DUPLICATE KEY UPDATE "
         "leader_id = IF(scheduler_leader.expires_at < NOW(6) "
         f"OR scheduler_leader.leader_id = :leader_id, {inserted_leader_id}, scheduler_leader.leader_id), "
@@ -210,21 +213,28 @@ def _mysql_acquire_sql(*, ttl_us: int, mariadb: bool) -> str:
     )
 
 
-async def _mysql_acquire_remaining(session: AsyncSession, *, leader_id: str, ttl: float) -> float | None:
+async def _mysql_acquire_remaining(
+    session: AsyncSession,
+    *,
+    leader_id: str,
+    ttl: float,
+    lease_id: int = 1,
+) -> float | None:
     ttl_us = _mysql_ttl_microseconds(ttl)
     # Single-statement conditional upsert: the guard lives inside the IF()
     # assignments, so there is no SELECT ... FOR UPDATE followed by INSERT
     # (gap lock + insert intention) deadlock window under concurrent replicas.
     await session.execute(
         text(_mysql_acquire_sql(ttl_us=ttl_us, mariadb=dialect_name(session) == "mariadb")),
-        {"leader_id": leader_id},
+        {"leader_id": leader_id, "lease_id": lease_id},
     )
     row = (
         await session.execute(
             text(
                 "SELECT leader_id, TIMESTAMPDIFF(MICROSECOND, NOW(6), expires_at) AS remaining_us "
-                "FROM scheduler_leader WHERE id = 1"
-            )
+                "FROM scheduler_leader WHERE id = :lease_id"
+            ),
+            {"lease_id": lease_id},
         )
     ).first()
     if row is None or str(row.leader_id) != str(leader_id):
@@ -233,19 +243,25 @@ async def _mysql_acquire_remaining(session: AsyncSession, *, leader_id: str, ttl
     return None if row.remaining_us is None else float(row.remaining_us) / 1_000_000.0
 
 
-async def _mysql_renew_remaining(session: AsyncSession, *, leader_id: str, ttl: float) -> float | None:
+async def _mysql_renew_remaining(
+    session: AsyncSession,
+    *,
+    leader_id: str,
+    ttl: float,
+    lease_id: int = 1,
+) -> float | None:
     ttl_us = _mysql_ttl_microseconds(ttl)
     result = await session.execute(
         text(
             "UPDATE scheduler_leader SET expires_at = NOW(6) + "
             f"INTERVAL {ttl_us} MICROSECOND "
-            "WHERE id = 1 AND leader_id = :leader_id AND expires_at > NOW(6)"
+            "WHERE id = :lease_id AND leader_id = :leader_id AND expires_at > NOW(6)"
         ),
-        {"leader_id": leader_id},
+        {"leader_id": leader_id, "lease_id": lease_id},
     )
-    if not result.rowcount:
+    if not cursor_rowcount(result):
         return None
-    remaining = (await session.execute(_MYSQL_REMAINING_SQL)).scalar_one_or_none()
+    remaining = (await session.execute(_MYSQL_REMAINING_SQL, {"lease_id": lease_id})).scalar_one_or_none()
     return None if remaining is None else float(remaining) / 1_000_000.0
 
 
@@ -266,7 +282,7 @@ def _dialect_name(session: AsyncSession) -> str:
     return session.get_bind().dialect.name
 
 
-def _returned_remaining(result: Result[Any]) -> float | None:
+def _returned_remaining(result: Result[Any] | _EmulatedRemaining) -> float | None:
     """Return the DB-computed remaining lease seconds, or ``None`` on no-match.
 
     The acquire/renew statements ``RETURNING`` the affected row's remaining
@@ -286,7 +302,10 @@ def _returned_remaining(result: Result[Any]) -> float | None:
 
 
 class LeaderElection:
-    def __init__(self, leader_id: str | None = None) -> None:
+    def __init__(self, leader_id: str | None = None, *, lease_id: int = 1) -> None:
+        if not 1 <= lease_id <= 2**31 - 1:
+            raise ValueError("scheduler lease ID must be a positive database integer")
+        self._lease_id = lease_id
         self._leader_id = leader_id or str(uuid.uuid4())
         self._is_leader = False
         # Monotonic (event-loop clock) estimate of when the lease we hold
@@ -296,8 +315,9 @@ class LeaderElection:
         # more, never less. A transient acquisition failure observed before
         # this deadline passes must not demote an already-held lease.
         self._lease_deadline: float | None = None
-        # Gated bodies that were detached after the cancellation grace and may
-        # still be draining shielded singleton work as the (former) leader.
+        # Gated bodies that are draining after cancellation (and remain tracked
+        # once detached past the cancellation grace) and may still be running
+        # shielded singleton work as the (former) leader.
         self._detached_bodies: set[asyncio.Task[Any]] = set()
         # Renewal tasks abandoned after their time-box elapsed. The heartbeat
         # must not await a stalled renewal's (possibly hung) cancellation
@@ -319,6 +339,10 @@ class LeaderElection:
         self._release_keeper_stop: asyncio.Event | None = None
 
     @property
+    def lease_id(self) -> int:
+        return self._lease_id
+
+    @property
     def leader_id(self) -> str:
         return self._leader_id
 
@@ -328,7 +352,7 @@ class LeaderElection:
 
     async def try_acquire(self) -> bool:
         settings = get_settings()
-        if not settings.leader_election_enabled:
+        if self._lease_id == 1 and not settings.leader_election_enabled:
             self._is_leader = True
             return True
 
@@ -339,13 +363,15 @@ class LeaderElection:
                 dialect = _dialect_name(session)
                 if is_mysql(dialect):
                     result = _EmulatedRemaining(
-                        await _mysql_acquire_remaining(session, leader_id=self._leader_id, ttl=ttl)
+                        await _mysql_acquire_remaining(
+                            session, leader_id=self._leader_id, ttl=ttl, lease_id=self._lease_id
+                        )
                     )
                 else:
                     acquire_sql = _SQLITE_ACQUIRE_SQL if dialect == "sqlite" else _POSTGRES_ACQUIRE_SQL
                     result = await session.execute(
                         acquire_sql,
-                        {"leader_id": self._leader_id, "ttl": ttl},
+                        {"leader_id": self._leader_id, "ttl": ttl, "lease_id": self._lease_id},
                     )
                 # The statement RETURNS the lease still remaining, measured on
                 # the database's OWN clock (``expires_at`` minus ``db_now`` in
@@ -430,7 +456,7 @@ class LeaderElection:
             return False
 
         settings = get_settings()
-        if not settings.leader_election_enabled:
+        if self._lease_id == 1 and not settings.leader_election_enabled:
             return True
 
         ttl = settings.leader_election_ttl_seconds
@@ -444,12 +470,14 @@ class LeaderElection:
             # and falls through to the lease-loss demotion below.
             dialect = _dialect_name(session)
             if is_mysql(dialect):
-                result = _EmulatedRemaining(await _mysql_renew_remaining(session, leader_id=self._leader_id, ttl=ttl))
+                result = _EmulatedRemaining(
+                    await _mysql_renew_remaining(session, leader_id=self._leader_id, ttl=ttl, lease_id=self._lease_id)
+                )
             else:
                 renew_sql = _SQLITE_RENEW_SQL if dialect == "sqlite" else _POSTGRES_RENEW_SQL
                 result = await session.execute(
                     renew_sql,
-                    {"leader_id": self._leader_id, "ttl": ttl},
+                    {"leader_id": self._leader_id, "ttl": ttl, "lease_id": self._lease_id},
                 )
             # The statement RETURNS the renewed lease's remaining (on the
             # database's OWN clock) or nothing. Read it BEFORE the commit: a
@@ -526,7 +554,7 @@ class LeaderElection:
         self._is_leader = False
         self._lease_deadline = None
         settings = get_settings()
-        if not settings.leader_election_enabled:
+        if self._lease_id == 1 and not settings.leader_election_enabled:
             await self._stop_release_keeper()
             return True
         await self._stop_release_keeper()
@@ -541,7 +569,7 @@ class LeaderElection:
             async with get_background_session() as session:
                 await session.execute(
                     delete(SchedulerLeader).where(
-                        SchedulerLeader.id == 1,
+                        SchedulerLeader.id == self._lease_id,
                         SchedulerLeader.leader_id == self._leader_id,
                     )
                 )
@@ -590,7 +618,7 @@ class LeaderElection:
         to start unconditionally at shutdown-begin regardless of current
         leadership.
         """
-        if not get_settings().leader_election_enabled:
+        if self._lease_id == 1 and not get_settings().leader_election_enabled:
             return
         if self._release_keeper is not None and not self._release_keeper.done():
             return
@@ -637,11 +665,11 @@ class LeaderElection:
             return
         if stop is not None:
             stop.set()
-        keeper.cancel()
         try:
-            await keeper
-        except asyncio.CancelledError:
-            pass
+            # Plain grace and a full await of the cancelled keeper: release()
+            # relies on exactly one renewal owner, and its own 10s deadline
+            # (app/main.py) already bounds this wait.
+            await stop_task_after_grace(keeper, await_cancellation=True)
         except Exception:
             logger.warning("Scheduler leader lease keeper failed during shutdown", exc_info=True)
 
@@ -705,7 +733,7 @@ class LeaderElection:
             return None
 
         settings = get_settings()
-        if not settings.leader_election_enabled:
+        if self._lease_id == 1 and not settings.leader_election_enabled:
             return await fn()
 
         ttl = settings.leader_election_ttl_seconds
@@ -932,22 +960,34 @@ class LeaderElection:
         and usage refresh singleflights) and drain them after a cancellation
         request, so this uses ``asyncio.wait`` (which does not re-cancel on
         timeout) and detaches the task after the grace instead of blocking on
-        the shielded upstream call. A detached task keeps draining in the
-        background bounded by the underlying operation's own timeout; it is
-        tracked so ``release`` will not hand the lease over while it may still
-        run, and its outcome is logged from a done callback so failures are
-        still observed.
+        the shielded upstream call. The body is registered in
+        ``_detached_bodies`` BEFORE awaiting the grace so that if a caller's
+        shorter bounded stop returns while this grace wait is still running,
+        ``release()`` already sees the draining body and does not delete the
+        lease row prematurely. A task still running after the grace stays in
+        ``_detached_bodies`` with ``_on_detached_body_done`` so its outcome is
+        logged and ``release`` keeps waiting/renewing for it.
         """
+        self._detached_bodies.add(task)
+        task.add_done_callback(self._detached_bodies.discard)
         task.cancel()
-        _, pending = await asyncio.wait({task}, timeout=_CANCEL_GRACE_SECONDS)
+        try:
+            _, pending = await asyncio.wait({task}, timeout=_CANCEL_GRACE_SECONDS)
+        except BaseException:
+            if not task.done():
+                task.remove_done_callback(self._detached_bodies.discard)
+                task.add_done_callback(self._on_detached_body_done)
+            raise
         if pending:
-            self._detached_bodies.add(task)
+            task.remove_done_callback(self._detached_bodies.discard)
             task.add_done_callback(self._on_detached_body_done)
             logger.warning(
                 "Leader-gated task still draining shielded work %.1fs after cancellation; detaching",
                 _CANCEL_GRACE_SECONDS,
             )
             return
+        self._detached_bodies.discard(task)
+        task.remove_done_callback(self._detached_bodies.discard)
         if task.cancelled():
             return
         exc = task.exception()
@@ -1041,13 +1081,15 @@ class LeaderElection:
                 dialect = _dialect_name(session)
                 if is_mysql(dialect):
                     result = _EmulatedRemaining(
-                        await _mysql_renew_remaining(session, leader_id=self._leader_id, ttl=ttl)
+                        await _mysql_renew_remaining(
+                            session, leader_id=self._leader_id, ttl=ttl, lease_id=self._lease_id
+                        )
                     )
                 else:
                     renew_sql = _SQLITE_RENEW_SQL if dialect == "sqlite" else _POSTGRES_RENEW_SQL
                     result = await session.execute(
                         renew_sql,
-                        {"leader_id": self._leader_id, "ttl": ttl},
+                        {"leader_id": self._leader_id, "ttl": ttl, "lease_id": self._lease_id},
                     )
                 # A RETURNING row means the guarded UPDATE extended the row; no
                 # row means it was expired/taken over (a harmless no-op here).

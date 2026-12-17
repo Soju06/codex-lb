@@ -64,8 +64,8 @@ from app.core.cache.invalidation import NAMESPACE_API_KEY, get_cache_invalidatio
 from app.core.scheduling.leader_election_handle import get_leader_election as _get_leader_election
 from app.core.upstream_proxy.cache import get_upstream_route_cache
 from app.core.utils.time import utcnow
+from app.db.dialect_sql import cursor_rowcount, same_table_subquery
 from app.db.dialect_sql import dialect_name as db_dialect_name
-from app.db.dialect_sql import same_table_subquery
 from app.db.models import (
     Account,
     AccountStatus,
@@ -307,7 +307,7 @@ async def _pending_state(session: AsyncSession, account_id: str) -> tuple[bool, 
         delete(ApiKeyAccountAssignment).where(ApiKeyAccountAssignment.account_id == account_id)
     )
     # rowcount is the dialect-neutral row count (MySQL has no RETURNING).
-    if (assignment_rows.rowcount or 0) > 0:
+    if cursor_rowcount(assignment_rows) > 0:
         drift_repaired = True
     return bool(row[1]), drift_repaired
 
@@ -347,7 +347,7 @@ async def _pending_state(session: AsyncSession, account_id: str) -> tuple[bool, 
 # the ORDER BY exists purely to pin the plan.
 
 
-def _usage_history_batch(account_id: str, batch_size: int) -> Select[tuple[int]]:
+def _usage_history_batch(account_id: str, batch_size: int) -> Select[int]:
     return (
         select(UsageHistory.id)
         .where(UsageHistory.account_id >= account_id, UsageHistory.account_id <= account_id)
@@ -356,7 +356,7 @@ def _usage_history_batch(account_id: str, batch_size: int) -> Select[tuple[int]]
     )
 
 
-def _additional_usage_history_batch(account_id: str, batch_size: int) -> Select[tuple[int]]:
+def _additional_usage_history_batch(account_id: str, batch_size: int) -> Select[int]:
     return (
         select(AdditionalUsageHistory.id)
         .where(
@@ -373,7 +373,7 @@ def _additional_usage_history_batch(account_id: str, batch_size: int) -> Select[
     )
 
 
-def _request_logs_batch(account_id: str, batch_size: int) -> Select[tuple[int]]:
+def _request_logs_batch(account_id: str, batch_size: int) -> Select[int]:
     return (
         select(RequestLog.id)
         .where(RequestLog.account_id >= account_id, RequestLog.account_id <= account_id)
@@ -393,7 +393,7 @@ async def _usage_history_chunk(session: AsyncSession, account_id: str, *, delete
         _usage_history_batch(account_id, batch_size), UsageHistory.id, dialect=db_dialect_name(session)
     )
     result = await session.execute(delete(UsageHistory).where(UsageHistory.id.in_(batch)))
-    return int(result.rowcount or 0)
+    return cursor_rowcount(result)
 
 
 async def _additional_usage_history_chunk(
@@ -405,7 +405,7 @@ async def _additional_usage_history_chunk(
         dialect=db_dialect_name(session),
     )
     result = await session.execute(delete(AdditionalUsageHistory).where(AdditionalUsageHistory.id.in_(batch)))
-    return int(result.rowcount or 0)
+    return cursor_rowcount(result)
 
 
 async def _request_logs_chunk(session: AsyncSession, account_id: str, *, delete_history: bool, batch_size: int) -> int:
@@ -423,7 +423,7 @@ async def _request_logs_chunk(session: AsyncSession, account_id: str, *, delete_
         result = await session.execute(
             update(RequestLog).where(RequestLog.id.in_(batch)).values(account_id=None, deleted_at=utcnow())
         )
-    return int(result.rowcount or 0)
+    return cursor_rowcount(result)
 
 
 async def _invalidate_account_caches() -> None:

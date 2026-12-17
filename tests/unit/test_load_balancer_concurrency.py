@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import AsyncIterator, Collection
+from collections.abc import AsyncGenerator, Collection
 from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -551,7 +551,7 @@ async def _repo_factory(
     accounts_repo: _StubAccountsRepository,
     usage_repo: _StubUsageRepository,
     sticky_repo: _StubStickySessionsRepository | None = None,
-) -> AsyncIterator[ProxyRepositories]:
+) -> AsyncGenerator[ProxyRepositories]:
     sticky_repo = sticky_repo or _StubStickySessionsRepository()
     yield ProxyRepositories(
         accounts=cast(Any, accounts_repo),
@@ -2170,6 +2170,61 @@ async def test_concurrent_sticky_fallbacks_reserve_one_due_probe() -> None:
     selected_ids = {selection.account.id for selection in (first, second) if selection.account is not None}
     assert selected_ids == {healthy.id, probing.id}
     assert [account_id for _, account_id, _ in sticky_repo.upserts].count(probing.id) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("claims_owner", [True, False])
+async def test_history_probe_commits_only_after_ownership_claim(claims_owner: bool) -> None:
+    now_epoch = 1_700_000_000
+    probing = _make_account("history-probing")
+    healthy = _make_account("history-other-owner")
+    accounts_repo = _StubAccountsRepository([healthy, probing])
+    usage_repo = _StubUsageRepository(
+        primary={
+            probing.id: _usage_row_with_percent(101, probing.id, used_percent=10.0, reset_at=now_epoch + 300),
+            healthy.id: _usage_row_with_percent(102, healthy.id, used_percent=30.0, reset_at=now_epoch + 300),
+        },
+        secondary={},
+    )
+    history_key = "history-probe-first-call"
+
+    class StickyRepository(_StubStickySessionsRepository):
+        async def insert_if_absent(self, key: str, account_id: str, kind: StickySessionKind) -> str:
+            assert (key, account_id, kind) == (history_key, probing.id, StickySessionKind.CODEX_SESSION)
+            runtime = balancer._runtime[account_id]
+            assert runtime.last_selected_at == now_epoch
+            assert runtime.health_version == 7
+            return account_id if claims_owner else healthy.id
+
+    sticky_repo = StickyRepository()
+    balancer = LoadBalancer(
+        lambda: _repo_factory(accounts_repo, usage_repo, sticky_repo), clock=VirtualClock(epoch_value=now_epoch)
+    )
+    balancer._runtime[probing.id] = RuntimeState(
+        health_tier=HEALTH_TIER_PROBING, last_selected_at=0.0, version=17, health_version=7
+    )
+
+    outcome = await balancer.select_account(
+        sticky_key=history_key,
+        sticky_kind=StickySessionKind.CODEX_SESSION,
+        sticky_source="history_session",
+        routing_strategy="usage_weighted",
+        lease_kind="stream",
+    )
+
+    runtime = balancer._runtime[probing.id]
+    if claims_owner:
+        assert outcome.account is not None and outcome.account.id == probing.id
+        assert outcome.lease is not None
+        assert runtime.last_selected_at == now_epoch
+        assert runtime.health_version == 8
+        await balancer.release_account_lease(outcome.lease)
+    else:
+        assert outcome.account is None
+        assert outcome.error_code == "hard_affinity_saturated"
+        assert outcome.lease is None
+        assert runtime.last_selected_at == 0.0
+        assert runtime.health_version == 7
 
 
 @pytest.mark.asyncio
@@ -5546,7 +5601,7 @@ async def test_shared_owner_lookup_session_reads_each_owner_key_exactly_once() -
     opened_context_count = 0
 
     @asynccontextmanager
-    async def context_stamping_repo_factory() -> AsyncIterator[ProxyRepositories]:
+    async def context_stamping_repo_factory() -> AsyncGenerator[ProxyRepositories]:
         # Stamp every bundle open with a distinct identifier so the events
         # recorded by the sticky repo prove which context issued each read;
         # the old per-lookup-session flow would record three distinct ids.

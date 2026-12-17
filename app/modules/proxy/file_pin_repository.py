@@ -7,7 +7,7 @@ from sqlalchemy import Integer, bindparam, text
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.elements import TextClause
 
-from app.db.dialect_sql import is_mysql
+from app.db.dialect_sql import cursor_rowcount, is_mysql
 from app.db.session import sqlite_writer_section
 
 _TABLE = "file_account_pins"
@@ -244,7 +244,7 @@ class FileAccountPinRepository:
                     build_file_account_pin_refresh(dialect_name=dialect_name),
                     params,
                 )
-                refreshed_account_id = account_id if (refreshed.rowcount or 0) > 0 else None
+                refreshed_account_id = account_id if cursor_rowcount(refreshed) > 0 else None
             else:
                 refreshed_account_id = (
                     await self._session.execute(

@@ -252,8 +252,7 @@ def _normalize_chat_tools(tools: list[JsonValue]) -> list[JsonValue]:
                 "parameters": function.get("parameters"),
             }
             strict = function.get("strict")
-            if isinstance(strict, bool):
-                normalized_tool["strict"] = strict
+            normalized_tool["strict"] = strict if isinstance(strict, bool) else False
             normalized.append(normalized_tool)
             continue
         if isinstance(tool_type, str):
@@ -266,6 +265,8 @@ def _normalize_chat_tools(tools: list[JsonValue]) -> list[JsonValue]:
                 continue
         name = tool.get("name")
         if isinstance(name, str) and name:
+            if tool_type == "function" and tool.get("strict") is None:
+                tool = {**tool, "strict": False}
             normalized.append(tool)
     return normalized
 

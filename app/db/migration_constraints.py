@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass
-from typing import Iterator
+from typing import Any, Generator
 
 import sqlalchemy as sa
 from sqlalchemy.engine import Connection
@@ -81,7 +81,7 @@ def foreign_keys_using_column(
         {"table_name": table_name},
     ).fetchall()
 
-    grouped: dict[str, dict[str, object]] = {}
+    grouped: dict[str, dict[str, Any]] = {}
     for constraint_name, column, referenced_table, referenced_column, update_rule, delete_rule in rows:
         entry = grouped.setdefault(
             str(constraint_name),
@@ -108,9 +108,9 @@ def foreign_keys_using_column(
         definitions.append(
             ForeignKeyDefinition(
                 name=name,
-                columns=tuple(columns),  # type: ignore[arg-type]
+                columns=tuple(columns),
                 referenced_table=str(entry["referenced_table"]),
-                referenced_columns=tuple(referenced_columns),  # type: ignore[arg-type]
+                referenced_columns=tuple(referenced_columns),
                 on_update=str(entry["on_update"]),
                 on_delete=str(entry["on_delete"]),
             )
@@ -124,7 +124,7 @@ def mariadb_fk_safe_alter(
     *,
     table_name: str,
     column_name: str,
-) -> Iterator[None]:
+) -> Generator[None]:
     """Run the wrapped statements with the column's foreign keys out of the way.
 
     A no-op on every dialect but MariaDB, which refuses to modify a column used

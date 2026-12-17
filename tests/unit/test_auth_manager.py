@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from datetime import datetime
 from types import SimpleNamespace
@@ -195,7 +195,7 @@ async def test_ensure_fresh_detached_refresh_owns_session_on_caller_cancel(monke
     scope_state = {"opened": False, "closed": False}
 
     @asynccontextmanager
-    async def _refresh_scope() -> AsyncIterator[AccountsRepositoryPort]:
+    async def _refresh_scope() -> AsyncGenerator[AccountsRepositoryPort]:
         scope_state["opened"] = True
         try:
             yield cast(AccountsRepositoryPort, owned_repo)
@@ -571,7 +571,7 @@ async def test_refresh_account_does_not_promote_unknown_workspace_into_taken_slo
 @pytest.mark.asyncio
 async def test_refresh_account_converts_upstream_route_failure_to_refresh_error(monkeypatch):
     @asynccontextmanager
-    async def fake_background_session() -> AsyncIterator[object]:
+    async def fake_background_session() -> AsyncGenerator[object]:
         yield object()
 
     async def fail_resolve_route(*_args: object, **_kwargs: object) -> None:
@@ -826,7 +826,7 @@ async def test_ensure_fresh_singleflight_coalesces_owned_and_nonowned_sessions(m
         )
 
     @asynccontextmanager
-    async def _refresh_scope() -> AsyncIterator[AccountsRepositoryPort]:
+    async def _refresh_scope() -> AsyncGenerator[AccountsRepositoryPort]:
         scope_state["opened"] = True
         try:
             yield cast(AccountsRepositoryPort, owned_repo)
@@ -2055,6 +2055,42 @@ async def test_persist_cas_deadline_lands_final_guarded_persist(monkeypatch):
     # landed. No unconditional (``expected=None``) write was ever issued.
     assert len(repo.update_attempts) == 2
     assert None not in repo.update_attempts
+
+
+@pytest.mark.asyncio
+async def test_permanent_refresh_reauth_blocked_reason_publishes_routing_invalidation(monkeypatch):
+    encryptor = TokenEncryptor()
+    account = Account(
+        id="acc_auth_manager_token_revoked",
+        email="user@example.com",
+        plan_type="pro",
+        access_token_encrypted=encryptor.encrypt("access-old"),
+        refresh_token_encrypted=encryptor.encrypt("refresh-old"),
+        id_token_encrypted=encryptor.encrypt("id-old"),
+        last_refresh=utcnow(),
+        status=AccountStatus.ACTIVE,
+        deactivation_reason=None,
+    )
+    repo = _DummyRepo()
+    repo.accounts_by_id[account.id] = account
+    manager = AuthManager(cast(AccountsRepositoryPort, repo))
+    routing_marks: list[str] = []
+    monkeypatch.setattr(
+        auth_manager_module,
+        "mark_account_routing_unavailable",
+        lambda account_id: routing_marks.append(account_id),
+    )
+
+    result = await manager._handle_permanent_refresh_failure(
+        account,
+        RefreshError("token_revoked", "access token revoked", True),
+        auth_manager_module._refresh_token_material_fingerprint(manager._encryptor, account.refresh_token_encrypted),
+    )
+
+    assert result is None
+    assert account.status == AccountStatus.REAUTH_REQUIRED
+    assert account.deactivation_reason == "Authentication token revoked - re-login required"
+    assert routing_marks == [account.id]
 
 
 class _TokenCasPeerRotationOnFinalPersistRepo(_DummyRepo):

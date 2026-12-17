@@ -26,7 +26,7 @@ from sqlalchemy import delete, select, update
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.exc import IntegrityError
 
-from app.db.dialect_sql import dialect_upsert, is_mysql
+from app.db.dialect_sql import cursor_rowcount, dialect_upsert, is_mysql
 from app.db.models import ResetCreditRedeemClaim, ResetCreditRedeemRequest
 from app.db.session import SessionLocal, close_session
 
@@ -75,7 +75,7 @@ async def try_acquire_redeem_claim(
                 .where(ResetCreditRedeemClaim.expires_at < now)
                 .values(holder_id=holder_id, expires_at=lease_expires_at)
             )
-            if (taken.rowcount or 0) > 0:
+            if cursor_rowcount(taken) > 0:
                 await session.commit()
                 return True
             try:
@@ -153,7 +153,7 @@ async def renew_redeem_claim(
             .values(expires_at=now + timedelta(seconds=lease_seconds))
         )
         await session.commit()
-        return (result.rowcount or 0) > 0
+        return cursor_rowcount(result) > 0
     finally:
         await close_session(session)
 

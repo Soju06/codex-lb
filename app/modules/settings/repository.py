@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
+from typing import Any
 
 from sqlalchemy import func, select
 from sqlalchemy.dialects.mysql import insert as mysql_insert
@@ -87,6 +88,7 @@ class SettingsRepository:
             auto_redeem_reset_credits_before_expiry=False,
             show_reset_credit_expiry_badge=True,
             routing_strategy="capacity_weighted",
+            subagent_account_preference="off",
             relative_availability_power=2.0,
             relative_availability_top_k=5,
             single_account_id=None,
@@ -109,7 +111,7 @@ class SettingsRepository:
             limit_warmup_model="auto",
             limit_warmup_prompt="Say OK.",
             limit_warmup_cooldown_seconds=3600,
-            limit_warmup_exhausted_threshold_percent=99.0,
+            limit_warmup_exhausted_threshold_percent=0.0,
             limit_warmup_idle_threshold_percent=1.0,
             limit_warmup_min_available_percent=100.0,
             weekly_pace_working_days="0,1,2,3,4,5,6",
@@ -181,6 +183,7 @@ class SettingsRepository:
         auto_redeem_reset_credits_before_expiry: bool | None = None,
         show_reset_credit_expiry_badge: bool | None = None,
         routing_strategy: str | None = None,
+        subagent_account_preference: str | None = None,
         relative_availability_power: float | None = None,
         relative_availability_top_k: int | None = None,
         single_account_id: str | None = None,
@@ -346,6 +349,8 @@ class SettingsRepository:
             settings.show_reset_credit_expiry_badge = show_reset_credit_expiry_badge
         if routing_strategy is not None:
             settings.routing_strategy = routing_strategy
+        if subagent_account_preference is not None:
+            settings.subagent_account_preference = subagent_account_preference
         if relative_availability_power is not None:
             settings.relative_availability_power = relative_availability_power
         if relative_availability_top_k is not None:
@@ -592,7 +597,7 @@ class ModelContextWindowOverridesRepository:
         insert_fn = _UPSERT_INSERT_FNS.get(dialect)
         if insert_fn is None:
             raise RuntimeError(f"model_context_window_overrides upsert unsupported for dialect={dialect!r}")
-        statement = insert_fn(ModelContextWindowOverride).values(slug=slug, context_window=context_window)
+        statement: Any = insert_fn(ModelContextWindowOverride).values(slug=slug, context_window=context_window)
         if is_mysql(dialect):
             # MySQL targets the slug primary key directly.
             await self._session.execute(

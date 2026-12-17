@@ -7,7 +7,7 @@ from sqlalchemy import delete, func, insert, literal, select, text
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.exceptions import DashboardRateLimitError
-from app.db.dialect_sql import is_mysql
+from app.db.dialect_sql import cursor_rowcount, is_mysql
 from app.db.models import RateLimitAttempt
 
 #: How long a recorded attempt is kept before the periodic sweep deletes it.
@@ -135,7 +135,7 @@ class DatabaseRateLimiter:
         )
         # rowcount is the dialect-neutral verdict (MySQL has no RETURNING): the
         # guarded INSERT ... SELECT changes no rows when the window is full.
-        inserted = (raw_result.rowcount or 0) > 0
+        inserted = cursor_rowcount(raw_result) > 0
         await session.commit()
 
         if not inserted:

@@ -30,10 +30,15 @@ from app.core.clients.thread_cache_identity import (
 from app.core.clients.thread_cache_identity import (
     effective_thread_cache_identity_mode as _effective_thread_cache_identity_mode,
 )
+from app.core.clock import Clock, Scheduler
 from app.core.config.dashboard_overrides import with_dashboard_overrides
 from app.core.config.settings import get_settings
 from app.core.config.settings_cache import get_settings_cache
-from app.core.errors import openai_error
+from app.core.errors import (
+    PREVIOUS_RESPONSE_OWNER_UNAVAILABLE_CODE,
+    PREVIOUS_RESPONSE_OWNER_UNAVAILABLE_MESSAGE,
+    openai_error,
+)
 from app.core.openai.exceptions import ClientPayloadError
 from app.core.openai.models import CompactResponsePayload
 from app.core.openai.requests import ResponsesCompactRequest
@@ -62,6 +67,7 @@ from app.modules.proxy.affinity import (
     _resolve_prompt_cache_key,
     _sticky_key_from_turn_state_header,
     _thread_codex_session_affinity,
+    _turn_state_header_present,
 )
 from app.modules.proxy.affinity_observation import AffinityObservation
 from app.modules.proxy.api_key_usage import estimate_api_key_request_usage
@@ -74,18 +80,20 @@ from app.modules.proxy.helpers import (
     _normalize_error_code,
     _parse_openai_error,
     classify_upstream_failure,
+    keeps_account_in_the_walk,
 )
 from app.modules.proxy.load_balancer import (
+    SECURITY_WORK_AUTHORIZED_ACCOUNTS_EXHAUSTED,
     AccountConcurrencyCaps,
     AccountLease,
     AccountSelection,
     effective_account_concurrency_caps,
 )
 from app.modules.proxy.replay_safety import (
-    project_responses_input_for_account_neutral_fresh_replay,
-    responses_input_suffix_retains_prior_output,
+    project_responses_input_retaining_prior_output,
     responses_payload_is_account_neutral_fresh_replay,
 )
+from app.modules.proxy.request_policy import client_reasoning_effort_for_log
 from app.modules.proxy.selection_errors import selection_failure_response
 from app.modules.proxy.work_admission import AdmissionLease, WorkAdmissionController
 
@@ -109,6 +117,11 @@ def _compact_turn_state_session_identity(session_key: object | None, session: ob
 
 
 class _CompactServiceProtocol(Protocol):
+    _clock: Clock
+    _scheduler: Scheduler
+
+    def _remaining_budget_seconds(self, deadline: float) -> float: ...
+
     _encryptor: Any
     _load_balancer: Any
     _repo_factory: Any
@@ -122,7 +135,11 @@ class _CompactServiceProtocol(Protocol):
     def _raise_for_unsupported_input_image_references(self, payload: ResponsesCompactRequest) -> None: ...
 
     async def _resolve_file_account_for_responses(
-        self, payload: ResponsesCompactRequest, headers: Mapping[str, str]
+        self,
+        payload: ResponsesCompactRequest,
+        headers: Mapping[str, str],
+        *,
+        trim_compact_input: bool = True,
     ) -> str | None: ...
 
     async def _resolve_forwarded_file_account_for_responses(
@@ -135,7 +152,13 @@ class _CompactServiceProtocol(Protocol):
     ) -> str | None: ...
 
     async def _acquire_account_response_create_lease_or_overload(
-        self, *, account_id: str, request_id: str, surface: str, concurrency_caps: AccountConcurrencyCaps
+        self,
+        *,
+        account_id: str,
+        request_id: str,
+        surface: str,
+        concurrency_caps: AccountConcurrencyCaps,
+        protected_until: float | None = None,
     ) -> AccountLease: ...
 
     async def _resolve_upstream_route_for_account(
@@ -215,10 +238,6 @@ def _service_get_settings_cache() -> Any:
     return _service_global_or("get_settings_cache", get_settings_cache)()
 
 
-def _service_time() -> Any:
-    return _service_global_or("time", time)
-
-
 def _service_core_compact_responses() -> _CompactResponses:
     return _service_global_or("core_compact_responses", core_compact_responses)
 
@@ -259,8 +278,8 @@ def _request_kind_from_headers(headers: Mapping[str, str]) -> str:
     return "normal"
 
 
-def _remaining_budget_seconds(deadline: float) -> float:
-    return cast(Callable[[float], float], _service_global("_remaining_budget_seconds"))(deadline)
+def _remaining_budget_seconds(proxy: _CompactServiceProtocol, deadline: float) -> float:
+    return proxy._remaining_budget_seconds(deadline)
 
 
 def _compact_upstream_call_budget_reserve_seconds(remaining_budget: float) -> float:
@@ -544,34 +563,7 @@ def _compact_replay_history_retains_prior_output(input_items: list[JsonValue]) -
     transcript walk can actually refute.
     """
 
-    last_assistant_index: int | None = None
-    for index in range(len(input_items) - 1, -1, -1):
-        item = input_items[index]
-        if isinstance(item, dict) and item.get("type") in (None, "message") and item.get("role") == "assistant":
-            last_assistant_index = index
-            break
-    # ``responses_input_suffix_retains_prior_output`` requires a non-empty
-    # stored prefix, so a history that opens with (or lacks) assistant output
-    # cannot be proven and stays owner-bound.
-    if last_assistant_index is None or last_assistant_index == 0:
-        return False
-    # The projection is an identity transform for input that already passed
-    # the account-neutral fresh-replay gate (no server-assigned ids, no
-    # reasoning or omitted bookkeeping types survive that gate), but it is the
-    # shared authority for recognizing the canonical Responses-Lite developer
-    # instruction behind an ``additional_tools`` bundle — without that index
-    # the suffix walk would reject every Lite full resend.
-    projection = project_responses_input_for_account_neutral_fresh_replay(
-        input_items,
-        stored_count=last_assistant_index,
-    )
-    if projection is None:
-        return False
-    return responses_input_suffix_retains_prior_output(
-        projection.input_items,
-        stored_count=projection.stored_prefix_count,
-        canonical_lite_developer_index=projection.canonical_lite_developer_index,
-    )
+    return project_responses_input_retaining_prior_output(input_items) is not None
 
 
 def _compact_account_neutral_replay_payload(
@@ -787,7 +779,7 @@ class _CompactMixin:
         useragent, useragent_group, conversation_id = _request_log_client_fields(headers)
         request_kind = _request_kind_from_headers(headers)
         request_id = get_request_id() or ensure_request_id(None)
-        start = _service_time().monotonic()
+        start = proxy._clock.monotonic()
         base_settings = _service_get_settings()
         deadline = start + base_settings.compact_request_budget_seconds
         account_id_value: str | None = None
@@ -805,161 +797,22 @@ class _CompactMixin:
         route_fail_closed_reason: str | None = None
         settlement_attempted = False
 
-        async def settle_compact_usage(
-            *,
-            api_key: ApiKeyData | None,
-            api_key_reservation: ApiKeyUsageReservationData | None,
-            response: CompactResponsePayload | None,
-            request_service_tier: str | None,
-        ) -> None:
-            nonlocal settlement_attempted
-            if settlement_attempted:
-                return
-            if forwarded_request and response is None:
-                # A forwarded receiver has not transferred cleanup ownership
-                # until its successful HTTP 200. Every error before that
-                # acknowledgement remains the origin's single release path.
-                return
-            settlement_attempted = True
-            await proxy._settle_compact_api_key_usage(
-                api_key=api_key,
-                api_key_reservation=api_key_reservation,
-                response=response,
-                request_service_tier=request_service_tier,
-            )
-
-        proxy._raise_for_unsupported_input_image_references(payload)
-        try:
-            rewritten_file_account_id = await proxy._resolve_forwarded_file_account_for_responses(
-                payload,
-                headers,
-                forwarded_file_owner_account_id=forwarded_file_owner_account_id,
-                require_forwarded_file_owner=forwarded_request,
-            )
-        except ProxyResponseError:
-            if not forwarded_request and api_key is not None and api_key_reservation is not None:
-                try:
-                    await settle_compact_usage(
-                        api_key=api_key,
-                        api_key_reservation=api_key_reservation,
-                        response=None,
-                        request_service_tier=_service_tier_from_compact_payload(payload),
-                    )
-                except Exception:
-                    logger.warning(
-                        "Failed to settle compact API key reservation after owner lookup failure",
-                        exc_info=True,
-                    )
-            raise
-        except asyncio.CancelledError:
-            if not forwarded_request and api_key is not None and api_key_reservation is not None:
-                try:
-                    await settle_compact_usage(
-                        api_key=api_key,
-                        api_key_reservation=api_key_reservation,
-                        response=None,
-                        request_service_tier=_service_tier_from_compact_payload(payload),
-                    )
-                except Exception:
-                    logger.warning(
-                        "Failed to settle compact API key reservation after cancelled owner lookup",
-                        exc_info=True,
-                    )
-            raise
-        settings = await _service_get_settings_cache().get()
-        # C2-3 resilience toggles: this request's snapshot, bound for the client.
-        resilience = bind_resilience_toggles(settings, startup_settings=base_settings)
-        concurrency_caps = effective_account_concurrency_caps(settings)
-        prefer_earlier_reset = settings.prefer_earlier_reset_accounts
-        # Resolved once per request: API-key override, then the fleet value read
-        # off the *overlaid* settings (dashboard over environment over default),
-        # never the raw dashboard row whose column is NULL until an operator sets
-        # it. See the matching comment in ``streaming/retry.py``.
-        thread_cache_identity_mode, thread_cache_identity_from_key = _effective_thread_cache_identity_mode(
-            api_key, with_dashboard_overrides(base_settings)
-        )
-        affinity = _sticky_key_for_compact_request(
-            payload,
-            headers,
-            codex_session_affinity=codex_session_affinity,
-            openai_cache_affinity=openai_cache_affinity,
-            openai_cache_affinity_max_age_seconds=settings.openai_cache_affinity_max_age_seconds,
-            sticky_threads_enabled=settings.sticky_threads_enabled,
-            api_key=api_key,
-        )
-        affinity_observation = AffinityObservation.from_policy(affinity)
-        _maybe_log_proxy_request_shape(
-            "compact",
-            payload,
-            headers,
-            sticky_kind=affinity_observation.kind,
-            sticky_key_source=affinity_observation.source,
-            derivation_outcome=affinity.prompt_cache_derivation_outcome,
-            prompt_cache_key_set=_prompt_cache_key_from_request_model(payload) is not None,
-            thread_cache_identity_mode=thread_cache_identity_mode,
-            thread_cache_identity_from_key=thread_cache_identity_from_key,
-        )
-        routing_strategy = _routing_strategy(settings)
-        turn_state_owner_account_id: str | None = None
-        turn_state = _sticky_key_from_turn_state_header(headers)
-        if turn_state is not None:
-            turn_state_owner_account_id = await proxy._resolve_compact_turn_state_owner(
-                turn_state=turn_state,
-                api_key=api_key,
-                fail_on_missing=not _is_synthesized_turn_state(turn_state),
-            )
-        previous_response_id = getattr(payload, "previous_response_id", None)
-        previous_response_preferred_account_id: str | None = None
-        previous_response_lookup_session_id: str | None = None
-        if isinstance(previous_response_id, str) and previous_response_id.strip():
-            previous_response_id = previous_response_id.strip()
-            previous_response_lookup_session_id = _owner_lookup_session_id_from_headers(headers)
-            previous_response_preferred_account_id = await proxy._resolve_websocket_previous_response_owner(
-                previous_response_id=previous_response_id,
-                api_key=api_key,
-                session_id=previous_response_lookup_session_id,
-                surface="compact",
-            )
-            if previous_response_preferred_account_id is None:
-                selection_inputs = await proxy._load_balancer._load_selection_inputs(
-                    model=payload.model,
-                    additional_limit_name=None,
-                    account_ids=api_key.assigned_account_ids
-                    if api_key is not None and api_key.account_assignment_scope_enabled
-                    else None,
-                )
-                if len(selection_inputs.accounts) != 1:
-                    message = "Previous response owner account is unavailable; retry later."
-                    _record_continuity_fail_closed(
-                        surface="compact",
-                        reason="owner_account_unavailable",
-                        previous_response_id=previous_response_id,
-                        session_id=previous_response_lookup_session_id,
-                        upstream_error_code="owner_lookup_miss",
-                    )
-                    raise ProxyResponseError(
-                        502,
-                        openai_error(
-                            "previous_response_owner_unavailable",
-                            message,
-                            error_type="server_error",
-                        ),
-                    )
-
-        # File pins are account ownership, not locality. Resolved turn-state or
-        # previous-response owners above still take precedence (and conflicts
-        # fail closed), while process-session/prompt-cache hints never hide a
-        # known file owner.
-        preferred_account_id = resolve_required_account_id(
-            ("turn state", turn_state_owner_account_id),
-            ("previous response", previous_response_preferred_account_id),
-            ("input file", rewritten_file_account_id),
-        )
         deferred_stream_health: list[tuple[Account, Any, str, int | None]] = []
-        deferred_http_500_health: list[tuple[Account, ProxyResponseError, int]] = []
+        deferred_http_500_health: list[tuple[Account, ProxyResponseError, int, int]] = []
         deferred_proxy_health: list[tuple[Account, ProxyResponseError]] = []
         deferred_permanent_health: list[tuple[Account, str]] = []
-        settlement_attempted = False
+
+        async def record_http_500_health(
+            account: Account,
+            exc: ProxyResponseError,
+            extra_ordinary_errors: int,
+            extra_capacity_errors: int,
+        ) -> None:
+            await proxy._handle_proxy_error(account, exc)
+            if extra_capacity_errors > 0:
+                await proxy._load_balancer.record_model_capacity_errors(account, extra_capacity_errors)
+            if extra_ordinary_errors > 0:
+                await proxy._load_balancer.record_errors(account, extra_ordinary_errors)
 
         async def flush_deferred_health() -> None:
             stream_pending = list(deferred_stream_health)
@@ -985,10 +838,11 @@ class _CompactMixin:
                         request_id,
                         exc_info=True,
                     )
-            for failed_account, failed_exc, extra_error_count in http_500_pending:
+            for failed_account, failed_exc, extra_ordinary_errors, extra_capacity_errors in http_500_pending:
                 try:
-                    await proxy._handle_proxy_error(failed_account, failed_exc)
-                    await proxy._load_balancer.record_errors(failed_account, extra_error_count)
+                    await record_http_500_health(
+                        failed_account, failed_exc, extra_ordinary_errors, extra_capacity_errors
+                    )
                 except Exception:
                     logger.warning(
                         "Failed to flush deferred compact HTTP 500 health account_id=%s request_id=%s",
@@ -1025,6 +879,13 @@ class _CompactMixin:
             request_service_tier: str | None,
         ) -> None:
             nonlocal settlement_attempted
+            if settlement_attempted:
+                return
+            if forwarded_request and response is None:
+                # A forwarded receiver has not transferred cleanup ownership
+                # until its successful HTTP 200. Every error before that
+                # acknowledgement remains the origin's single release path.
+                return
             settlement_attempted = True
             settlement_error: ProxyResponseError | None = None
             try:
@@ -1076,6 +937,191 @@ class _CompactMixin:
             if settlement_error is not None:
                 raise settlement_error
 
+        async def settle_compact_usage_before_owner_exit(log_message: str) -> None:
+            """Settle a pre-selection reservation before propagating an owner error."""
+            if forwarded_request or api_key is None or api_key_reservation is None:
+                return
+            try:
+                await settle_compact_usage(
+                    api_key=api_key,
+                    api_key_reservation=api_key_reservation,
+                    response=None,
+                    request_service_tier=_service_tier_from_compact_payload(payload),
+                )
+            except ProxyResponseError as exc:
+                if exc.failure_phase == "usage_settlement" and exc.reservation_released:
+                    # The fail-safe release is confirmed. Preserve the original
+                    # owner error instead of replacing it with a cleanup warning.
+                    logger.warning(log_message, exc_info=True)
+                    return
+                raise
+
+        try:
+            proxy._raise_for_unsupported_input_image_references(payload)
+            rewritten_file_account_id = await proxy._resolve_forwarded_file_account_for_responses(
+                payload,
+                headers,
+                forwarded_file_owner_account_id=forwarded_file_owner_account_id,
+                require_forwarded_file_owner=forwarded_request,
+            )
+        except asyncio.CancelledError:
+            await settle_compact_usage_before_owner_exit(
+                "Failed to settle compact API key reservation after cancelled owner lookup"
+            )
+            raise
+        except Exception:
+            await settle_compact_usage_before_owner_exit(
+                "Failed to settle compact API key reservation after owner lookup failure"
+            )
+            raise
+        settings = await _service_get_settings_cache().get()
+        # C2-3 resilience toggles: this request's snapshot, bound for the client.
+        resilience = bind_resilience_toggles(settings, startup_settings=base_settings)
+        concurrency_caps = effective_account_concurrency_caps(settings)
+        prefer_earlier_reset = settings.prefer_earlier_reset_accounts
+        # Resolved once per request: API-key override, then the fleet value read
+        # off the *overlaid* settings (dashboard over environment over default),
+        # never the raw dashboard row whose column is NULL until an operator sets
+        # it. See the matching comment in ``streaming/retry.py``.
+        thread_cache_identity_mode, thread_cache_identity_from_key = _effective_thread_cache_identity_mode(
+            api_key, with_dashboard_overrides(base_settings)
+        )
+        affinity = _sticky_key_for_compact_request(
+            payload,
+            headers,
+            codex_session_affinity=codex_session_affinity,
+            openai_cache_affinity=openai_cache_affinity,
+            openai_cache_affinity_max_age_seconds=settings.openai_cache_affinity_max_age_seconds,
+            sticky_threads_enabled=settings.sticky_threads_enabled,
+            api_key=api_key,
+        )
+        affinity_observation = AffinityObservation.from_policy(affinity)
+        _maybe_log_proxy_request_shape(
+            "compact",
+            payload,
+            headers,
+            sticky_kind=affinity_observation.kind,
+            sticky_key_source=affinity_observation.source,
+            derivation_outcome=affinity.prompt_cache_derivation_outcome,
+            prompt_cache_key_set=_prompt_cache_key_from_request_model(payload) is not None,
+            thread_cache_identity_mode=thread_cache_identity_mode,
+            thread_cache_identity_from_key=thread_cache_identity_from_key,
+        )
+        routing_strategy = _routing_strategy(settings)
+        turn_state_owner_account_id: str | None = None
+        turn_state_header_present = _turn_state_header_present(headers)
+        turn_state = _sticky_key_from_turn_state_header(headers)
+        synthesized_turn_state = turn_state is not None and _is_synthesized_turn_state(turn_state)
+        try:
+            if turn_state is not None:
+                turn_state_owner_account_id = await proxy._resolve_compact_turn_state_owner(
+                    turn_state=turn_state,
+                    api_key=api_key,
+                    fail_on_missing=not synthesized_turn_state,
+                )
+            previous_response_id = getattr(payload, "previous_response_id", None)
+            previous_response_preferred_account_id: str | None = None
+            owner_miss_fallback_account_id: str | None = None
+            previous_response_lookup_session_id: str | None = None
+            if isinstance(previous_response_id, str) and previous_response_id.strip():
+                previous_response_id = previous_response_id.strip()
+                previous_response_lookup_session_id = _owner_lookup_session_id_from_headers(headers)
+                previous_response_preferred_account_id = await proxy._resolve_websocket_previous_response_owner(
+                    previous_response_id=previous_response_id,
+                    api_key=api_key,
+                    session_id=previous_response_lookup_session_id,
+                    surface="compact",
+                )
+            if (
+                (
+                    (isinstance(previous_response_id, str) and previous_response_id.strip())
+                    or (synthesized_turn_state and rewritten_file_account_id is None)
+                )
+                and previous_response_preferred_account_id is None
+                and turn_state_owner_account_id is None
+            ):
+                # File pins and unresolved client turn-state are hard
+                # continuity boundaries. Header normalization maps blanks
+                # to None, so preserve physical presence for this decision.
+                if rewritten_file_account_id is not None or (turn_state_header_present and not synthesized_turn_state):
+                    selection_candidates: tuple[Account, ...] = ()
+                else:
+                    # Preserve the compatibility fallback for an owner miss
+                    # when exactly one subscription account is in scope.
+                    # Routing eligibility cannot identify a missing owner.
+                    try:
+                        selection_candidates = await proxy._load_balancer.list_continuity_owner_candidates(
+                            account_ids=(
+                                api_key.assigned_account_ids
+                                if api_key is not None and api_key.account_assignment_scope_enabled
+                                else None
+                            ),
+                        )
+                    except Exception:
+                        logger.exception(
+                            "Failed to list compact owner-miss candidates request_id=%s",
+                            request_id,
+                        )
+                        selection_candidates = ()
+                if len(selection_candidates) != 1:
+                    await settle_compact_usage_before_owner_exit(
+                        "Failed to settle compact API key reservation after previous-response owner fail-closed"
+                    )
+                    message = PREVIOUS_RESPONSE_OWNER_UNAVAILABLE_MESSAGE
+                    _record_continuity_fail_closed(
+                        surface="compact",
+                        reason="owner_account_unavailable",
+                        previous_response_id=previous_response_id,
+                        session_id=previous_response_lookup_session_id,
+                        upstream_error_code="owner_lookup_miss",
+                    )
+                    raise ProxyResponseError(
+                        502,
+                        openai_error(
+                            PREVIOUS_RESPONSE_OWNER_UNAVAILABLE_CODE,
+                            message,
+                            error_type="server_error",
+                        ),
+                    )
+                owner_miss_fallback_account_id = selection_candidates[0].id
+        except asyncio.CancelledError:
+            await settle_compact_usage_before_owner_exit(
+                "Failed to settle compact API key reservation after cancelled owner lookup"
+            )
+            raise
+        except Exception:
+            await settle_compact_usage_before_owner_exit(
+                "Failed to settle compact API key reservation after owner lookup failure"
+            )
+            raise
+
+        # File pins are account ownership, not locality. Resolved turn-state or
+        # previous-response owners above still take precedence (and conflicts
+        # fail closed), while process-session/prompt-cache hints never hide a
+        # known file owner.
+        try:
+            preferred_account_id = resolve_required_account_id(
+                ("turn state", turn_state_owner_account_id),
+                ("previous response", previous_response_preferred_account_id),
+                ("input file", rewritten_file_account_id),
+            )
+        except asyncio.CancelledError:
+            await settle_compact_usage_before_owner_exit(
+                "Failed to settle compact API key reservation after cancelled owner conflict resolution"
+            )
+            raise
+        except Exception:
+            await settle_compact_usage_before_owner_exit(
+                "Failed to settle compact API key reservation after owner conflict resolution"
+            )
+            raise
+
+        if owner_miss_fallback_account_id is not None:
+            preferred_account_id = resolve_required_account_id(
+                ("resolved owner", preferred_account_id),
+                ("sole owner-miss candidate", owner_miss_fallback_account_id),
+            )
+
         async def settle_on_terminal_exit() -> None:
             if settlement_attempted:
                 return
@@ -1086,12 +1132,17 @@ class _CompactMixin:
                     response=None,
                     request_service_tier=request_service_tier,
                 )
-            except Exception:
-                logger.warning(
-                    "Failed to settle compact reservation after unexpected exit request_id=%s",
-                    request_id,
-                    exc_info=True,
-                )
+            except ProxyResponseError as exc:
+                if exc.failure_phase == "usage_settlement" and exc.reservation_released:
+                    # The reservation is known to be released; keep the
+                    # original terminal error as the externally visible one.
+                    logger.warning(
+                        "Compact reservation settlement failed after fail-safe release request_id=%s",
+                        request_id,
+                        exc_info=True,
+                    )
+                    return
+                raise
 
         async def record_or_defer_proxy_health(
             failed_account: Account,
@@ -1134,29 +1185,30 @@ class _CompactMixin:
                 account_response_create_lease: AccountLease | None = None,
             ) -> CompactResponsePayload:
                 nonlocal route_fallback_used, route_mode, route_pool_id, route_endpoint_id
-                access_token = proxy._encryptor.decrypt(target.access_token_encrypted)
-                account_id = _header_account_id(target.chatgpt_account_id)
-                remaining_budget = _remaining_budget_seconds(deadline)
-                if remaining_budget <= 0:
-                    logger.warning(
-                        "Compact request budget exhausted before upstream call request_id=%s account_id=%s",
-                        request_id,
-                        target.id,
-                    )
-                    _raise_proxy_budget_exhausted()
                 create_lease: AdmissionLease | None = None
                 timeout_tokens: Any | None = None
                 try:
+                    access_token = proxy._encryptor.decrypt(target.access_token_encrypted)
+                    account_id = _header_account_id(target.chatgpt_account_id)
+                    remaining_budget = _remaining_budget_seconds(proxy, deadline)
+                    if remaining_budget <= 0:
+                        logger.warning(
+                            "Compact request budget exhausted before upstream call request_id=%s account_id=%s",
+                            request_id,
+                            target.id,
+                        )
+                        _raise_proxy_budget_exhausted()
                     if account_response_create_lease is None:
                         account_response_create_lease = await proxy._acquire_account_response_create_lease_or_overload(
                             account_id=target.id,
                             request_id=request_id,
                             surface="compact",
                             concurrency_caps=concurrency_caps,
+                            protected_until=deadline,
                         )
                     create_lease = await proxy._get_work_admission().acquire_response_create(compact=True)
                     route = await proxy._resolve_upstream_route_for_account(target, operation="compact")
-                    remaining_budget = _remaining_budget_seconds(deadline)
+                    remaining_budget = _remaining_budget_seconds(proxy, deadline)
                     if remaining_budget <= 0:
                         logger.warning(
                             "Compact request budget exhausted after admission waits request_id=%s account_id=%s",
@@ -1191,7 +1243,7 @@ class _CompactMixin:
                             upstream_budget,
                             remaining_budget,
                         )
-                        response = await asyncio.wait_for(
+                        response = await proxy._scheduler.wait_for(
                             _call_with_supported_optional_kwargs(
                                 _service_core_compact_responses(),
                                 payload,
@@ -1293,10 +1345,27 @@ class _CompactMixin:
             # account.
             owner_quota_failover_eligible = False
             require_security_work_authorized = False
+            # A security-work retry can consume the normal compact account
+            # budget on the ordinary account and the final authorized account
+            # before the selector reports that the authorized pool is
+            # exhausted. Reserve one bounded extra iteration for that
+            # transition back to ordinary failover; ordinary compact retries
+            # keep their existing account-attempt budget.
+            security_fallback_attempt_available = False
             estimated_lease_tokens = _estimated_lease_tokens_from_request_usage_budget(
                 estimate_api_key_request_usage(payload)
             )
-            for _account_attempt in range(_compact_max_account_attempts()):
+            account_attempt = 0
+            while account_attempt < _compact_max_account_attempts() or security_fallback_attempt_available:
+                # The authorized retry pool gets at most one iteration beyond
+                # the normal compact account budget.  Consume that allowance
+                # as soon as the extra iteration starts; otherwise each
+                # authorized-account failure leaves the flag set and can keep
+                # the loop running past the bounded fallback budget.
+                if security_fallback_attempt_available and account_attempt >= _compact_max_account_attempts():
+                    security_fallback_attempt_available = False
+                _account_attempt = account_attempt
+                account_attempt += 1
                 selection = await proxy._select_account_with_budget_compatible(
                     deadline,
                     request_id=request_id,
@@ -1319,7 +1388,11 @@ class _CompactMixin:
                 if not account:
                     if (
                         require_security_work_authorized
-                        and selection.error_code == _no_security_work_authorized_accounts_code()
+                        and selection.error_code
+                        in (
+                            _no_security_work_authorized_accounts_code(),
+                            SECURITY_WORK_AUTHORIZED_ACCOUNTS_EXHAUSTED,
+                        )
                         and last_exc is not None
                     ):
                         logger.info(
@@ -1328,6 +1401,7 @@ class _CompactMixin:
                             request_id,
                         )
                         require_security_work_authorized = False
+                        security_fallback_attempt_available = False
                         selection = await proxy._select_account_with_budget_compatible(
                             deadline,
                             request_id=request_id,
@@ -1492,7 +1566,7 @@ class _CompactMixin:
                 assert account is not None
                 account_id_value = account.id
                 selected_account_response_create_lease = selection.lease
-                remaining_budget = _remaining_budget_seconds(deadline)
+                remaining_budget = _remaining_budget_seconds(proxy, deadline)
                 if remaining_budget <= 0:
                     logger.warning("Compact request budget exhausted before freshness check request_id=%s", request_id)
                     await proxy._load_balancer.release_account_lease(selected_account_response_create_lease)
@@ -1676,7 +1750,7 @@ class _CompactMixin:
                     await proxy._load_balancer.release_account_lease(selected_account_response_create_lease)
                     selected_account_response_create_lease = None
                     raise
-                remaining_budget = _remaining_budget_seconds(deadline)
+                remaining_budget = _remaining_budget_seconds(proxy, deadline)
                 if remaining_budget <= 0:
                     logger.warning(
                         "Compact request budget exhausted after freshness check request_id=%s account_id=%s",
@@ -1697,6 +1771,8 @@ class _CompactMixin:
 
                 safe_retry_budget = _compact_same_contract_retry_budget()
                 transient_retries = 0
+                extra_ordinary_errors = 0
+                extra_capacity_errors = 0
                 refresh_retry_used = False
                 transient_exhausted = False
                 while True:
@@ -1751,7 +1827,7 @@ class _CompactMixin:
                                 transient_exhausted = True
                                 break
                             try:
-                                remaining_budget = _remaining_budget_seconds(deadline)
+                                remaining_budget = _remaining_budget_seconds(proxy, deadline)
                                 if remaining_budget <= 0:
                                     logger.warning(
                                         "Compact request budget exhausted before forced refresh retry request_id=%s "
@@ -1918,12 +1994,28 @@ class _CompactMixin:
                                 break
                             refresh_retry_used = True
                             continue
+                        error = _parse_openai_error(exc.payload)
+                        code = _normalize_error_code(
+                            error.code if error else None,
+                            error.type if error else None,
+                        )
                         if exc.status_code == 500:
+                            classified = classify_upstream_failure(
+                                error_code=code,
+                                error=_upstream_error_from_openai(error),
+                                http_status=exc.status_code,
+                                phase="first_event",
+                            )
+                            keep_account_in_walk = keeps_account_in_the_walk(classified)
                             transient_retries += 1
                             if (
                                 transient_retries < _max_transient_same_account_retries()
-                                and _remaining_budget_seconds(deadline) > 0
+                                and _remaining_budget_seconds(proxy, deadline) > 0
                             ):
+                                if keep_account_in_walk:
+                                    extra_capacity_errors += 1
+                                else:
+                                    extra_ordinary_errors += 1
                                 delay = backoff_seconds(transient_retries)
                                 logger.info(
                                     "Transient compact error, retrying same account "
@@ -1944,28 +2036,30 @@ class _CompactMixin:
                                 account.id,
                                 transient_retries,
                             )
+                            # A 500 takes this branch instead of the failover
+                            # decision below, so the account-selection answer is
+                            # taken here: a rejection that describes the
+                            # requested model rather than the account must leave
+                            # the account in the walk, or the next selection is
+                            # pushed onto a sibling that cannot serve the model
+                            # either.
+                            health = (account, exc, extra_ordinary_errors, extra_capacity_errors)
                             if api_key is not None and api_key_reservation is not None:
-                                deferred_http_500_health.append((account, exc, transient_retries - 1))
+                                deferred_http_500_health.append(health)
                             else:
-                                await proxy._handle_proxy_error(account, exc)
-                                # Record remaining errors so total equals transient_retries,
-                                # meeting the load balancer backoff threshold (error_count >= 3).
-                                await proxy._load_balancer.record_errors(account, transient_retries - 1)
+                                await record_http_500_health(*health)
+                            if not keep_account_in_walk:
+                                excluded_account_ids.add(account.id)
                             last_exc = exc
-                            excluded_account_ids.add(account.id)
                             transient_exhausted = True
                             break  # break inner loop → outer loop tries different account
-                        error = _parse_openai_error(exc.payload)
-                        code = _normalize_error_code(
-                            error.code if error else None,
-                            error.type if error else None,
-                        )
                         error_message = error.message if error else None
                         network_recovery.account_id = account.id
                         recovery_decision = await network_recovery.wait(
                             error_code=code,
                             retryable_same_contract=exc.retryable_same_contract,
-                            deadline=deadline,
+                            # ProcessNetworkRecovery uses the process clock.
+                            deadline=time.monotonic() + proxy._remaining_budget_seconds(deadline),
                             rotate_shared_client=True,
                             failed_session=exc.failed_session,
                         )
@@ -1991,6 +2085,7 @@ class _CompactMixin:
                                 last_exc = exc
                                 excluded_account_ids.add(account.id)
                                 require_security_work_authorized = True
+                                security_fallback_attempt_available = True
                                 transient_exhausted = True
                                 break
                             await settle_compact_usage(
@@ -2097,7 +2192,9 @@ class _CompactMixin:
                                 # recovery eligible for the remaining attempts.
                                 owner_quota_failover_eligible = True
                             last_exc = exc
-                            excluded_account_ids.add(account.id)
+                            keep_account_in_walk = keeps_account_in_the_walk(classified)
+                            if not keep_account_in_walk:
+                                excluded_account_ids.add(account.id)
                             await record_or_defer_stream_health(
                                 account,
                                 _upstream_error_from_openai(error),
@@ -2163,14 +2260,14 @@ class _CompactMixin:
             raise
         finally:
             usage = response.usage if response else None
-            reasoning_effort = payload.reasoning.effort if payload.reasoning else None
+            reasoning_effort = client_reasoning_effort_for_log(payload)
             await proxy._write_request_log(
                 affinity_observation=affinity_observation,
                 account_id=account_id_value,
                 api_key=api_key,
                 request_id=request_id,
                 model=payload.model,
-                latency_ms=int((_service_time().monotonic() - start) * 1000),
+                latency_ms=int((proxy._clock.monotonic() - start) * 1000),
                 status=log_status,
                 error_code=log_error_code,
                 error_message=log_error_message,
@@ -2178,6 +2275,9 @@ class _CompactMixin:
                 output_tokens=usage.output_tokens if usage else None,
                 cached_input_tokens=(
                     usage.input_tokens_details.cached_tokens if usage and usage.input_tokens_details else None
+                ),
+                cache_write_input_tokens=(
+                    usage.input_tokens_details.cache_write_tokens if usage and usage.input_tokens_details else None
                 ),
                 reasoning_tokens=(
                     usage.output_tokens_details.reasoning_tokens if usage and usage.output_tokens_details else None

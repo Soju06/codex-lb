@@ -24,6 +24,7 @@ from app.core.clients.proxy import (  # noqa: F401  # noqa: F401
     _as_image_fetch_session,
     _inline_content_images,
     _inline_input_image_urls,
+    _payload_uses_responses_lite,
     _ws_transport_payload_budget_bytes,
     filter_inbound_headers,
     pop_compact_timeout_overrides,
@@ -40,7 +41,7 @@ from app.core.clients.proxy import transcribe_audio as core_transcribe_audio  # 
 from app.core.clients.proxy_websocket import (
     UpstreamWebSocketMessage,
 )
-from app.core.clock import Scheduler
+from app.core.clock import Scheduler, clock_for
 from app.core.errors import (
     PREVIOUS_RESPONSE_MALFORMED_PARAM_REASON,
     PREVIOUS_RESPONSE_NOT_FOUND_CODE,
@@ -215,6 +216,9 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _http_bridge_startup_wait_timeout_error as _http_bridge_startup_wait_timeout_error,
 )
 from app.modules.proxy._service.http_bridge.helpers import (
+    _http_bridge_tool_search_pairs_are_self_contained as _websocket_tool_search_pairs_are_self_contained,
+)
+from app.modules.proxy._service.http_bridge.helpers import (
     _http_bridge_turn_state_alias_key as _http_bridge_turn_state_alias_key,
 )
 from app.modules.proxy._service.http_bridge.helpers import (
@@ -349,6 +353,7 @@ from app.modules.proxy.helpers import (
     _is_account_model_unsupported_error,
     _normalize_error_code,
     _parse_openai_error,
+    _upstream_error_from_openai,
     is_upstream_model_capacity_error,
     is_upstream_usage_limit_rejection,
 )
@@ -358,7 +363,11 @@ from app.modules.proxy.http_bridge_forwarding import (
 from app.modules.proxy.http_bridge_forwarding import (
     OwnerForwardRelayFailure as OwnerForwardRelayFailure,
 )
-from app.modules.proxy.replay_safety import responses_payload_is_account_neutral_fresh_replay
+from app.modules.proxy.replay_safety import (
+    project_responses_input_for_account_neutral_fresh_replay,
+    responses_input_suffix_retains_prior_output,
+    responses_payload_is_account_neutral_fresh_replay,
+)
 from app.modules.proxy.selection_errors import USAGE_LIMIT_REACHED
 
 
@@ -512,11 +521,24 @@ def _websocket_request_text_is_account_neutral_fresh_replay(request_text: str | 
         return False
     if not isinstance(payload, dict):
         return False
+    return _websocket_payload_is_account_neutral_fresh_replay(payload)
+
+
+def _websocket_payload_is_account_neutral_fresh_replay(payload: dict[str, JsonValue]) -> bool:
+    payload = dict(payload)
     event_type = payload.get("type")
     if event_type is not None and event_type != "response.create":
         return False
     payload.pop("type", None)
-    return responses_payload_is_account_neutral_fresh_replay(cast(dict[str, JsonValue], payload))
+    reasoning = payload.get("reasoning")
+    if (
+        _payload_uses_responses_lite(payload)
+        and isinstance(reasoning, dict)
+        and reasoning.get("context") == "all_turns"
+    ):
+        # Validate portable controls without the canonical transport-injected context.
+        payload["reasoning"] = {key: value for key, value in reasoning.items() if key != "context"}
+    return responses_payload_is_account_neutral_fresh_replay(payload)
 
 
 def _bind_websocket_request_dispatch_owner(
@@ -554,12 +576,23 @@ def _install_verified_fresh_replay(
     return _install_fresh_replay_body(request_state, fresh_request_text, account_neutral=account_neutral)
 
 
+def _websocket_request_text_covers_anchor_context(request_text: str) -> bool:
+    try:
+        payload = json.loads(request_text)
+    except json.JSONDecodeError:
+        return False
+    if not isinstance(payload, dict):
+        return False
+    return not payload.get("previous_response_id") and not payload.get("conversation")
+
+
 def _install_fresh_replay_body(
     request_state: "_WebSocketRequestState",
     fresh_request_text: str,
     *,
     account_neutral: bool,
     release_owner_pin: bool = True,
+    preserve_client_prefix: bool = False,
 ) -> str:
     """Swap the retained fresh body in and re-derive the owner requirement from it.
 
@@ -584,6 +617,7 @@ def _install_fresh_replay_body(
     ``previous_response_id``): the fresh body is still what goes upstream,
     but it stays with the owner the anchored body was bound to.
     """
+    preserve_original_client_history_identity = request_state.fresh_upstream_request_preserves_client_history
     replay_required_account_id = request_state.replay_required_account_id or request_state.preferred_account_id
     turn_state_owner_account_id = (
         request_state.preferred_account_id
@@ -597,8 +631,12 @@ def _install_fresh_replay_body(
         request_state.replay_required_account_id = None if account_neutral else replay_required_account_id
     request_state.proxy_injected_previous_response_id = False
     request_state.fresh_upstream_request_is_retry_safe = False
+    request_state.fresh_upstream_request_preserves_client_history = False
     request_state.responses_lite_model = request_state.fresh_upstream_request_responses_lite_model
-    _refresh_websocket_request_input_fingerprint_from_text(request_state)
+    # The next client resend still contains bookkeeping omitted by projection.
+    if not (preserve_original_client_history_identity or preserve_client_prefix):
+        _refresh_websocket_request_input_fingerprint_from_text(request_state)
+    request_state.input_covers_anchor_context = _websocket_request_text_covers_anchor_context(fresh_request_text)
     return fresh_request_text
 
 
@@ -639,19 +677,18 @@ def _websocket_affinity_may_resolve_hard_owner(affinity_policy: _AffinityPolicy)
 
 
 def _websocket_accepted_replay_may_exclude_account(request_state: "_WebSocketRequestState") -> bool:
-    """Return whether an accepted replay may exclude the account that accepted it.
+    """Return whether a pre-output replay may exclude the account that failed it.
 
-    The exclusion is what moves an account-neutral accepted replay to another
-    account (bridge parity). It is refused when a request-state pin requires
-    the owner (``_websocket_accepted_replay_can_switch_account``) and when the
-    request's affinity may resolve to a hard owner the state does not carry
+    The exclusion is what moves an account-neutral replay (accepted or
+    anchorless pre-created, including keyed requests whose health write waits
+    for settlement) to another account (bridge parity). It is refused when a
+    request-state pin requires the owner
+    (``_websocket_accepted_replay_can_switch_account``) and when the request's
+    affinity may resolve to a hard owner the state does not carry
     (``_websocket_affinity_may_resolve_hard_owner``). In both cases the replay
-    reconnects without an exclusion, as the created-only transport-close replay
-    did before accepted replays existed: sticky selection then re-resolves the
-    owner, or moves a soft row through the health penalty the failing account
-    receives. Only accepted lifecycles decide with this predicate; the
-    pre-created owner-switch branch keeps the pin-only predicate it already
-    used.
+    reconnects without an exclusion: sticky selection then re-resolves the
+    owner, or leaves the pre-created owner-switch branch to its pin-only
+    predicate.
     """
     if _websocket_affinity_may_resolve_hard_owner(request_state.affinity_policy):
         return False
@@ -663,12 +700,12 @@ async def _record_or_defer_websocket_accepted_replay_health(
     request_state: "_WebSocketRequestState",
     *,
     account: Account,
-    error_message: str | None,
+    error: UpstreamError,
     error_code: str,
 ) -> None:
-    """Penalize the account an accepted replay leaves, now or after settlement.
+    """Record the original attempt's account penalty, now or after settlement.
 
-    The accepted request keeps its API-key reservation open across the
+    Accepted and pre-created owner replays keep their API-key reservation open across the
     re-send, and account health must not be written while a reservation is
     unsettled (api-keys spec settlement-ordering invariant; bridge parity with
     ``_handle_or_defer_precreated_stream_health``). A keyed request queues the
@@ -679,10 +716,11 @@ async def _record_or_defer_websocket_accepted_replay_health(
     terminal is never finalized on this surface, so a later terminal belongs to
     the replacement attempt and earns its own penalty.
     """
-    error: UpstreamError = {"message": error_message or "Upstream error"}
     if request_state.api_key_reservation is not None:
         request_state.deferred_keyed_stream_health.append(
-            _DeferredKeyedStreamHealthPenalty(account=account, error=error, code=error_code)
+            _DeferredKeyedStreamHealthPenalty(
+                account=account, error=error, code=error_code, observed_at=clock_for(proxy).time()
+            )
         )
         return
     await proxy._handle_stream_error(account, error, error_code)
@@ -696,14 +734,51 @@ def _prepare_websocket_request_state_for_account_switch(
         if not _websocket_request_text_is_account_neutral_fresh_replay(request_state.request_text):
             return None
         return request_state.request_text
-    return _install_verified_fresh_replay(request_state)
+    replay_text = _install_verified_fresh_replay(request_state)
+    if replay_text is not None:
+        return replay_text
+    stored_count = request_state.fresh_upstream_request_stored_input_count
+    if (
+        not (
+            request_state.proxy_injected_previous_response_id
+            and request_state.fresh_upstream_request_is_retry_safe
+            and request_state.fresh_upstream_request_text
+            and stored_count is not None
+        )
+        or request_state.file_required_preferred_account
+        or _websocket_affinity_may_resolve_hard_owner(request_state.affinity_policy)
+    ):
+        return None
+    try:
+        payload = json.loads(request_state.fresh_upstream_request_text)
+    except json.JSONDecodeError:
+        return None
+    # A size-slimmed resend no longer proves the client's complete history.
+    if (
+        not isinstance(payload, dict)
+        or not isinstance(payload.get("input"), list)
+        or len(payload["input"]) != request_state.input_item_count
+        or _facade()._fingerprint_input_items(payload["input"]) != request_state.input_full_fingerprint
+    ):
+        return None
+    projected = _project_websocket_full_resend_for_replay(payload, stored_count=stored_count)
+    if projected is None:
+        return None
+    return _install_fresh_replay_body(
+        request_state,
+        json.dumps(projected, ensure_ascii=True, separators=(",", ":")),
+        account_neutral=True,
+        preserve_client_prefix=True,
+    )
 
 
 def _retire_websocket_continuity_anchor(continuity_state: _WebSocketContinuityState) -> None:
     """Drop the completed-response anchor and the state that only exists for it."""
     continuity_state.last_completed_response_id = None
+    continuity_state.last_completed_connection_id = None
     continuity_state.last_completed_input_count = 0
     continuity_state.last_completed_input_prefix_fingerprint = None
+    continuity_state.last_completed_input_covers_context = False
     continuity_state.last_pending_function_call_ids = []
     continuity_state.last_pending_tool_call_types = {}
 
@@ -748,10 +823,38 @@ def _websocket_continuity_anchor_for_payload(
     )
 
 
+def _project_websocket_full_resend_for_replay(
+    payload: dict[str, JsonValue],
+    *,
+    stored_count: int,
+) -> dict[str, JsonValue] | None:
+    """Project a prefix-verified resend only if it retains the prior reply."""
+    if not isinstance(payload.get("input"), list):
+        return None
+    input_items = cast(list[JsonValue], payload["input"])
+    evidence = project_responses_input_for_account_neutral_fresh_replay(
+        input_items, stored_count=stored_count, preserve_developer_message_ids=True
+    )
+    if evidence is None or not responses_input_suffix_retains_prior_output(
+        evidence.input_items,
+        stored_count=evidence.stored_prefix_count,
+        canonical_lite_developer_index=evidence.canonical_lite_developer_index,
+    ):
+        return None
+    projection = project_responses_input_for_account_neutral_fresh_replay(input_items, stored_count=stored_count)
+    if projection is None:
+        return None
+    projected_payload = {**payload, "input": projection.input_items}
+    if not _websocket_payload_is_account_neutral_fresh_replay(projected_payload):
+        return None
+    return projected_payload
+
+
 _WEBSOCKET_TOOL_CALL_ITEM_TYPES_BY_OUTPUT_TYPE = {
     "function_call_output": "function_call",
     "custom_tool_call_output": "custom_tool_call",
     "apply_patch_call_output": "apply_patch_call",
+    "tool_search_output": "tool_search_call",
 }
 _WEBSOCKET_TOOL_CALL_ITEM_TYPES = frozenset(_WEBSOCKET_TOOL_CALL_ITEM_TYPES_BY_OUTPUT_TYPE.values())
 
@@ -789,20 +892,31 @@ def _websocket_client_previous_response_full_resend_is_retry_safe(
         return False
     if not _websocket_input_items_are_self_contained_fresh_replay(input_items):
         return False
+    # Only a client input proven to restate the stored context of the anchor
+    # this connection completed may be replayed without the anchor. Codex sends
+    # ``previous_response_id`` with only the incremental delta, so an anchor the
+    # proxy does not know (after an interrupted response, a prewarm or a new
+    # downstream connection) leaves a delta indistinguishable from a full
+    # history; replaying it anchorless would silently drop earlier context.
+    # Failing closed surfaces ``previous_response_not_found`` to the client,
+    # which retries with its complete history.
     if (
-        continuity_state is not None
-        and continuity_state.last_completed_response_id == previous_response_id
-        and (
-            continuity_state.last_completed_input_count > 0
-            or continuity_state.last_completed_input_prefix_fingerprint is not None
+        continuity_state is None
+        or continuity_state.last_completed_response_id != previous_response_id
+        # A completion recorded from a client-anchored delta stores only that
+        # delta, which does not restate the anchor's earlier context.
+        or not continuity_state.last_completed_input_covers_context
+        or (
+            continuity_state.last_completed_input_count <= 0
+            and continuity_state.last_completed_input_prefix_fingerprint is None
         )
     ):
-        return _facade()._input_prefix_matches_stored_context(
-            input_value,
-            stored_count=continuity_state.last_completed_input_count,
-            stored_fingerprint=continuity_state.last_completed_input_prefix_fingerprint,
-        )
-    return True
+        return False
+    return _facade()._input_prefix_matches_stored_context(
+        input_value,
+        stored_count=continuity_state.last_completed_input_count,
+        stored_fingerprint=continuity_state.last_completed_input_prefix_fingerprint,
+    )
 
 
 def _record_websocket_continuity_completion(
@@ -823,6 +937,7 @@ def _record_websocket_continuity_completion(
     # is cleared rather than left stale when the completed turn cannot
     # provide one.
     continuity_state.last_completed_response_id = response_id
+    continuity_state.last_completed_input_covers_context = request_state.input_covers_anchor_context
     if request_state.input_item_count > 0 and request_state.input_full_fingerprint is not None:
         continuity_state.last_completed_input_count = request_state.input_item_count
         continuity_state.last_completed_input_prefix_fingerprint = request_state.input_full_fingerprint
@@ -955,6 +1070,7 @@ def _websocket_event_error_param(
     event_type: str | None,
     payload: dict[str, JsonValue] | None,
 ) -> OpenAIErrorParam | None:
+    """Extract typed parameters from the upstream frame's error payload."""
     error = _websocket_event_error_payload(event_type, payload)
     if not isinstance(error, dict):
         return None
@@ -962,6 +1078,7 @@ def _websocket_event_error_param(
 
 
 def _websocket_event_error_message(event_type: str | None, payload: dict[str, JsonValue] | None) -> str | None:
+    """Return a nonempty, stripped error message when the frame supplies one."""
     error = _websocket_event_error_payload(event_type, payload)
     if not isinstance(error, dict):
         return None
@@ -972,6 +1089,14 @@ def _websocket_event_error_message(event_type: str | None, payload: dict[str, Js
     return stripped or None
 
 
+def _websocket_event_upstream_error(event_type: str | None, payload: dict[str, JsonValue] | None) -> UpstreamError:
+    """Preserve reset evidence when a retry records the upstream account's health."""
+    error = _websocket_event_error_payload(event_type, payload)
+    upstream_error = _upstream_error_from_openai(_parse_openai_error({"error": error}))
+    upstream_error["message"] = _websocket_event_error_message(event_type, payload) or "Upstream error"
+    return upstream_error
+
+
 def _websocket_precreated_retry_error_code(
     request_state: _WebSocketRequestState | None,
     *,
@@ -979,6 +1104,11 @@ def _websocket_precreated_retry_error_code(
     payload: dict[str, JsonValue] | None,
     has_other_pending_requests: bool,
 ) -> str | None:
+    """Classify errors for retries that have not exposed downstream output.
+
+    Accepted responses delegate to the output-free capacity retry policy;
+    pre-created responses must pass visibility and replay-budget guards.
+    """
     if request_state is None:
         return None
     if request_state.response_id is not None and not request_state.awaiting_response_created:
@@ -1196,7 +1326,13 @@ def _prepare_websocket_request_state_for_auth_replay(
     request_state.awaiting_response_created = True
     request_state.response_id = None
     request_state.response_event_count = 0
-    _clear_websocket_request_error_overrides(request_state)
+    # Auth replay can exhaust the authorized pool. Keep the security error
+    # that initiated that retry so the missing-pool handler can return it.
+    if not (
+        request_state.require_security_work_authorized
+        and request_state.error_code_override == _facade()._SECURITY_WORK_AUTHORIZATION_REQUIRED_CODE
+    ):
+        _clear_websocket_request_error_overrides(request_state)
     return request_text
 
 
@@ -2317,32 +2453,53 @@ def _serialize_websocket_error_event(payload: dict[str, JsonValue]) -> str:
 
 
 def _trim_websocket_previous_response_input_items(input_items: list[JsonValue]) -> list[JsonValue]:
+    replay_safe_input_items = _sanitize_websocket_previous_response_input_items(input_items)
     first_output_index = next(
         (
             index
             for index, item in enumerate(input_items)
             if _websocket_input_item_type(item)
-            in {"function_call_output", "custom_tool_call_output", "apply_patch_call_output"}
+            in {"function_call_output", "custom_tool_call_output", "apply_patch_call_output", "tool_search_output"}
         ),
         None,
     )
-    if first_output_index is None or first_output_index == 0:
-        return input_items
+    if first_output_index is None:
+        return replay_safe_input_items
+    if first_output_index == 0:
+        return replay_safe_input_items
     prefix = input_items[:first_output_index]
     if not all(_is_websocket_previous_response_output_item(item) for item in prefix):
-        return input_items
-    return input_items[first_output_index:]
+        return replay_safe_input_items
+    if not _websocket_tool_search_pairs_are_self_contained(input_items, first_output_index):
+        return replay_safe_input_items
+    return replay_safe_input_items[first_output_index:]
+
+
+def _sanitize_websocket_previous_response_input_items(input_items: list[JsonValue]) -> list[JsonValue]:
+    return [_strip_websocket_replayed_tool_search_id(item) for item in input_items]
 
 
 def _is_websocket_previous_response_output_item(item: JsonValue) -> bool:
     if isinstance(item, dict) and _websocket_input_item_type(item) is None and item.get("role") == "assistant":
         return True
     item_type = _websocket_input_item_type(item)
-    if item_type in {"reasoning", "function_call", "custom_tool_call", "apply_patch_call"}:
+    if item_type in {"reasoning", "function_call", "custom_tool_call", "apply_patch_call", "tool_search_call"}:
         return True
     if item_type != "message" or not isinstance(item, dict):
         return False
     return item.get("role") == "assistant"
+
+
+def _strip_websocket_replayed_tool_search_id(item: JsonValue) -> JsonValue:
+    if (
+        not isinstance(item, dict)
+        or _websocket_input_item_type(item) not in {"tool_search_call", "tool_search_output"}
+        or "id" not in item
+    ):
+        return item
+    stripped = dict(item)
+    stripped.pop("id", None)
+    return stripped
 
 
 def _websocket_input_item_type(item: JsonValue) -> str | None:

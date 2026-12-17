@@ -23,7 +23,7 @@ class _IndexExistenceCompat:
         table = getattr(index, "table", None)
         if table is None:
             return False
-        inspector = sa.inspect(self.connection)  # type: ignore[attr-defined]
+        inspector = sa.inspect(getattr(self, "connection"))
         schema = table.schema
         if not inspector.has_table(table.name, schema=schema):
             return False
@@ -32,12 +32,12 @@ class _IndexExistenceCompat:
     def create_index(self, index: Any, **kw: Any) -> None:
         if kw.pop("if_not_exists", False) and self._index_exists(index):
             return
-        super().create_index(index, **kw)  # type: ignore[misc]
+        super().create_index(index, **kw)  # ty: ignore[unresolved-attribute]
 
     def drop_index(self, index: Any, **kw: Any) -> None:
         if kw.pop("if_exists", False) and not self._index_exists(index):
             return
-        super().drop_index(index, **kw)  # type: ignore[misc]
+        super().drop_index(index, **kw)  # ty: ignore[unresolved-attribute]
 
 
 class CodexLbMySQLImpl(_IndexExistenceCompat, MySQLImpl):

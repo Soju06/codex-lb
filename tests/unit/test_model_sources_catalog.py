@@ -5,6 +5,7 @@ import json
 import pytest
 
 from app.core.openai.model_registry import MODEL_SOURCE_KIND_OPENAI_COMPATIBLE
+from app.core.types import JsonValue
 from app.db.models import ModelSource, ModelSourceModel
 from app.modules.model_sources.catalog import (
     DEFAULT_SOURCE_CONTEXT_WINDOW,
@@ -141,6 +142,37 @@ def _overrides_source(raw_metadata: dict[str, object]) -> ModelSource:
     )
 
 
+@pytest.mark.parametrize(
+    ("instructions", "expected"),
+    [
+        (
+            "Follow the source coding policy.\n  Keep 日本語 comments.\n",
+            "Follow the source coding policy.\n  Keep 日本語 comments.\n",
+        ),
+        ("", ""),
+        ("  \n", "  \n"),
+        (None, ""),
+        (False, ""),
+        (7, ""),
+        (1.5, ""),
+        (["instructions"], ""),
+        ({"text": "instructions"}, ""),
+    ],
+)
+def test_source_model_catalog_preserves_string_base_instructions(instructions: JsonValue, expected: str) -> None:
+    source = _overrides_source({"base_instructions": instructions})
+
+    [model] = source_models_to_upstream_models([source])
+
+    assert model.base_instructions == expected
+
+
+def test_source_model_catalog_defaults_missing_base_instructions() -> None:
+    [model] = source_models_to_upstream_models([_overrides_source({})])
+
+    assert model.base_instructions == ""
+
+
 def test_source_request_overrides_never_reach_upstream_model_raw() -> None:
     source = _overrides_source({"source_request_overrides": {"options": {"num_ctx": 32768}}})
 
@@ -179,6 +211,22 @@ def test_source_model_supported_tool_types_includes_experimental_tools() -> None
     source = _overrides_source({"experimental_supported_tools": ["custom", 42, {"type": "bad"}]})
 
     assert source_model_supported_tool_types(source, "llama3.1:8b") == frozenset({"custom"})
+
+
+@pytest.mark.parametrize("version", ["v1", "v2"])
+def test_source_model_supported_tool_types_includes_namespace_for_multi_agent_models(version: str) -> None:
+    """A declared multi-agent version implies namespace support."""
+    source = _overrides_source({"multi_agent_version": version})
+
+    assert "namespace" in source_model_supported_tool_types(source, "llama3.1:8b")
+
+
+@pytest.mark.parametrize("version", [None, "", "  ", False, 2, ["v2"]])
+def test_source_model_supported_tool_types_ignores_invalid_multi_agent_versions(version: object) -> None:
+    """Missing, blank, or malformed multi-agent versions imply no namespace support."""
+    source = _overrides_source({"multi_agent_version": version})
+
+    assert "namespace" not in source_model_supported_tool_types(source, "llama3.1:8b")
 
 
 def test_source_models_to_upstream_models_skips_disabled_sources_and_models() -> None:

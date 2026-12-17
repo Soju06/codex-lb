@@ -6,7 +6,7 @@ from sqlalchemy import func, insert, literal, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.db.dialect_sql import is_mysql
+from app.db.dialect_sql import cursor_rowcount, is_mysql
 from app.db.models import AccountLimitWarmup
 from app.db.session import sqlite_writer_section
 
@@ -33,6 +33,7 @@ class LimitWarmupRepository:
                 .label("row_number"),
             )
             .where(AccountLimitWarmup.account_id.in_(account_ids))
+            .where(~AccountLimitWarmup.window.like("reset_recovery:%"))
             .subquery()
         )
         stmt = (
@@ -42,6 +43,32 @@ class LimitWarmupRepository:
         )
         result = await self._session.execute(stmt)
         return {entry.account_id: entry for entry in result.scalars().all()}
+
+    async def latest_attempt_for_account(self, account_id: str) -> AccountLimitWarmup | None:
+        stmt = (
+            select(AccountLimitWarmup)
+            .where(AccountLimitWarmup.account_id == account_id)
+            .where(~AccountLimitWarmup.window.like("reset_recovery:%"))
+            .order_by(AccountLimitWarmup.attempted_at.desc(), AccountLimitWarmup.id.desc())
+            .limit(1)
+        )
+        result = await self._session.execute(stmt)
+        return result.scalar_one_or_none()
+
+    async def has_attempt(self, account_id: str, window: str, reset_at: int, *, tolerance_seconds: int) -> bool:
+        return bool(
+            await self._session.scalar(
+                select(
+                    select(AccountLimitWarmup.id)
+                    .where(
+                        AccountLimitWarmup.account_id == account_id,
+                        AccountLimitWarmup.window == window,
+                        AccountLimitWarmup.reset_at.between(reset_at - tolerance_seconds, reset_at + tolerance_seconds),
+                    )
+                    .exists()
+                )
+            )
+        )
 
     async def try_create_attempt(
         self,
@@ -54,6 +81,7 @@ class LimitWarmupRepository:
         status: str = "pending",
         reset_at_tolerance_seconds: int = 0,
         require_no_prior_attempt: bool = False,
+        equivalent_windows: tuple[str, ...] = (),
     ) -> AccountLimitWarmup | None:
         tolerance = max(0, reset_at_tolerance_seconds)
         table = AccountLimitWarmup.__table__
@@ -65,11 +93,12 @@ class LimitWarmupRepository:
         # PostgreSQL a single INSERT .. SELECT is not self-sufficient under READ
         # COMMITTED, so an advisory transaction lock keyed on account serializes
         # both ordinary claims and the cross-window initial-attempt guard.
+        matching_windows = (window, *equivalent_windows)
         duplicate_in_tolerance_window = (
             select(AccountLimitWarmup.id)
             .where(
                 AccountLimitWarmup.account_id == account_id,
-                AccountLimitWarmup.window == window,
+                AccountLimitWarmup.window.in_(matching_windows),
                 AccountLimitWarmup.reset_at.between(reset_at - tolerance, reset_at + tolerance),
             )
             .exists()
@@ -77,7 +106,10 @@ class LimitWarmupRepository:
         insert_conditions = [~duplicate_in_tolerance_window]
         if require_no_prior_attempt:
             prior_account_attempt = (
-                select(AccountLimitWarmup.id).where(AccountLimitWarmup.account_id == account_id).exists()
+                select(AccountLimitWarmup.id)
+                .where(AccountLimitWarmup.account_id == account_id)
+                .where(~AccountLimitWarmup.window.like("reset_recovery:%"))
+                .exists()
             )
             insert_conditions.append(~prior_account_attempt)
         insert_stmt = insert(AccountLimitWarmup).from_select(
@@ -102,9 +134,11 @@ class LimitWarmupRepository:
                     # for the account-wide guard, in a fixed order, so their
                     # in-flight inserts are visible before our next statement.
                     lock_windows = (
-                        ("monthly", "primary", "primary_idle", "secondary") if require_no_prior_attempt else (window,)
+                        ("monthly", "primary", "primary_idle", "secondary")
+                        if require_no_prior_attempt
+                        else matching_windows
                     )
-                    for lock_window in lock_windows:
+                    for lock_window in sorted(lock_windows):
                         await self._session.execute(
                             text("SELECT pg_advisory_xact_lock(hashtext(:key))"),
                             {"key": f"limit_warmup:{account_id}:{lock_window}"},
@@ -139,7 +173,7 @@ class LimitWarmupRepository:
                     # is the verdict, and the unique (account, window, reset_at)
                     # tuple resolves the row that was just written.
                     insert_result = await self._session.execute(insert_stmt)
-                    if (insert_result.rowcount or 0) > 0:
+                    if cursor_rowcount(insert_result) > 0:
                         inserted_id = await self._session.scalar(
                             select(AccountLimitWarmup.id).where(
                                 AccountLimitWarmup.account_id == account_id,
@@ -190,7 +224,7 @@ class LimitWarmupRepository:
             await self._session.commit()
         # rowcount carries the same verdict as the RETURNING row did, and works
         # on MySQL too.
-        if (result.rowcount or 0) == 0:
+        if cursor_rowcount(result) == 0:
             return None
         row = await self._session.get(AccountLimitWarmup, attempt_id)
         if row is not None:

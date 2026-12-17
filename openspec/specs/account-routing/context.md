@@ -1,5 +1,18 @@
 # Account Routing Context
 
+## Reset drain timing
+
+Reset drain uses whole-hour buckets relative to selection time so that quota
+resetting in 2 hours is consumed before quota resetting in 20 hours. Resets
+5 and 30 minutes away share a bucket and retain remaining-quota preference;
+3599 and 3600 seconds fall in different buckets. Exact timestamp ordering would
+remove that same-bucket preference, while a configurable bucket size would add
+unnecessary setup. Existing eligibility gates, secondary-to-primary reset
+fallback, and unknown-reset handling still apply. The separate earlier-reset
+preference retains day buckets for the secondary window (the primary window
+uses remaining seconds). See the
+[reset drain requirement](spec.md#requirement-reset-drain-routing).
+
 ## Purpose
 
 The normative routing contract is in [spec.md](spec.md). This context explains
@@ -178,3 +191,17 @@ short windows, or evaluated for a quota the plan does not have.
 Settlement is discarded if newer replica-local runtime activity arrives while
 that snapshot is loading, preventing an older probe success from clearing a
 later failure.
+
+## Pausing an already open direct WebSocket
+
+Selection-time eligibility does not protect later turns on an existing socket.
+The sender checks the shared routing-availability cache after admission waits,
+without a database query for each frame. A newly connected socket can look up
+a missing account once to cover imports that have not reached the local
+snapshot. The existing invalidation bus governs cross-replica convergence.
+
+For example, after account A completes response R, pausing A rejects a new
+`response.create` that references R, while an already dispatched response can
+finish. Reactivating A lets the client retry the same delta and parent on the
+same socket. The rejection releases only that request's reservations; it does
+not move the conversation to another account or add an account-health penalty.

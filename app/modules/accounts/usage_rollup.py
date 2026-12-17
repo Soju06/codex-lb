@@ -70,7 +70,7 @@ def deduped_usage_aggregate_stmt(
     account_ids: list[str] | None = None,
     after_exclusive: datetime | None = None,
     until_inclusive: datetime | None = None,
-) -> Select[tuple[str | None, int, int | None, int, int | None, float | None]]:
+) -> Select[str | None, int, int, int, int, float]:
     """Per-account usage aggregate collapsing duplicate rows to the latest id.
 
     Duplicate request-log rows share the exact `(account_id, request_id,
@@ -120,7 +120,7 @@ def api_key_usage_aggregate_stmt(
     api_key_ids: list[str] | None = None,
     after_exclusive: datetime | None = None,
     until_inclusive: datetime | None = None,
-) -> Select[tuple[str | None, int, int | None, int, int | None, float | None]]:
+) -> Select[str | None, int, int, int, int, float]:
     """Per-API-key usage aggregate matching the API-key summary semantics:
     no duplicate collapsing, soft-deleted rows included, warmup kinds
     excluded. Bounds are `requested_at`-based, governed by the same fold
@@ -434,11 +434,7 @@ async def _fold_next_slice(session: AsyncSession, target: datetime) -> tuple[_Fo
                 .limit(1)
             )
         ).first()
-        if (
-            key_probe is not None
-            and key_probe[1] not in _EXCLUDED_REQUEST_KINDS
-            and key_probe[2] is not None
-        ):
+        if key_probe is not None and key_probe[1] not in _EXCLUDED_REQUEST_KINDS and key_probe[2] is not None:
             key_earliest = key_probe[0]
         else:
             key_earliest = (

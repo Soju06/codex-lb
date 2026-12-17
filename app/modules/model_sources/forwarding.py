@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import codecs
 import json
 import logging
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
@@ -30,6 +31,8 @@ from app.db.models import ModelSource
 logger = logging.getLogger(__name__)
 
 _DEFAULT_SOURCE_TIMEOUT_SECONDS = 600
+# Request-log timings and token counts use SQL Integer (PostgreSQL int32).
+_MAX_REQUEST_LOG_INTEGER = 2_147_483_647
 
 # Bounded exposure for OpenAI-compatible model-source transport (#2123 WP-C1,
 # design v3 §3, §8.2). Single definition: callers import, never re-literal.
@@ -85,6 +88,7 @@ class SourceUsage:
     input_tokens: int
     output_tokens: int
     cached_input_tokens: int = 0
+    reasoning_tokens: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,7 +133,9 @@ class SourceAudioTranscription:
 
 
 @dataclass(frozen=True, slots=True)
-class SourceEmbeddings:
+class SourceJsonResult:
+    """A non-streaming JSON source response: embeddings, decisions or structured decisions."""
+
     payload: dict[str, JsonValue]
     usage: SourceUsage | None
     upstream_status_code: int
@@ -387,13 +393,40 @@ async def forward_responses(
     encryptor: TokenEncryptor | None = None,
     recode_credential_failures: bool = True,
 ) -> SourceResponsesCompletion:
+    return await _forward_responses_json(
+        source,
+        payload,
+        path="/responses",
+        encryptor=encryptor,
+        recode_credential_failures=recode_credential_failures,
+    )
+
+
+async def forward_compact_responses(
+    source: ModelSource,
+    payload: dict[str, JsonValue],
+    *,
+    encryptor: TokenEncryptor | None = None,
+) -> SourceResponsesCompletion:
+    """Compact at the selected source using the shared authenticated JSON transport."""
+    return await _forward_responses_json(source, payload, path="/responses/compact", encryptor=encryptor)
+
+
+async def _forward_responses_json(
+    source: ModelSource,
+    payload: dict[str, JsonValue],
+    *,
+    path: Literal["/responses", "/responses/compact"],
+    encryptor: TokenEncryptor | None = None,
+    recode_credential_failures: bool = True,
+) -> SourceResponsesCompletion:
     try:
         async with lease_model_source_session() as session:
             # Non-stream generations legitimately spend minutes before the
             # first byte, so only connect establishment and the source's total
             # budget are bounded here (no header/first-frame deadline).
             async with session.post(
-                _source_url(source, "/responses"),
+                _source_url(source, path),
                 headers=_source_headers(source, encryptor=encryptor),
                 json=payload,
                 timeout=_source_client_timeout(source),
@@ -472,11 +505,64 @@ async def forward_embeddings(
     payload: dict[str, JsonValue],
     *,
     encryptor: TokenEncryptor | None = None,
-) -> SourceEmbeddings:
+) -> SourceJsonResult:
+    return await _forward_source_json(
+        source,
+        "/embeddings",
+        payload,
+        usage_from_payload=_usage_from_embeddings_payload,
+        encryptor=encryptor,
+    )
+
+
+async def forward_decisions(
+    source: ModelSource,
+    payload: dict[str, JsonValue],
+    *,
+    encryptor: TokenEncryptor | None = None,
+) -> SourceJsonResult:
+    """OpenAI Decisions API (``POST /decisions``); usage follows the Responses shape."""
+
+    return await _forward_source_json(
+        source,
+        "/decisions",
+        payload,
+        usage_from_payload=_usage_from_responses_payload,
+        encryptor=encryptor,
+    )
+
+
+async def forward_systemone(
+    source: ModelSource,
+    payload: dict[str, JsonValue],
+    *,
+    encryptor: TokenEncryptor | None = None,
+) -> SourceJsonResult:
+    """vLLM structured-decision extension (``POST /systemone``); same usage shape as Decisions."""
+
+    return await _forward_source_json(
+        source,
+        "/systemone",
+        payload,
+        usage_from_payload=_usage_from_responses_payload,
+        encryptor=encryptor,
+    )
+
+
+async def _forward_source_json(
+    source: ModelSource,
+    path: str,
+    payload: dict[str, JsonValue],
+    *,
+    usage_from_payload: Callable[[Mapping[str, JsonValue]], SourceUsage | None],
+    encryptor: TokenEncryptor | None,
+) -> SourceJsonResult:
+    """POST one JSON body to a source and return its JSON response, bounded by the source's total budget."""
+
     try:
         async with lease_model_source_session() as session:
             async with session.post(
-                _source_url(source, "/embeddings"),
+                _source_url(source, path),
                 headers=_source_headers(source, encryptor=encryptor),
                 json=payload,
                 timeout=_source_client_timeout(source),
@@ -488,9 +574,9 @@ async def forward_embeddings(
                     )
                 if data is None:
                     raise _invalid_upstream_response_error(response.status)
-                return SourceEmbeddings(
+                return SourceJsonResult(
                     payload=data,
-                    usage=_usage_from_embeddings_payload(data),
+                    usage=usage_from_payload(data),
                     upstream_status_code=response.status,
                 )
     except (aiohttp.ClientError, TimeoutError) as exc:
@@ -1220,59 +1306,71 @@ def _timings_from_metrics(metrics: Mapping[str, JsonValue]) -> SourceTimings | N
         return None
     if (isinstance(ttft, float) and not isfinite(ttft)) or (isinstance(generation, float) and not isfinite(generation)):
         return None
-    if ttft < 0 or generation < 0:
+    if not (0 <= ttft <= _MAX_REQUEST_LOG_INTEGER and 0 <= generation <= _MAX_REQUEST_LOG_INTEGER):
+        return None
+    total = ttft + generation
+    if total > _MAX_REQUEST_LOG_INTEGER:
         return None
     return SourceTimings(
         latency_first_token_ms=round(ttft),
-        latency_ms=round(ttft + generation),
+        latency_ms=round(total),
     )
 
 
+def _nonnegative_token_count(value: JsonValue) -> int | None:
+    return (
+        value
+        if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= _MAX_REQUEST_LOG_INTEGER
+        else None
+    )
+
+
+def _reasoning_tokens_from_details(usage: Mapping[str, JsonValue], details_field: str) -> int | None:
+    details = usage.get(details_field)
+    return _nonnegative_token_count(details.get("reasoning_tokens")) if is_json_mapping(details) else None
+
+
 def _usage_from_mapping(usage: Mapping[str, JsonValue]) -> SourceUsage | None:
-    prompt_tokens = usage.get("prompt_tokens")
-    completion_tokens = usage.get("completion_tokens")
-    if not isinstance(prompt_tokens, int) or not isinstance(completion_tokens, int):
-        return None
-    if prompt_tokens < 0 or completion_tokens < 0:
-        # Fail closed: negative counts from a misbehaving source would reduce
-        # API-key limit counters or record negative cost at settlement.
+    prompt_tokens = _nonnegative_token_count(usage.get("prompt_tokens"))
+    completion_tokens = _nonnegative_token_count(usage.get("completion_tokens"))
+    if prompt_tokens is None or completion_tokens is None:
+        # Fail closed: invalid counts must not reduce API-key limit counters
+        # or overflow request-log persistence at settlement.
         return None
     cached_tokens = 0
     details = usage.get("prompt_tokens_details")
     if is_json_mapping(details):
-        raw_cached = details.get("cached_tokens")
-        cached_tokens = raw_cached if isinstance(raw_cached, int) else 0
+        cached_tokens = _nonnegative_token_count(details.get("cached_tokens")) or 0
     return SourceUsage(
         input_tokens=prompt_tokens,
         output_tokens=completion_tokens,
         cached_input_tokens=max(0, min(cached_tokens, prompt_tokens)),
+        reasoning_tokens=_reasoning_tokens_from_details(usage, "completion_tokens_details"),
     )
 
 
 def _usage_from_responses_mapping(usage: Mapping[str, JsonValue]) -> SourceUsage | None:
-    input_tokens = usage.get("input_tokens")
-    output_tokens = usage.get("output_tokens")
-    if not isinstance(input_tokens, int) or not isinstance(output_tokens, int):
-        return None
-    if input_tokens < 0 or output_tokens < 0:
-        # Fail closed: negative counts from a misbehaving source would reduce
-        # API-key limit counters or record negative cost at settlement.
+    input_tokens = _nonnegative_token_count(usage.get("input_tokens"))
+    output_tokens = _nonnegative_token_count(usage.get("output_tokens"))
+    if input_tokens is None or output_tokens is None:
+        # Fail closed: invalid counts must not reduce API-key limit counters
+        # or overflow request-log persistence at settlement.
         return None
     cached_tokens = 0
     details = usage.get("input_tokens_details")
     if is_json_mapping(details):
-        raw_cached = details.get("cached_tokens")
-        cached_tokens = raw_cached if isinstance(raw_cached, int) else 0
+        cached_tokens = _nonnegative_token_count(details.get("cached_tokens")) or 0
     return SourceUsage(
         input_tokens=input_tokens,
         output_tokens=output_tokens,
         cached_input_tokens=max(0, min(cached_tokens, input_tokens)),
+        reasoning_tokens=_reasoning_tokens_from_details(usage, "output_tokens_details"),
     )
 
 
 def _usage_from_total_tokens_mapping(usage: Mapping[str, JsonValue]) -> SourceUsage | None:
-    total_tokens = usage.get("total_tokens")
-    if not isinstance(total_tokens, int) or total_tokens < 0:
+    total_tokens = _nonnegative_token_count(usage.get("total_tokens"))
+    if total_tokens is None:
         return None
     return SourceUsage(input_tokens=total_tokens, output_tokens=0)
 
@@ -1293,10 +1391,16 @@ class SourceStreamUsageParser:
         self._usage_holder = usage_holder
         self._response_shape = response_shape
         self._buffer = ""
+        self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         self._bom_pending = True
         self._cr_pending = False
 
     def feed(self, chunk: bytes) -> None:
+        self._feed_text(self._decoder.decode(chunk))
+
+    def _feed_text(self, text: str) -> None:
+        if not text:
+            return
         # SSE permits CRLF (and bare CR) line endings; normalize so frame
         # detection below only has to handle "\n\n". A CRLF split across two
         # chunks must stay one line ending: the CR that closed the previous
@@ -1305,7 +1409,6 @@ class SourceStreamUsageParser:
         # frame into two halves that parse to nothing while the event-block
         # reassembler delivers the whole event to the client (I11: delivered
         # => pinned; usage never captured).
-        text = chunk.decode("utf-8", errors="ignore")
         if self._cr_pending:
             self._cr_pending = False
             text = text.removeprefix("\n")
@@ -1345,6 +1448,7 @@ class SourceStreamUsageParser:
         starts with ``data:`` and parses to nothing. Idempotent.
         """
 
+        self._feed_text(self._decoder.decode(b"", final=True))
         tail, self._buffer = self._buffer, ""
         if tail.strip():
             self._capture_frame(tail)
@@ -1367,13 +1471,14 @@ class SourceStreamUsageParser:
         if not isinstance(parsed, dict):
             return
         if self._response_shape == "responses":
-            usage = _usage_from_responses_event(parsed)
+            has_usage, usage = _usage_from_responses_event(parsed)
             timings = _timings_from_responses_event(parsed)
             self._observe_responses_event(parsed)
         else:
+            has_usage = is_json_mapping(parsed.get("usage"))
             usage = _usage_from_chat_payload(parsed)
             timings = _timings_from_payload(parsed)
-        if usage is not None:
+        if has_usage:
             self._usage_holder.usage = usage
         if timings is not None:
             self._usage_holder.timings = timings
@@ -1419,12 +1524,17 @@ class SourceStreamUsageParser:
                 holder.delta_chars += len(delta)
 
 
-def _usage_from_responses_event(payload: Mapping[str, JsonValue]) -> SourceUsage | None:
+def _usage_from_responses_event(payload: Mapping[str, JsonValue]) -> tuple[bool, SourceUsage | None]:
     response = payload.get("response")
-    usage = _usage_from_responses_payload(response) if is_json_mapping(response) else None
-    if usage is None:
-        usage = _usage_from_responses_payload(payload)
-    return usage
+    nested_usage = response.get("usage") if is_json_mapping(response) else None
+    if is_json_mapping(nested_usage):
+        usage = _usage_from_responses_mapping(nested_usage)
+        if usage is not None:
+            return True, usage
+    top_level_usage = payload.get("usage")
+    if is_json_mapping(top_level_usage):
+        return True, _usage_from_responses_mapping(top_level_usage)
+    return is_json_mapping(nested_usage), None
 
 
 def _timings_from_responses_event(payload: Mapping[str, JsonValue]) -> SourceTimings | None:

@@ -19,6 +19,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.auth.dashboard_access import PRESET_ROLE_IDS, PresetRoleSlug
 from app.core.exceptions import DashboardSettingsConflictError
 from app.core.utils.time import utcnow
+from app.db.dialect_sql import cursor_rowcount
 from app.db.models import (
     COMPAT_ADMIN_USER_ID,
     COMPAT_ADMIN_USERNAME,
@@ -123,7 +124,7 @@ class DashboardAuthRepository:
         await self._session.commit()
         # MySQL has no UPDATE ... RETURNING; rowcount expresses the same fact
         # on every dialect here.
-        return (result.rowcount or 0) > 0
+        return cursor_rowcount(result) > 0
 
     async def clear_bootstrap_token(self) -> bool:
         await self._settings_repository.get_or_create()
@@ -134,7 +135,7 @@ class DashboardAuthRepository:
             .values(bootstrap_token_encrypted=None, bootstrap_token_hash=None)
         )
         await self._session.commit()
-        return (result.rowcount or 0) > 0
+        return cursor_rowcount(result) > 0
 
     # --- users: reads ---
 
@@ -263,7 +264,7 @@ class DashboardAuthRepository:
                 )
                 # Verdict via rowcount: RETURNING is not available on MySQL and
                 # the affected-row count is equivalent on every dialect here.
-                if (armed.rowcount or 0) == 0:
+                if cursor_rowcount(armed) == 0:
                     await self._session.rollback()
                     return None
                 user_id = existing.id
@@ -412,7 +413,7 @@ class DashboardAuthRepository:
             )
             .values(totp_last_verified_step=step)
         )
-        if (result.rowcount or 0) == 0:
+        if cursor_rowcount(result) == 0:
             await self._session.rollback()
             return False
         await self._session.commit()

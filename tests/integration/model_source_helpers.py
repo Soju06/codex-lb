@@ -10,7 +10,7 @@ from __future__ import annotations
 import asyncio
 import socket
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from typing import Any, TypeAlias
@@ -41,6 +41,8 @@ async def _create_model_source(
     supports_streaming: bool = True,
     supports_audio_transcriptions: bool = False,
     supports_embeddings: bool = False,
+    supports_decisions: bool = False,
+    supports_systemone: bool = False,
 ) -> str:
     model_entry: dict[str, object] = {
         "model": model,
@@ -70,6 +72,8 @@ async def _create_model_source(
             "supportsResponses": supports_responses,
             "supportsAudioTranscriptions": supports_audio_transcriptions,
             "supportsEmbeddings": supports_embeddings,
+            "supportsDecisions": supports_decisions,
+            "supportsSystemone": supports_systemone,
             "models": [model_entry],
         },
     )
@@ -91,7 +95,7 @@ async def _enable_api_key_auth(async_client) -> None:
 
 
 @asynccontextmanager
-async def stub_source_upstreams() -> AsyncIterator[Callable[..., Awaitable[str]]]:
+async def stub_source_upstreams() -> AsyncGenerator[Callable[..., Awaitable[str]]]:
     """Run stub OpenAI-compatible upstreams for one test; yields ``start(handler) -> base_url``.
 
     Test modules wrap this in a local ``source_upstream`` fixture (a fixture

@@ -124,10 +124,15 @@ def dialect_upsert(
     return statement.on_conflict_do_nothing(index_elements=list(conflict_columns))
 
 
+def cursor_rowcount(result: Any) -> int:
+    """Safely read ``rowcount`` from a SQLAlchemy execution result."""
+    return int(getattr(result, "rowcount", 0) or 0)
+
+
 def conditional_count(
     session: Any,
-    expression: ColumnElement[Any],
-    condition: ColumnElement[bool],
+    expression: Any,
+    condition: Any,
 ) -> ColumnElement[int]:
     """``count(expression) FILTER (WHERE condition)`` for every dialect.
 
@@ -200,7 +205,7 @@ async def statement_matched(session: Any, statement: Any, identity_column: Any) 
     """
     if dialect_name(session) in MYSQL_DIALECT_NAMES:
         result = await session.execute(statement)
-        return (result.rowcount or 0) > 0
+        return cursor_rowcount(result) > 0
     row = (await session.execute(statement.returning(identity_column))).scalar_one_or_none()
     return row is not None
 
@@ -316,7 +321,7 @@ class greatest(FunctionElement):
     name = "greatest"
 
     @property
-    def type(self):  # type: ignore[override]
+    def type(self) -> Any:  # ty: ignore[invalid-property-type-override]
         return list(self.clauses)[0].type
 
 
@@ -327,12 +332,12 @@ class least(FunctionElement):
     name = "least"
 
     @property
-    def type(self):  # type: ignore[override]
+    def type(self) -> Any:  # ty: ignore[invalid-property-type-override]
         return list(self.clauses)[0].type
 
 
-def _render_arguments(element: object, compiler: object, kw: dict) -> str:  # type: ignore[no-untyped-def]
-    return ", ".join(compiler.process(clause, **kw) for clause in element.clauses)  # type: ignore[attr-defined]
+def _render_arguments(element: Any, compiler: Any, kw: dict[str, Any]) -> str:
+    return ", ".join(compiler.process(clause, **kw) for clause in element.clauses)
 
 
 @compiles(greatest, "mysql")

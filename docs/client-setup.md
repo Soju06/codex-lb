@@ -4,7 +4,15 @@ Point any OpenAI-compatible client at codex-lb. If [API key auth](api-keys.md) i
 
 Model availability is discovered from the upstream Codex model catalog and can vary by account plan, workspace, rollout, and upstream deprecation state. Prefer the live `GET /v1/models` or `GET /backend-api/codex/models` response over a copied static table when configuring clients or API-key model allowlists.
 
-The examples below use the current frontier lineup: **`gpt-5.6-sol`** (strongest), **`gpt-5.6-terra`** (balanced), and **`gpt-5.6-luna`** (fast) — all with a 272k default input budget and an 872k upstream maximum ([opt-in, Codex CLI only](#opting-into-the-872k-context-window)). `gpt-5.5` and `gpt-5.4` are still served for older pinned clients; retired slugs such as `gpt-5.3-codex`, `gpt-5.3-codex-spark`, and `gpt-5.1-codex-mini` were dropped from the upstream bundled catalog and should no longer be used in new configs.
+Images use a separate compatibility route: `gpt-image-*` models may be absent
+from that catalog even when `POST /v1/images/generations` and
+`POST /v1/images/edits` are available. Do not use catalog absence alone to
+diagnose missing image support. See the
+[Images API example and troubleshooting notes](https://github.com/Soju06/codex-lb/blob/main/openspec/specs/images-api-compat/context.md#model-discovery-and-direct-api-example).
+
+The examples use `gpt-6-astra` for complex reasoning and coding, following [OpenAI's model guidance](https://developers.openai.com/api/docs/guides/latest-model). `gpt-5.6-terra` and `gpt-5.6-luna` remain alternative examples. Confirm that your live model catalog includes each selected model before using these configs.
+
+The client budgets below are conservative example settings, not Astra's maximum context or output limits. The [872k opt-in](#opting-into-the-872k-context-window) is an example for models whose live Codex catalog entry reports an 872,000-token `max_context_window` above their default `context_window`. For other models, use their own advertised limits. Existing pinned model IDs remain valid only while your upstream account serves them; retired slugs such as `gpt-5.3-codex`, `gpt-5.3-codex-spark`, and `gpt-5.1-codex-mini` were dropped from the upstream bundled catalog and should no longer be used in new configs.
 
 | Client | Endpoint | Config |
 |--------|----------|--------|
@@ -16,28 +24,70 @@ The examples below use the current frontier lineup: **`gpt-5.6-sol`** (strongest
 
 ## Codex CLI / IDE Extension
 
+`gpt-6-astra` requires Codex CLI **0.153.0 or newer**; this example's `model_catalog_url` setting requires **0.156.0 or newer**. Check `codex --version` before using the example.
+
+For non-Codex clients, codex-lb presents its own Codex version to upstream.
+If upstream asks for a newer Codex version for one of these requests, check
+the gateway's Codex version lookup and fallback version.
+
 `~/.codex/config.toml`:
 
 ```toml
-model = "gpt-5.6-sol"
+model = "gpt-6-astra"
 model_reasoning_effort = "xhigh"
 model_provider = "codex-lb"
+
+[features]
+api_key_model_discovery = true
 
 [model_providers.codex-lb]
 name = "openai"  # required — enables remote /responses/compact. Lowercase since Codex 2026-05-23; older "OpenAI" stops resolving gpt-5.5
 base_url = "http://127.0.0.1:2455/backend-api/codex"
+model_catalog_url = "http://127.0.0.1:2455/backend-api/codex/models"
 wire_api = "responses"
 supports_websockets = true
+supports_standalone_web_search = true # requires codex-lb >= 1.22.0
 requires_openai_auth = true # required for codex app
 ```
 
+### Model discovery in the Codex app
+
+For a custom provider using API-key authentication through `env_key`, set an
+explicit `model_catalog_url` in that provider's table. Keep
+`features.api_key_model_discovery` enabled. Codex 0.166.0 enables it by default,
+and the example also sets it explicitly for clients such as 0.159.0.
+An API key alone leaves discovery on the bundled catalog, which can omit models
+codex-lb already advertises. Selecting a model with `model = "..."` does not
+refresh the picker. See the
+[Codex gateway documentation](https://learn.chatgpt.com/docs/enterprise/roll-out-a-gateway#implement-the-catalog-endpoint).
+
+The examples use loopback HTTP. For a remote installation, use HTTPS for
+both URLs and keep them on the same origin (scheme, host, and port). Merge
+these keys into existing `[features]` and provider
+tables rather than duplicating the tables, then fully quit and reopen the
+Codex app. See the [model discovery context](https://github.com/Soju06/codex-lb/blob/main/openspec/specs/model-catalog-compat/context.md#codex-client-discovery)
+for the client-side conditions and verification scope.
+### Native web search
+
+`supports_standalone_web_search = true` declares that the custom provider supports
+Codex's standalone search endpoint; it requires codex-lb >= 1.22.0.
+Custom providers default this capability to `false`, so `--search` alone may not
+make native search available. Use `codex --search` for live search in one session,
+or set `web_search = "live"` at the top level of `config.toml` for a persistent
+preference. This provider capability is separate from the experimental
+`[features].standalone_web_search` flag; enabling that feature flag is not part
+of this setup. The Codex version and selected model must also support standalone
+search. See [OpenAI's web-search documentation](https://learn.chatgpt.com/docs/web-search)
+and the [standalone search proxy specification](https://github.com/Soju06/codex-lb/blob/main/openspec/specs/responses-api-compat/spec.md#requirement-standalone-codex-web-search-is-forwarded-faithfully).
+
 ### Opting into the 872k context window
 
-GPT-5.6 ships a 272,000-token default input budget with an 872,000-token
-maximum. codex-lb advertises both — `context_window` and `max_context_window`
-on `GET /backend-api/codex/models` — and the Codex CLI stays on the default
-until you raise it in `~/.codex/config.toml` (top level, before any
-`[section]` header):
+Check your selected model in `GET /backend-api/codex/models` before using
+this example. It assumes `context_window = 272000` and
+`max_context_window = 872000`. The Codex CLI uses the advertised default
+unless you raise it in `~/.codex/config.toml` (top level, before any
+`[section]` header). If your model advertises a different ceiling, use that
+model's limit instead:
 
 ```toml
 model_context_window = 872000
@@ -52,9 +102,9 @@ model_context_window = 872000
 - Cost: input beyond the 272,000-token threshold is metered at the upstream
   long-context rate. That threshold is why 272,000 stays the default.
 
-These keys are Codex-CLI-only. The OpenCode / OpenClaw / SDK examples below
-stay at 272000 because `/v1/models` reports the default input budget, not the
-ceiling.
+These keys are Codex-CLI-only. `/v1/models` reports the default
+input budget, not the ceiling. The OpenCode and OpenClaw examples below use
+conservative client budgets; adjust them against your selected model's live catalog entry.
 
 ### Daybreak Blue profile (Trusted Access)
 
@@ -69,6 +119,7 @@ First add this opt-in provider to the same machine-local
 [model_providers.codex-lb-daybreak-blue]
 name = "openai"
 base_url = "http://127.0.0.1:2455/backend-api/codex"
+model_catalog_url = "http://127.0.0.1:2455/backend-api/codex/models"
 wire_api = "responses"
 env_key = "CODEX_LB_API_KEY"
 supports_websockets = true
@@ -120,8 +171,8 @@ account. Restore direct Responses WebSocket availability
 instead of removing the carrier or retrying through ordinary HTTP. Codex LB
 narrows a direct WebSocket turn's first and later account selections to eligible accounts already marked
 `security_work_authorized`; if none are available, it fails closed without
-ordinary fallback. Selecting `gpt-5.6-sol` by itself does not activate this
-path, and a Daybreak alias may resolve to that same underlying model. See
+ordinary fallback. Selecting `gpt-6-astra` by itself does not activate this
+path. A model name or alias does not grant Trusted Access authorization. See
 OpenAI's
 [Trusted Access guidance](https://developers.openai.com/api/docs/guides/safety-checks/cybersecurity#authorized-access-and-agentic-workflows).
 
@@ -167,12 +218,17 @@ environment proxies and connect directly.
 When [API key auth](api-keys.md) is enabled:
 
 ```toml
+[features]
+api_key_model_discovery = true
+
 [model_providers.codex-lb]
 name = "openai"
 base_url = "http://127.0.0.1:2455/backend-api/codex"
+model_catalog_url = "http://127.0.0.1:2455/backend-api/codex/models"
 wire_api = "responses"
 env_key = "CODEX_LB_API_KEY"
 supports_websockets = true
+supports_standalone_web_search = true # requires codex-lb >= 1.22.0
 requires_openai_auth = true # required for codex app
 ```
 
@@ -180,6 +236,27 @@ requires_openai_auth = true # required for codex app
 export CODEX_LB_API_KEY="sk-clb-..."   # key from dashboard
 codex
 ```
+
+### Desktop app: restoring Dot (optional)
+
+Some Codex desktop builds hide the Dot sidebar entry when `model_provider` is set to a custom provider ID such as `codex-lb`. In [issue #2669](https://github.com/Soju06/codex-lb/issues/2669), a user reported that keeping the built-in `openai` provider ID and pointing it at codex-lb brought Dot back while coding requests still routed through codex-lb. See the [Responses API compatibility context](https://github.com/Soju06/codex-lb/blob/main/openspec/specs/responses-api-compat/context.md#codex-desktop-restoring-dot) for the owning capability notes.
+
+Use this only for a trusted, loopback-only proxy with API key auth disabled, with Codex signed in to ChatGPT. It does not carry over an API key or custom headers from the inactive provider block, so if you use [API key auth](api-keys.md), keep your existing configuration and do not disable authentication to apply this.
+
+1. Back up `~/.codex/config.toml`.
+2. Set these top-level keys, above any `[table]` header:
+
+   ```toml
+   model_provider = "openai"
+   openai_base_url = "http://127.0.0.1:2455/backend-api/codex"
+   ```
+
+3. Keep your existing `[model_providers.codex-lb]` block so you can roll back.
+4. Let active work finish, then fully quit and reopen the desktop app.
+
+To roll back, restore your previous `model_provider` and `openai_base_url` values and restart the app. Changing the provider ID affects provider-filtered history lists: when switching to this `openai` recipe, you can retag prior `codex-lb` sessions with `codex-lb codex-sessions retag --from codex-lb --to openai --dry-run`, review the match count, and then apply with `--yes`. If you roll back to `codex-lb`, note that running the reverse command (`--from openai --to codex-lb`) is not a selective undo: it retags **all** sessions tagged `openai`, including sessions that already had `openai` before this workaround (moving those to `codex-lb` and out of `openai`-filtered history). Always run `--dry-run` first and review the match count; a real `--yes` run creates a backup under `backups/provider-retag/` in the selected Codex home (`~/.codex` by default, or the `--codex-home` directory passed to the command) before changing any files, and restoring that backup undoes the entire run. Restoring the backup overwrites the matched session files, `session_index.jsonl`, and `state_*.sqlite` databases with their pre-retag contents, so any later changes are lost—with Codex stopped, copy the current `sessions/` directory, `session_index.jsonl`, and each `state_*.sqlite`, `state_*.sqlite-wal`, and `state_*.sqlite-shm` file that exists out of the selected Codex home before restoring; after that copy completes, for each `state_*.sqlite` database present in the backup directory, remove only its `state_<name>.sqlite-wal` and `state_<name>.sqlite-shm` files from the selected Codex home before copying that backup database into place so unmatched databases keep their live WAL and SHM sidecars. See [session retagging](#migrating-from-direct-openai-session-retagging) for backups and details.
+
+Reported on the macOS desktop app (build 26.1021.31345) with codex-lb 1.24.0. Not verified on other platforms or builds, and native voice was not tested.
 
 ### Verify WebSocket transport
 
@@ -241,8 +318,8 @@ jq 'del(.openai)' ~/.local/share/opencode/auth.json > auth.json.tmp && mv auth.j
         "apiKey": "{env:CODEX_LB_API_KEY}"
       },
       "models": {
-        "gpt-5.6-sol": {
-          "name": "GPT-5.6-Sol",
+        "gpt-6-astra": {
+          "name": "GPT-6 Astra",
           "reasoning": true,
           "options": { "reasoningEffort": "xhigh", "reasoningSummary": "detailed" },
           "limit": { "context": 272000, "output": 65536 }
@@ -268,7 +345,7 @@ jq 'del(.openai)' ~/.local/share/opencode/auth.json > auth.json.tmp && mv auth.j
       }
     }
   },
-  "model": "openai/gpt-5.6-sol"
+  "model": "openai/gpt-6-astra"
 }
 ```
 
@@ -287,9 +364,9 @@ opencode
 {
   "agents": {
     "defaults": {
-      "model": { "primary": "codex-lb/gpt-5.6-sol" },
+      "model": { "primary": "codex-lb/gpt-6-astra" },
       "models": {
-        "codex-lb/gpt-5.6-sol": { "params": { "cacheRetention": "short" } },
+        "codex-lb/gpt-6-astra": { "params": { "cacheRetention": "short" } },
         "codex-lb/gpt-5.6-terra": { "params": { "cacheRetention": "short" } },
         "codex-lb/gpt-5.6-luna": { "params": { "cacheRetention": "short" } }
       }
@@ -304,8 +381,8 @@ opencode
         "api": "openai-responses",
         "models": [
           {
-            "id": "gpt-5.6-sol",
-            "name": "gpt-5.6-sol (codex-lb)",
+            "id": "gpt-6-astra",
+            "name": "gpt-6-astra (codex-lb)",
             "contextWindow": 272000,
             "contextTokens": 272000,
             "maxTokens": 4096,
@@ -359,7 +436,7 @@ custom_providers:
 Then select the model interactively with `hermes model`, or in a session:
 
 ```text
-/model custom:codex-lb:gpt-5.6-sol
+/model custom:codex-lb:gpt-6-astra
 ```
 
 ```bash

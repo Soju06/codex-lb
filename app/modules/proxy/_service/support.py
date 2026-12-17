@@ -1140,6 +1140,9 @@ class _WebSocketRequestState:
     # response ownership is recorded separately after continuity lookup.
     source_route_excluded: bool = False
     request_usage_budget: ApiKeyRequestUsageBudget | None = None
+    # The budget the persisted API-key reservation was last grown to after the
+    # HTTP bridge injected its own ``previous_response_id`` (issue #2090).
+    api_key_reservation_anchor_budget: ApiKeyRequestUsageBudget | None = None
     request_text: str | None = None
     replay_count: int = 0
     # Counts only the one extra replay permitted after the initial recovery

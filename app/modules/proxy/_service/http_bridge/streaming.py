@@ -140,7 +140,8 @@ from app.modules.proxy._service.http_bridge.owner_replay import retains_owner_bo
 from app.modules.proxy._service.http_bridge.quarantine import (
     _http_bridge_local_failure_fence,
     _http_bridge_quarantine_clear_fence,
-    _http_bridge_session_key_poison_quarantined,
+    _http_bridge_session_key_has_poisoned_anchor,
+    _http_bridge_session_key_has_unretained_poison,
     _http_bridge_session_key_quarantined,
 )
 from app.modules.proxy._service.http_bridge.retry_circuit import (
@@ -2097,12 +2098,15 @@ class _HTTPBridgeStreamingMixin:
                             fallback_key, request_model=payload.model
                         )
                         anchor_planning_keys.add(fallback_key)
-                elif turn_state_alias_key not in anchor_planning_keys and _http_bridge_session_key_quarantined(
-                    self, turn_state_alias_key
+                elif turn_state_alias_key not in anchor_planning_keys and (
+                    _http_bridge_session_key_quarantined(self, turn_state_alias_key)
+                    or _http_bridge_session_key_has_unretained_poison(self, turn_state_alias_key)
                 ):
                     anchor_planning_keys.add(turn_state_alias_key)
             fresh_reattach_anchor_quarantined = payload_looks_like_full_resend and any(
-                _http_bridge_session_key_quarantined(self, key) for key in anchor_planning_keys
+                _http_bridge_session_key_quarantined(self, key)
+                or _http_bridge_session_key_has_unretained_poison(self, key)
+                for key in anchor_planning_keys
             )
             fresh_reattach_anchor_tombstoned = False
             if payload_looks_like_full_resend and not fresh_reattach_anchor_quarantined:
@@ -3271,7 +3275,7 @@ class _HTTPBridgeStreamingMixin:
                     )
                     delta_fence_keys.add(fallback_key)
             unanchored_delta_poisoned = any(
-                _http_bridge_session_key_poison_quarantined(self, fence_key) for fence_key in delta_fence_keys
+                _http_bridge_session_key_has_poisoned_anchor(self, fence_key) for fence_key in delta_fence_keys
             )
             if not unanchored_delta_poisoned:
                 circuit_target: Any = (
@@ -3281,7 +3285,7 @@ class _HTTPBridgeStreamingMixin:
                 )
                 await self._load_http_bridge_retry_circuit(circuit_target)
                 unanchored_delta_poisoned = any(
-                    _http_bridge_session_key_poison_quarantined(self, fence_key) for fence_key in delta_fence_keys
+                    _http_bridge_session_key_has_poisoned_anchor(self, fence_key) for fence_key in delta_fence_keys
                 )
             if not unanchored_delta_poisoned:
                 # A settled abandonment leaves neither a quarantine nor a
@@ -4805,7 +4809,7 @@ class _HTTPBridgeStreamingMixin:
                 )
                 if retry_injected_input is not None:
                     retry_payload = retry_payload.model_copy(update={"input": retry_injected_input})
-                if explicit_previous_response_rejection and _http_bridge_session_key_poison_quarantined(
+                if explicit_previous_response_rejection and _http_bridge_session_key_has_poisoned_anchor(
                     self, bridge_session_key
                 ):
                     # An explicit rejection alone does not prove the anchor is

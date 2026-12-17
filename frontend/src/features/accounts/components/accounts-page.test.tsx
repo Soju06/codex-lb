@@ -85,6 +85,7 @@ function mockAccountsQuery(accounts: AccountSummary[]) {
     deleteMutation: idleMutation(),
     exportAuthMutation: idleMutation(),
     setAliasMutation: idleMutation(),
+    subscriptionInfoMutation: idleMutation(),
     limitWarmupMutation: idleMutation(),
     routingPolicyMutation: idleMutation(),
     updateMutation: idleMutation(),
@@ -114,6 +115,17 @@ function account(overrides: Partial<AccountSummary>): AccountSummary {
 }
 
 describe("AccountsPage", () => {
+  it("blocks subscription editing across account remounts while a save is pending", () => {
+    const accounts = [account({ accountId: "acc-a", displayName: "Account A" }), account({ accountId: "acc-b", displayName: "Account B" })];
+    mockAccountsQuery(accounts);
+    const result = (mockedUseAccounts as () => ReturnType<typeof useAccounts>)();
+    mockedUseAccounts.mockReturnValue({ ...result, subscriptionInfoMutation: { ...idleMutation(), isPending: true } });
+    const view = render(<MemoryRouter><AccountsPage /></MemoryRouter>);
+    expect(screen.getByRole("button", { name: "Subscription" })).toBeDisabled();
+    view.unmount();
+    render(<MemoryRouter initialEntries={["/accounts?account=acc-b"]}><AccountsPage /></MemoryRouter>);
+    expect(screen.getByRole("button", { name: "Subscription" })).toBeDisabled();
+  });
   beforeEach(() => {
     // The auth store starts least-privilege; these cases exercise admin actions.
     useAuthStore.setState({
@@ -284,6 +296,7 @@ describe("AccountsPage", () => {
       deleteMutation: idleMutation(),
       exportAuthMutation: idleMutation(),
       setAliasMutation: idleMutation(),
+    subscriptionInfoMutation: idleMutation(),
       limitWarmupMutation: idleMutation(),
       routingPolicyMutation: idleMutation(),
       updateMutation: idleMutation(),
@@ -326,6 +339,7 @@ describe("AccountsPage", () => {
       deleteMutation: idleMutation(),
       exportAuthMutation: idleMutation(),
       setAliasMutation: idleMutation(),
+    subscriptionInfoMutation: idleMutation(),
       limitWarmupMutation: idleMutation(),
       routingPolicyMutation: idleMutation(),
       updateMutation: idleMutation(),
@@ -372,6 +386,7 @@ describe("AccountsPage", () => {
       deleteMutation: idleMutation(),
       exportAuthMutation: idleMutation(),
       setAliasMutation: idleMutation(),
+    subscriptionInfoMutation: idleMutation(),
       limitWarmupMutation: idleMutation(),
       routingPolicyMutation: idleMutation(),
       updateMutation: idleMutation(),
@@ -429,6 +444,7 @@ describe("AccountsPage", () => {
       deleteMutation: idleMutation(),
       exportAuthMutation: idleMutation(),
       setAliasMutation: idleMutation(),
+    subscriptionInfoMutation: idleMutation(),
       limitWarmupMutation: idleMutation(),
       routingPolicyMutation: idleMutation(),
       updateMutation: idleMutation(),
@@ -495,6 +511,7 @@ describe("AccountsPage", () => {
       deleteMutation: idleMutation(),
       exportAuthMutation: idleMutation(),
       setAliasMutation: idleMutation(),
+    subscriptionInfoMutation: idleMutation(),
       limitWarmupMutation: idleMutation(),
       routingPolicyMutation: idleMutation(),
       updateMutation: idleMutation(),

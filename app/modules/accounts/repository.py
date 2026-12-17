@@ -4,7 +4,7 @@ import json
 import time
 import uuid
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 
 from sqlalchemy import case, delete, func, or_, select, text, update
@@ -972,6 +972,22 @@ class AccountsRepository:
                 latest_pending_tool_calls_json=None,
             )
         )
+
+    async def update_subscription_info(
+        self,
+        account_id: str,
+        subscription_expires_on: date | None,
+        seller_url: str | None,
+    ) -> bool:
+        async with sqlite_writer_section():
+            result = await self._session.execute(
+                update(Account)
+                .where(Account.id == account_id, Account.delete_requested_at.is_(None))
+                .values(subscription_expires_on=subscription_expires_on, seller_url=seller_url)
+                .returning(Account.id)
+            )
+            await self._session.commit()
+            return result.scalar_one_or_none() is not None
 
     async def update_alias(self, account_id: str, alias: str | None) -> bool:
         async with sqlite_writer_section():

@@ -1,6 +1,6 @@
-The adjacent Astra instruction template is extracted unchanged from
-model_messages.instructions_template for gpt-6-astra in OpenAI Codex
-rust-v0.158.0, codex-rs/models-manager/models.json:
+The adjacent Astra model messages are extracted unchanged from the
+model_messages object for gpt-6-astra in OpenAI Codex rust-v0.158.0,
+codex-rs/models-manager/models.json:
 https://github.com/openai/codex/blob/064c6b8c737f5b41d171fdda80bd9ef10ad06eb3/codex-rs/models-manager/models.json
 
 OpenAI Codex

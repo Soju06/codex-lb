@@ -1,4 +1,7 @@
-import { screen, waitFor } from "@testing-library/react";
+import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { HttpResponse, http } from "msw";
+import { server } from "@/test/mocks/server";
+import { createDefaultAccounts } from "@/test/mocks/factories";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it } from "vitest";
 
@@ -6,6 +9,31 @@ import App from "@/App";
 import { renderWithProviders } from "@/test/utils";
 
 describe("accounts flow integration", () => {
+  it("saves subscription metadata and reloads the matching seller link", async () => {
+    const accounts = createDefaultAccounts();
+    server.use(
+      http.get("/api/accounts", () => HttpResponse.json({ accounts })),
+      http.put("/api/accounts/:id/subscription", async ({ params, request }) => {
+        const payload = await request.json() as { subscriptionExpiresOn: string | null; sellerUrl: string | null };
+        const account = accounts.find((a) => a.accountId === params.id)!;
+        Object.assign(account, payload);
+        return HttpResponse.json({ accountId: account.accountId, ...payload });
+      }),
+    );
+    window.history.pushState({}, "", "/accounts");
+    const view = renderWithProviders(<App />);
+    await userEvent.click(await screen.findByRole("button", { name: "Subscription" }));
+    fireEvent.change(screen.getByLabelText("Valid through"), { target: { value: "2026-12-15" } });
+    await userEvent.type(screen.getByLabelText("Seller cabinet URL"), "https://example.com/cabinet/primary");
+    await userEvent.click(screen.getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).not.toBeInTheDocument());
+    expect(await screen.findAllByRole("link", { name: "Open seller cabinet" })).toHaveLength(2);
+    view.unmount();
+    renderWithProviders(<App />);
+    const links = await screen.findAllByRole("link", { name: "Open seller cabinet" });
+    expect(links[0]).toHaveAttribute("href", "https://example.com/cabinet/primary");
+    expect(accounts[1].sellerUrl).toBeUndefined();
+  });
   it("supports account selection and pause/resume actions", async () => {
     const user = userEvent.setup({ delay: null });
 

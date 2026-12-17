@@ -65,7 +65,26 @@ export const AccountAdditionalQuotaSchema = z.object({
   secondaryWindow: AccountAdditionalWindowSchema.nullable().optional(),
 });
 
+export const AccountSubscriptionInfoRequestSchema = z.object({
+  subscriptionExpiresOn: z.iso.date().nullable(),
+  sellerUrl: z.string().trim().max(4096).transform((s) => s || null).nullable().refine((value) => {
+    if (!value) return true;
+    try {
+      const url = new URL(value);
+      return ["http:", "https:"].includes(url.protocol) && !!url.hostname && !url.username && !url.password;
+    } catch { return false; }
+  }),
+});
+export type AccountSubscriptionInfoRequest = z.infer<typeof AccountSubscriptionInfoRequestSchema>;
+export const AccountSubscriptionInfoResponseSchema = z.object({
+  accountId: z.string(),
+  subscriptionExpiresOn: z.iso.date().nullable(),
+  sellerUrl: z.string().nullable(),
+});
+
 export const AccountSummarySchema = z.object({
+  subscriptionExpiresOn: z.iso.date().nullable().optional(),
+  sellerUrl: z.string().nullable().optional(),
   accountId: z.string(),
   chatgptAccountId: z.string().nullable().optional(),
   email: z.string(),

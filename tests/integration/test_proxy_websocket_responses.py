@@ -796,6 +796,66 @@ def test_backend_responses_websocket_preserves_recorded_previous_response_accoun
     assert not any("model_source_requires_http_transport" in event for event in upstream.sent_text)
 
 
+def test_backend_responses_websocket_owner_bound_model_not_found_surfaces_original_404(app_instance, monkeypatch):
+    """A continuation owner cannot be excluded and replaced after its own rejection."""
+    account = SimpleNamespace(id="acct_ws_model_not_found_owner", security_work_authorized=False)
+    selection_calls: list[str | None] = []
+
+    async def recorded_owner(self, **kwargs):
+        del self, kwargs
+        return account.id
+
+    async def select_owner(self, *args, preferred_account_id=None, **kwargs):
+        del self, args, kwargs
+        selection_calls.append(preferred_account_id)
+        if len(selection_calls) > 1:
+            pytest.fail("owner-bound model rejection must not select a replacement account")
+        return account
+
+    async def reject_owner(self, selected_account, headers, **kwargs):
+        del self, headers, kwargs
+        assert selected_account.id == account.id
+        raise proxy_module.ProxyResponseError(
+            404,
+            proxy_module.openai_error(
+                "model_not_found",
+                "The model `gpt-5.5` does not exist or you do not have access to it.",
+                error_type="invalid_request_error",
+            ),
+            failure_phase="connect",
+        )
+
+    async def classify_connect_error(self, selected_account, exc):
+        del self, selected_account, exc
+        return {"failure_class": "retryable_transient"}
+
+    async def allow_firewall(_websocket):
+        return None
+
+    async def allow_proxy_api_key(_authorization: str | None, *, request: object | None = None):
+        return None
+
+    monkeypatch.setattr(proxy_api_module, "_websocket_firewall_denial_response", allow_firewall)
+    monkeypatch.setattr(proxy_api_module, "validate_proxy_api_key_authorization", allow_proxy_api_key)
+    monkeypatch.setattr(proxy_module.ProxyService, "_resolve_websocket_previous_response_owner", recorded_owner)
+    monkeypatch.setattr(proxy_module.ProxyService, "_select_websocket_connect_account", select_owner)
+    monkeypatch.setattr(proxy_module.ProxyService, "_try_open_websocket_connect_attempt", reject_owner)
+    monkeypatch.setattr(proxy_module.ProxyService, "_handle_websocket_connect_error", classify_connect_error)
+
+    response_create = _websocket_response_create("continue the owner-bound turn")
+    response_create.update({"model": "gpt-5.5", "previous_response_id": "resp_ws_model_not_found_owner"})
+
+    with TestClient(app_instance) as client:
+        with client.websocket_connect("/backend-api/codex/responses") as websocket:
+            websocket.send_text(json.dumps(response_create))
+            event = json.loads(websocket.receive_text())
+
+    assert selection_calls == [account.id]
+    assert event["type"] == "error"
+    assert event["status"] == 404
+    assert event["error"]["code"] == "model_not_found"
+
+
 def test_backend_responses_websocket_canonical_source_previous_response_requires_http(
     app_instance,
     monkeypatch,
@@ -4613,30 +4673,31 @@ def test_backend_responses_websocket_echoes_existing_turn_state_header(app_insta
 
 def test_v1_responses_websocket_reuses_upstream_for_sequential_requests(app_instance, monkeypatch):
     first_upstream = _SequencedUpstreamWebSocket(
-        [
-            _FakeUpstreamMessage(
-                "text",
-                text=json.dumps(
-                    {"type": "response.created", "response": {"id": "resp_ws_first", "status": "in_progress"}},
-                    separators=(",", ":"),
-                ),
-            ),
-            _FakeUpstreamMessage(
-                "text",
-                text=json.dumps(
-                    {
-                        "type": "response.completed",
-                        "response": {
-                            "id": "resp_ws_first",
-                            "status": "completed",
-                            "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
-                        },
-                    },
-                    separators=(",", ":"),
-                ),
-            ),
-        ],
+        [],
         deferred_message_batches=[
+            [
+                _FakeUpstreamMessage(
+                    "text",
+                    text=json.dumps(
+                        {"type": "response.created", "response": {"id": "resp_ws_first", "status": "in_progress"}},
+                        separators=(",", ":"),
+                    ),
+                ),
+                _FakeUpstreamMessage(
+                    "text",
+                    text=json.dumps(
+                        {
+                            "type": "response.completed",
+                            "response": {
+                                "id": "resp_ws_first",
+                                "status": "completed",
+                                "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2},
+                            },
+                        },
+                        separators=(",", ":"),
+                    ),
+                ),
+            ],
             [
                 _FakeUpstreamMessage(
                     "text",
@@ -4659,7 +4720,7 @@ def test_v1_responses_websocket_reuses_upstream_for_sequential_requests(app_inst
                         separators=(",", ":"),
                     ),
                 ),
-            ]
+            ],
         ],
     )
     connect_calls: list[dict[str, object]] = []
@@ -5930,9 +5991,20 @@ def test_backend_responses_websocket_injects_interrupted_custom_tool_output_afte
     )
 
 
+@pytest.mark.parametrize(
+    ("tool_search_output_call_id", "reverse_search_outputs"),
+    [
+        pytest.param(None, False, id="function-call"),
+        pytest.param("call_ws_tool_search", False, id="matching-tool-search-pair"),
+        pytest.param("call_other_tool_search", False, id="mismatched-tool-search-pair"),
+        pytest.param("call_ws_tool_search", True, id="misordered-search-outputs-across-prefix"),
+    ],
+)
 def test_backend_responses_websocket_trims_replayed_tool_call_items_with_previous_response_id(
     app_instance,
     monkeypatch,
+    tool_search_output_call_id,
+    reverse_search_outputs,
 ):
     fake_upstream = _FakeUpstreamWebSocket(
         [
@@ -6004,12 +6076,8 @@ def test_backend_responses_websocket_trims_replayed_tool_call_items_with_previou
         fake_resolve_previous_response_owner,
     )
 
-    request_payload = {
-        "type": "response.create",
-        "model": "gpt-5.4",
-        "instructions": "",
-        "previous_response_id": "resp_prev_tool_call",
-        "input": [
+    if tool_search_output_call_id is None:
+        request_input_items = [
             {"type": "reasoning", "summary": []},
             {
                 "type": "message",
@@ -6027,7 +6095,80 @@ def test_backend_responses_websocket_trims_replayed_tool_call_items_with_previou
                 "call_id": "call_repeat",
                 "output": "Wed May 6 16:00:00 UTC 2026",
             },
-        ],
+        ]
+        expected_input = [request_input_items[-1]]
+    else:
+        tool_search_call = {
+            "type": "tool_search_call",
+            "id": "tsc_ws_previous",
+            "call_id": "call_ws_tool_search",
+            "arguments": {"query": "lookup a result"},
+            "execution": "client",
+            "status": "completed",
+        }
+        tool_search_output = {
+            "type": "tool_search_output",
+            "id": "tso_ws_previous",
+            "call_id": tool_search_output_call_id,
+            "tools": [
+                {
+                    "type": "function",
+                    "name": "lookup",
+                    "description": "Look up a result.",
+                    "strict": False,
+                    "parameters": {"type": "object", "properties": {}},
+                    "defer_loading": True,
+                }
+            ],
+            "execution": "client",
+            "status": "completed",
+        }
+        following_input = {"role": "user", "content": [{"type": "input_text", "text": "continue"}]}
+        request_input_items = [tool_search_call, tool_search_output, following_input]
+        sanitized_tool_search_call = {key: value for key, value in tool_search_call.items() if key != "id"}
+        sanitized_tool_search_output = {key: value for key, value in tool_search_output.items() if key != "id"}
+        expected_input = (
+            [sanitized_tool_search_output, following_input]
+            if tool_search_output_call_id == tool_search_call["call_id"]
+            else [sanitized_tool_search_call, sanitized_tool_search_output, following_input]
+        )
+        if reverse_search_outputs:
+            function_call = {
+                "type": "function_call",
+                "id": "fc_ws_previous",
+                "status": "completed",
+                "call_id": "call_ws_function",
+                "name": "lookup",
+                "arguments": "{}",
+            }
+            function_output = {"type": "function_call_output", "call_id": "call_ws_function", "output": "OK"}
+            second_search_call = {**tool_search_call, "id": "tsc_ws_second", "call_id": "call_ws_second"}
+            second_search_output = {**tool_search_output, "id": "tso_ws_second", "call_id": "call_ws_second"}
+            request_input_items = [
+                function_call,
+                tool_search_call,
+                function_output,
+                second_search_call,
+                second_search_output,
+                tool_search_output,
+                following_input,
+            ]
+            expected_input = [
+                function_call,
+                sanitized_tool_search_call,
+                function_output,
+                {**sanitized_tool_search_call, "call_id": "call_ws_second"},
+                {**sanitized_tool_search_output, "call_id": "call_ws_second"},
+                sanitized_tool_search_output,
+                following_input,
+            ]
+
+    request_payload = {
+        "type": "response.create",
+        "model": "gpt-5.4",
+        "instructions": "",
+        "previous_response_id": "resp_prev_tool_call",
+        "input": request_input_items,
         "stream": True,
     }
 
@@ -6041,13 +6182,7 @@ def test_backend_responses_websocket_trims_replayed_tool_call_items_with_previou
     assert second["type"] == "response.completed"
     sent_payload = json.loads(fake_upstream.sent_text[0])
     assert sent_payload["previous_response_id"] == "resp_prev_tool_call"
-    assert sent_payload["input"] == [
-        {
-            "type": "function_call_output",
-            "call_id": "call_repeat",
-            "output": "Wed May 6 16:00:00 UTC 2026",
-        }
-    ]
+    assert sent_payload["input"] == expected_input
 
 
 def test_v1_responses_websocket_forwards_previous_response_id(app_instance, monkeypatch):
@@ -6649,6 +6784,330 @@ def test_responses_websocket_replays_client_full_resend_previous_response_miss_w
     assert "previous_response_id" not in replay_payload
     assert replay_payload["input"] == full_resend_input
     assert replay_payload["client_metadata"] == {"x-codex-installation-id": "account-installation"}
+
+
+def test_backend_responses_websocket_preserves_client_history_after_sanitized_anchor_retry(
+    app_instance,
+    monkeypatch,
+):
+    anchor_id = "resp_ws_client_search_anchor"
+    retry_id = "resp_ws_client_search_retry"
+    next_id = "resp_ws_client_search_next"
+    first_upstream = _SequencedUpstreamWebSocket(
+        [],
+        deferred_message_batches=[
+            _websocket_response_batch(anchor_id),
+            [
+                _FakeUpstreamMessage(
+                    "text",
+                    text=json.dumps(
+                        {
+                            "type": "error",
+                            "status": 400,
+                            "error": {
+                                "type": "invalid_request_error",
+                                "message": "Invalid `previous_response_id`.",
+                            },
+                        }
+                    ),
+                )
+            ],
+        ],
+    )
+    retry_upstream = _SequencedUpstreamWebSocket(
+        [],
+        deferred_message_batches=[_websocket_response_batch(retry_id), _websocket_response_batch(next_id)],
+    )
+    account = SimpleNamespace(id="acct_ws_client_search_retry", codex_installation_id="account-installation")
+    connect = AsyncMock(side_effect=[(account, first_upstream), (account, retry_upstream)])
+    monkeypatch.setattr(proxy_api_module, "_websocket_firewall_denial_response", AsyncMock(return_value=None))
+    monkeypatch.setattr(proxy_api_module, "validate_proxy_api_key_authorization", AsyncMock(return_value=None))
+    settings_cache = SimpleNamespace(get=AsyncMock(return_value=_websocket_settings()))
+    monkeypatch.setattr(proxy_module, "get_settings_cache", lambda: settings_cache)
+    monkeypatch.setattr(proxy_module.ProxyService, "_connect_proxy_websocket", connect)
+
+    historical_input = {"role": "user", "content": [{"type": "input_text", "text": "find release notes"}]}
+    search_call = {
+        "type": "tool_search_call",
+        "call_id": "call_ws_client_search",
+        "arguments": {"query": "release notes"},
+        "execution": "client",
+        "status": "completed",
+    }
+    search_output = {
+        "type": "tool_search_output",
+        "call_id": "call_ws_client_search",
+        "tools": [],
+        "execution": "client",
+        "status": "completed",
+    }
+    prior_answer = {
+        "type": "message",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": "Release notes found."}],
+    }
+    retry_input = {"role": "user", "content": [{"type": "input_text", "text": "summarize them"}]}
+    next_input = {"role": "user", "content": [{"type": "input_text", "text": "list the fixes"}]}
+    raw_history = [
+        historical_input,
+        {**search_call, "id": "tsc_ws_client_search"},
+        {**search_output, "id": "tso_ws_client_search"},
+        prior_answer,
+        retry_input,
+    ]
+    request = {"type": "response.create", "model": "gpt-5.4", "stream": True}
+
+    with TestClient(app_instance) as client:
+        with client.websocket_connect(
+            "/backend-api/codex/responses", headers={"session_id": "sid-ws-client-search-retry"}
+        ) as websocket:
+            for payload, response_id in (
+                ({**request, "input": [historical_input]}, anchor_id),
+                ({**request, "previous_response_id": anchor_id, "input": raw_history}, retry_id),
+                ({**request, "input": [*raw_history, next_input]}, next_id),
+            ):
+                websocket.send_text(json.dumps(payload))
+                for event_type in ("response.created", "response.completed"):
+                    event = json.loads(websocket.receive_text())
+                    assert event["type"] == event_type
+                    assert event["response"]["id"] == response_id
+
+    assert connect.await_count == 2
+    assert len(first_upstream.sent_text) == len(retry_upstream.sent_text) == 2
+    assert json.loads(first_upstream.sent_text[1])["previous_response_id"] == anchor_id
+    replay_payload, next_payload = map(json.loads, retry_upstream.sent_text)
+    assert "previous_response_id" not in replay_payload
+    assert replay_payload["input"] == [historical_input, search_call, search_output, prior_answer, retry_input]
+    # An unanchored resend can only become a delta if the original IDs match the stored history.
+    assert next_payload["previous_response_id"] == retry_id
+    assert next_payload["input"] == [next_input]
+
+
+def test_backend_responses_websocket_replays_tool_search_pair_to_replacement_account(
+    app_instance,
+    monkeypatch,
+):
+    owner_upstream = _SequencedUpstreamWebSocket(
+        [],
+        deferred_message_batches=[
+            _websocket_response_batch("resp_ws_tool_search_anchor"),
+            [
+                _FakeUpstreamMessage(
+                    "text",
+                    text=json.dumps(
+                        {
+                            "type": "response.failed",
+                            "response": {
+                                "id": "resp_ws_tool_search_owner_failed",
+                                "status": "failed",
+                                "error": {
+                                    "type": "rate_limit_error",
+                                    "code": "usage_limit_reached",
+                                    "message": "owner quota exhausted",
+                                },
+                            },
+                        },
+                        separators=(",", ":"),
+                    ),
+                )
+            ],
+        ],
+    )
+    replacement_upstream = _SequencedUpstreamWebSocket(
+        [],
+        deferred_message_batches=[
+            _websocket_response_batch("resp_ws_tool_search_replay"),
+            _websocket_response_batch("resp_ws_tool_search_followup"),
+        ],
+    )
+    accounts = {
+        "owner": SimpleNamespace(id="acct_ws_tool_search_owner", codex_installation_id="owner-installation"),
+        "replacement": SimpleNamespace(
+            id="acct_ws_tool_search_replacement",
+            codex_installation_id="replacement-installation",
+        ),
+    }
+    selection_exclusions: list[set[str]] = []
+    opened_accounts: list[str] = []
+    handled_stream_errors: list[tuple[str, str]] = []
+
+    class _FakeSettingsCache:
+        async def get(self):
+            return _websocket_settings()
+
+    async def allow_firewall(_websocket):
+        return None
+
+    async def allow_proxy_api_key(_authorization: str | None, *, request: object | None = None):
+        return None
+
+    async def fake_select_websocket_connect_account(
+        self,
+        deadline,
+        *,
+        request_state,
+        exclude_account_ids,
+        **kwargs,
+    ):
+        del self, deadline, request_state, kwargs
+        excluded = set(cast(set[str], exclude_account_ids))
+        selection_exclusions.append(excluded)
+        return accounts["replacement"] if accounts["owner"].id in excluded else accounts["owner"]
+
+    async def fake_try_open_websocket_connect_attempt(self, account, headers, **kwargs):
+        del self, headers, kwargs
+        opened_accounts.append(account.id)
+        if account.id == accounts["owner"].id:
+            return account, owner_upstream
+        return account, replacement_upstream
+
+    async def fake_handle_stream_error(self, account, error, error_code, **kwargs):
+        del self, error, kwargs
+        handled_stream_errors.append((account.id, error_code))
+
+    monkeypatch.setattr(proxy_api_module, "_websocket_firewall_denial_response", allow_firewall)
+    monkeypatch.setattr(proxy_api_module, "validate_proxy_api_key_authorization", allow_proxy_api_key)
+    monkeypatch.setattr(proxy_module, "get_settings_cache", lambda: _FakeSettingsCache())
+    monkeypatch.setattr(
+        proxy_module.ProxyService,
+        "_select_websocket_connect_account",
+        fake_select_websocket_connect_account,
+    )
+    monkeypatch.setattr(
+        proxy_module.ProxyService,
+        "_try_open_websocket_connect_attempt",
+        fake_try_open_websocket_connect_attempt,
+    )
+    monkeypatch.setattr(proxy_module.ProxyService, "_handle_stream_error", fake_handle_stream_error)
+
+    historical_input = {"role": "user", "content": [{"type": "input_text", "text": "find release notes"}]}
+    tool_search_call = {
+        "type": "tool_search_call",
+        "id": "tsc_owner_scoped",
+        "call_id": "call_ws_tool_search",
+        "arguments": {"query": "codex-lb tool search replay"},
+        "execution": "client",
+        "status": "completed",
+    }
+    tool_search_output = {
+        "type": "tool_search_output",
+        "id": "tso_owner_scoped",
+        "call_id": "call_ws_tool_search",
+        "tools": [
+            {
+                "type": "namespace",
+                "name": "mcp__codex_apps__calendar",
+                "description": "Plan events",
+                "tools": [
+                    {
+                        "type": "function",
+                        "name": "create_event",
+                        "description": "Create a calendar event.",
+                        "strict": False,
+                        "defer_loading": True,
+                        "parameters": {"type": "object", "properties": {}},
+                    }
+                ],
+            }
+        ],
+        "execution": "client",
+        "status": "completed",
+    }
+    followup_input = {"role": "user", "content": [{"type": "input_text", "text": "continue with that result"}]}
+    next_followup_input = {"role": "user", "content": [{"type": "input_text", "text": "continue to the next step"}]}
+    expected_replay_input = [
+        historical_input,
+        {key: value for key, value in tool_search_call.items() if key != "id"},
+        {key: value for key, value in tool_search_output.items() if key != "id"},
+        followup_input,
+    ]
+
+    with TestClient(app_instance) as client:
+        with client.websocket_connect(
+            "/backend-api/codex/responses",
+            headers={"session_id": "sid-ws-tool-search-replay"},
+        ) as websocket:
+            websocket.send_text(
+                json.dumps(
+                    {
+                        "type": "response.create",
+                        "model": "gpt-5.4",
+                        "input": [historical_input],
+                        "stream": True,
+                    }
+                )
+            )
+            first_created = json.loads(websocket.receive_text())
+            first_completed = json.loads(websocket.receive_text())
+            assert first_created["type"] == "response.created"
+            assert first_completed["type"] == "response.completed"
+
+            websocket.send_text(
+                json.dumps(
+                    {
+                        "type": "response.create",
+                        "model": "gpt-5.4",
+                        "input": [
+                            historical_input,
+                            tool_search_call,
+                            tool_search_output,
+                            followup_input,
+                        ],
+                        "stream": True,
+                    }
+                )
+            )
+            replay_created = json.loads(websocket.receive_text())
+            replay_completed = json.loads(websocket.receive_text())
+            websocket.send_text(
+                json.dumps(
+                    {
+                        "type": "response.create",
+                        "model": "gpt-5.4",
+                        "input": [
+                            historical_input,
+                            tool_search_call,
+                            tool_search_output,
+                            followup_input,
+                            next_followup_input,
+                        ],
+                        "stream": True,
+                    }
+                )
+            )
+            next_created = json.loads(websocket.receive_text())
+            next_completed = json.loads(websocket.receive_text())
+
+    assert replay_created["type"] == "response.created"
+    assert replay_created["response"]["id"] == "resp_ws_tool_search_replay"
+    assert replay_completed["type"] == "response.completed"
+    assert opened_accounts == [
+        accounts["owner"].id,
+        accounts["replacement"].id,
+    ]
+    assert selection_exclusions == [
+        set(),
+        {accounts["owner"].id},
+    ]
+    assert handled_stream_errors == [(accounts["owner"].id, "usage_limit_reached")]
+    owner_followup_payload = json.loads(owner_upstream.sent_text[1])
+    assert owner_followup_payload["previous_response_id"] == "resp_ws_tool_search_anchor"
+    assert owner_followup_payload["input"] == [
+        tool_search_call,
+        tool_search_output,
+        followup_input,
+    ]
+    replay_payload = json.loads(replacement_upstream.sent_text[0])
+    assert "previous_response_id" not in replay_payload
+    assert replay_payload["input"] == expected_replay_input
+    assert replay_payload["client_metadata"] == {"x-codex-installation-id": "replacement-installation"}
+    assert next_created["type"] == "response.created"
+    assert next_created["response"]["id"] == "resp_ws_tool_search_followup"
+    assert next_completed["type"] == "response.completed"
+    next_turn_payload = json.loads(replacement_upstream.sent_text[1])
+    assert next_turn_payload["previous_response_id"] == "resp_ws_tool_search_replay"
+    assert next_turn_payload["input"] == [next_followup_input]
 
 
 def test_v1_responses_websocket_masks_invalid_request_previous_response_not_found_without_retry(
@@ -9561,10 +10020,32 @@ def test_backend_responses_websocket_native_burst_reaches_completion(app_instanc
     assert all(socket._pump_task.done() for socket in sockets)
 
 
+_HOSTED_SCREENSHOT_TURN: list[dict[str, Any]] = [
+    {"role": "user", "content": [{"type": "input_text", "text": "continue"}]},
+    {"type": "computer_call", "call_id": "call-screenshot", "action": {"type": "screenshot"}},
+    {
+        "type": "computer_call_output",
+        "call_id": "call-screenshot",
+        "output": {"type": "computer_screenshot", "image_url": "data:image/png;base64," + "A" * 256},
+    },
+]
+
+
+@pytest.mark.parametrize(
+    ("request_input", "names_hosted_screenshot"),
+    [
+        ([{"role": "user", "content": [{"type": "input_text", "text": "x" * 256}]}], False),
+        # Slimming leaves a hosted computer screenshot in place, so the error names it (#1950).
+        (_HOSTED_SCREENSHOT_TURN, True),
+    ],
+    ids=["text", "hosted-screenshot"],
+)
 def test_backend_responses_websocket_rejects_oversized_response_create_before_upstream(
     app_instance,
     monkeypatch,
     tmp_path,
+    request_input,
+    names_hosted_screenshot,
 ):
     class _FakeSettingsCache:
         async def get(self):
@@ -9623,7 +10104,7 @@ def test_backend_responses_websocket_rejects_oversized_response_create_before_up
         "type": "response.create",
         "model": "gpt-5.4",
         "instructions": "",
-        "input": [{"role": "user", "content": [{"type": "input_text", "text": "x" * 256}]}],
+        "input": request_input,
         "stream": True,
     }
 
@@ -9640,6 +10121,8 @@ def test_backend_responses_websocket_rejects_oversized_response_create_before_up
     assert error_event["error"]["type"] == "invalid_request_error"
     assert error_event["error"]["param"] == "input"
     assert "response.create is too large for upstream websocket" in error_event["error"]["message"]
+    screenshot_note = "a hosted computer screenshot (computer_call_output with a computer_screenshot output)"
+    assert (screenshot_note in error_event["error"]["message"]) is names_hosted_screenshot
 
     meta_files = list(tmp_path.glob("*.meta.json"))
     assert len(meta_files) == 1
@@ -10826,6 +11309,540 @@ def test_backend_responses_websocket_retries_stale_account_model_route_on_anothe
     assert _without_installation_metadata(json.loads(first_upstream.sent_text[0])) == _without_installation_metadata(
         json.loads(second_upstream.sent_text[0])
     )
+
+
+@pytest.mark.parametrize("ws_route", ["/backend-api/codex/responses", "/v1/responses"], ids=["native", "v1"])
+@pytest.mark.parametrize("failover_enabled", [True, False], ids=["enabled", "dashboard_disabled"])
+def test_backend_responses_websocket_model_not_found_failover(app_instance, monkeypatch, ws_route, failover_enabled):
+    error = {
+        "type": "invalid_request_error",
+        "code": "model_not_found",
+        "message": "The selected model is at capacity.",
+        "param": "model",
+    }
+    first_upstream = _SequencedUpstreamWebSocket(
+        [], deferred_message_batches=[[_ws_event({"type": "error", "status": 404, "error": error})]]
+    )
+    second_upstream = _FakeUpstreamWebSocket(_websocket_response_batch("resp_ws_model_not_found_retried"))
+    upstreams = [first_upstream, second_upstream]
+    account_ids = ["acct_ws_model_not_found_a", "acct_ws_model_not_found_b"]
+    selected_accounts: list[str] = []
+    excluded_snapshots: list[set[str]] = []
+
+    class _FakeSettingsCache:
+        async def get(self):
+            return _websocket_settings(deterministic_failover_enabled=failover_enabled)
+
+    async def allow_firewall(_websocket):
+        return None
+
+    async def allow_proxy_api_key(_authorization: str | None, *, request: object | None = None):
+        return None
+
+    async def fake_connect_proxy_websocket(
+        self, headers, *, request_state, model, api_key, client_send_lock, websocket, **kwargs
+    ):
+        del self, headers, model, api_key, client_send_lock, websocket, kwargs
+        index = len(selected_accounts)
+        selected_accounts.append(account_ids[index])
+        excluded_snapshots.append(set(request_state.excluded_account_ids))
+        return SimpleNamespace(id=account_ids[index]), upstreams[index]
+
+    async def fake_handle_stream_error(self, account, error, code):
+        del self, account, error
+        assert code == "model_not_found"
+
+    async def fake_write_request_log(self, **kwargs):
+        del self, kwargs
+
+    monkeypatch.setattr(proxy_api_module, "_websocket_firewall_denial_response", allow_firewall)
+    monkeypatch.setattr(proxy_api_module, "validate_proxy_api_key_authorization", allow_proxy_api_key)
+    monkeypatch.setattr(proxy_module, "get_settings_cache", lambda: _FakeSettingsCache())
+    monkeypatch.setattr(proxy_module.ProxyService, "_connect_proxy_websocket", fake_connect_proxy_websocket)
+    monkeypatch.setattr(proxy_module.ProxyService, "_handle_stream_error", fake_handle_stream_error)
+    monkeypatch.setattr(proxy_module.ProxyService, "_write_request_log", fake_write_request_log)
+
+    with TestClient(app_instance) as client:
+        with client.websocket_connect(ws_route) as websocket:
+            websocket.send_text(json.dumps(_websocket_response_create("retry model rejection")))
+            events, disconnect = _receive_until_terminal(websocket)
+
+    assert disconnect is None
+    if failover_enabled:
+        assert [event["type"] for event in events] == ["response.created", "response.completed"]
+        assert selected_accounts == account_ids
+        assert excluded_snapshots == [set(), {account_ids[0]}]
+    else:
+        assert [event["type"] for event in events] == ["error"]
+        assert events[-1]["status"] == 404
+        assert events[-1]["error"] == error
+        assert selected_accounts == account_ids[:1]
+        assert excluded_snapshots == [set()]
+        assert not second_upstream.sent_text
+    assert len(first_upstream.sent_text) == 1
+
+
+@pytest.mark.parametrize("ws_route", ["/backend-api/codex/responses", "/v1/responses"], ids=["native", "v1"])
+def test_backend_responses_websocket_model_not_found_after_created_surfaces_unchanged(
+    app_instance, monkeypatch, ws_route
+):
+    """Exact model_not_found after response.created must fail closed even with capacity wording."""
+    error = {
+        "type": "invalid_request_error",
+        "code": "model_not_found",
+        "message": "The selected model is at capacity.",
+        "param": "model",
+    }
+    first_upstream = _SequencedUpstreamWebSocket(
+        [],
+        deferred_message_batches=[
+            [
+                _ws_event({"type": "response.created", "response": {"id": "resp_ws_model_accepted"}}),
+                _ws_event({"type": "error", "status": 404, "error": error}),
+            ]
+        ],
+    )
+    connect_calls: list[str] = []
+
+    class _FakeSettingsCache:
+        async def get(self):
+            return _websocket_settings(deterministic_failover_enabled=True)
+
+    async def allow_firewall(_websocket):
+        return None
+
+    async def allow_proxy_api_key(_authorization: str | None, *, request: object | None = None):
+        return None
+
+    async def fake_connect_proxy_websocket(
+        self, headers, *, request_state, model, api_key, client_send_lock, websocket, **kwargs
+    ):
+        del self, headers, request_state, model, api_key, client_send_lock, websocket, kwargs
+        connect_calls.append("acct_ws_model_after_created")
+        return SimpleNamespace(id="acct_ws_model_after_created"), first_upstream
+
+    async def fake_handle_stream_error(self, account, error_payload, code):
+        del self, account, error_payload, code
+
+    async def fake_write_request_log(self, **kwargs):
+        del self, kwargs
+
+    monkeypatch.setattr(proxy_api_module, "_websocket_firewall_denial_response", allow_firewall)
+    monkeypatch.setattr(proxy_api_module, "validate_proxy_api_key_authorization", allow_proxy_api_key)
+    monkeypatch.setattr(proxy_module, "get_settings_cache", lambda: _FakeSettingsCache())
+    monkeypatch.setattr(proxy_module.ProxyService, "_connect_proxy_websocket", fake_connect_proxy_websocket)
+    monkeypatch.setattr(proxy_module.ProxyService, "_handle_stream_error", fake_handle_stream_error)
+    monkeypatch.setattr(proxy_module.ProxyService, "_write_request_log", fake_write_request_log)
+
+    with TestClient(app_instance) as client:
+        with client.websocket_connect(ws_route) as websocket:
+            websocket.send_text(json.dumps(_websocket_response_create("after created")))
+            events, disconnect = _receive_until_terminal(websocket)
+
+    assert disconnect is None
+    assert [event["type"] for event in events] == ["response.created", "error"]
+    assert events[-1]["status"] == 404
+    assert events[-1]["error"] == error
+    assert connect_calls == ["acct_ws_model_after_created"]
+    assert len(first_upstream.sent_text) == 1
+
+
+@pytest.mark.parametrize(
+    ("replacement_rejects", "auth_requires_reauth", "replacement_refreshes"),
+    [(False, False, False), (True, False, False), (True, False, True), (False, True, False)],
+    ids=["recovers", "bounded_rejection", "bounded_after_replacement_refresh", "reauth_without_refresh"],
+)
+def test_backend_responses_websocket_retries_model_not_found_after_temporary_preference(
+    app_instance,
+    monkeypatch,
+    replacement_rejects,
+    auth_requires_reauth,
+    replacement_refreshes,
+):
+    """Only a completed auth refresh preserves the movable model-rejection budget."""
+    auth_rejection = _SequencedUpstreamWebSocket(
+        [],
+        deferred_message_batches=[
+            [
+                _FakeUpstreamMessage(
+                    "text",
+                    text=json.dumps(
+                        {
+                            "type": "error",
+                            "status": 401,
+                            "error": {
+                                "type": "authentication_error",
+                                "code": "invalid_api_key",
+                                "message": (
+                                    "Your session has ended. Please log in again."
+                                    if auth_requires_reauth
+                                    else "token invalidated"
+                                ),
+                            },
+                        },
+                        separators=(",", ":"),
+                    ),
+                )
+            ]
+        ],
+    )
+    model_rejection_batch = [
+        _FakeUpstreamMessage(
+            "text",
+            text=json.dumps(
+                {
+                    "type": "error",
+                    "status": 404,
+                    "error": {
+                        "type": "invalid_request_error",
+                        "code": "model_not_found",
+                        "message": "The model `gpt-5.5` does not exist or you do not have access to it.",
+                    },
+                },
+                separators=(",", ":"),
+            ),
+        )
+    ]
+    replacement_model_rejection_batch = [
+        _FakeUpstreamMessage(
+            "text",
+            text=json.dumps(
+                {
+                    "type": "error",
+                    "status": 404,
+                    "error": {
+                        "type": "invalid_request_error",
+                        "code": "model_not_found",
+                        "message": "Replacement model unavailable after refresh.",
+                    },
+                },
+                separators=(",", ":"),
+            ),
+        )
+    ]
+    model_rejection = _SequencedUpstreamWebSocket([], deferred_message_batches=[model_rejection_batch])
+    if replacement_refreshes:
+        replacement_auth_rejection = _SequencedUpstreamWebSocket(
+            [],
+            deferred_message_batches=[
+                [
+                    _FakeUpstreamMessage(
+                        "text",
+                        text=json.dumps(
+                            {
+                                "type": "error",
+                                "status": 401,
+                                "error": {
+                                    "type": "authentication_error",
+                                    "code": "invalid_api_key",
+                                    "message": "token invalidated on replacement",
+                                },
+                            },
+                            separators=(",", ":"),
+                        ),
+                    )
+                ]
+            ],
+        )
+        recovered = _SequencedUpstreamWebSocket([], deferred_message_batches=[replacement_model_rejection_batch])
+        upstreams = [auth_rejection, model_rejection, replacement_auth_rejection, recovered]
+    else:
+        recovered = _SequencedUpstreamWebSocket(
+            [],
+            deferred_message_batches=[
+                model_rejection_batch
+                if replacement_rejects
+                else _websocket_response_batch("resp_ws_model_not_found_after_refresh")
+            ],
+        )
+        upstreams = [auth_rejection, model_rejection, recovered]
+    account_ids = ["acct_ws_refresh_a", "acct_ws_refresh_b"]
+    accounts = [SimpleNamespace(id=account_id, security_work_authorized=False) for account_id in account_ids]
+    selections: list[tuple[str, str | None, str | None, set[str], bool]] = []
+    refreshes: list[tuple[str, bool]] = []
+    opened_accounts: list[str] = []
+    permanent_failures: list[tuple[str, str]] = []
+
+    class _FakeSettingsCache:
+        async def get(self):
+            return _websocket_settings()
+
+    async def allow_firewall(_websocket):
+        return None
+
+    async def allow_proxy_api_key(_authorization: str | None, *, request: object | None = None):
+        return None
+
+    async def select_account(
+        self, *args, request_state, preferred_account_id, require_preferred_account, exclude_account_ids, **kwargs
+    ):
+        del self, args, kwargs
+        if preferred_account_id in {account.id for account in accounts} and (
+            preferred_account_id not in exclude_account_ids
+        ):
+            account = next(item for item in accounts if item.id == preferred_account_id)
+        else:
+            candidates = [item for item in accounts if item.id not in exclude_account_ids]
+            assert candidates, f"unexpected third selection attempt with excluded={exclude_account_ids}"
+            account = candidates[0]
+        selections.append(
+            (
+                account.id,
+                preferred_account_id,
+                request_state.force_refresh_account_id,
+                set(exclude_account_ids),
+                require_preferred_account,
+            )
+        )
+        return account
+
+    async def ensure_fresh(self, account, *, force=False, timeout_seconds=None):
+        del self, timeout_seconds
+        refreshes.append((account.id, force))
+        return account
+
+    async def open_upstream(self, account, headers, *, timeout_seconds, request_state=None):
+        del self, headers, timeout_seconds, request_state
+        opened_accounts.append(account.id)
+        return upstreams[len(opened_accounts) - 1]
+
+    async def fake_handle_stream_error(self, account, error, code):
+        del self, account, error
+        assert code == "model_not_found"
+
+    async def mark_permanent_failure(self, account, error_code):
+        del self
+        permanent_failures.append((account.id, error_code))
+
+    monkeypatch.setattr(proxy_api_module, "_websocket_firewall_denial_response", allow_firewall)
+    monkeypatch.setattr(proxy_api_module, "validate_proxy_api_key_authorization", allow_proxy_api_key)
+    monkeypatch.setattr(proxy_module, "get_settings_cache", lambda: _FakeSettingsCache())
+    monkeypatch.setattr(proxy_module.ProxyService, "_select_websocket_connect_account", select_account)
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", ensure_fresh)
+    monkeypatch.setattr(proxy_module.ProxyService, "_open_upstream_websocket_with_budget", open_upstream)
+    monkeypatch.setattr(proxy_module.ProxyService, "_handle_stream_error", fake_handle_stream_error)
+    monkeypatch.setattr(proxy_module.LoadBalancer, "mark_permanent_failure", mark_permanent_failure)
+
+    with TestClient(app_instance) as client:
+        with client.websocket_connect("/backend-api/codex/responses") as websocket:
+            websocket.send_text(json.dumps(_websocket_response_create("retry after refresh")))
+            first_event = json.loads(websocket.receive_text())
+            if not replacement_rejects and not auth_requires_reauth:
+                completed = json.loads(websocket.receive_text())
+
+    if replacement_rejects or auth_requires_reauth:
+        assert first_event["type"] == "error"
+        assert first_event["status"] == 404
+        assert first_event["error"]["code"] == "model_not_found"
+        if replacement_refreshes:
+            assert first_event["error"]["message"] == "Replacement model unavailable after refresh."
+    else:
+        assert first_event["type"] == "response.created"
+        assert completed["type"] == "response.completed"
+    if auth_requires_reauth:
+        assert opened_accounts == [account_ids[0], account_ids[1]]
+        assert refreshes == [(account_ids[0], False), (account_ids[1], False)]
+        assert selections == [
+            (account_ids[0], None, None, set(), False),
+            (account_ids[1], None, None, {account_ids[0]}, False),
+        ]
+        assert permanent_failures == [(account_ids[0], "account_session_expired")]
+    elif replacement_refreshes:
+        assert opened_accounts == [account_ids[0], account_ids[0], account_ids[1], account_ids[1]]
+        assert refreshes == [
+            (account_ids[0], False),
+            (account_ids[0], True),
+            (account_ids[1], False),
+            (account_ids[1], True),
+        ]
+        assert selections == [
+            (account_ids[0], None, None, set(), False),
+            (account_ids[0], account_ids[0], account_ids[0], set(), False),
+            (account_ids[1], account_ids[0], None, {account_ids[0]}, False),
+            (account_ids[1], account_ids[1], account_ids[1], {account_ids[0]}, False),
+        ]
+        assert permanent_failures == []
+    else:
+        assert opened_accounts == [account_ids[0], account_ids[0], account_ids[1]]
+        assert refreshes == [(account_ids[0], False), (account_ids[0], True), (account_ids[1], False)]
+        assert selections == [
+            (account_ids[0], None, None, set(), False),
+            (account_ids[0], account_ids[0], account_ids[0], set(), False),
+            (account_ids[1], account_ids[0], None, {account_ids[0]}, False),
+        ]
+        assert permanent_failures == []
+
+
+def test_backend_responses_websocket_exhausted_model_not_found_preserves_original_envelope(
+    app_instance,
+    monkeypatch,
+):
+    """A movable pre-created retry must not replace its 404 with no_accounts."""
+    rejected_account = "acct_ws_model_not_found_only"
+    message = "The model `gpt-5.5` does not exist or you do not have access to it."
+    rejected = _FakeUpstreamWebSocket(
+        [
+            _FakeUpstreamMessage(
+                "text",
+                text=json.dumps(
+                    {
+                        "type": "error",
+                        "status": 404,
+                        "error": {
+                            "type": "invalid_request_error",
+                            "code": "model_not_found",
+                            "message": message,
+                            "param": "model",
+                        },
+                    },
+                    separators=(",", ":"),
+                ),
+            )
+        ]
+    )
+    selections: list[set[str]] = []
+    opened_accounts: list[str] = []
+
+    class _FakeSettingsCache:
+        async def get(self):
+            return _websocket_settings()
+
+    async def allow_firewall(_websocket):
+        return None
+
+    async def allow_proxy_api_key(_authorization: str | None, *, request: object | None = None):
+        return None
+
+    async def select_account(self, deadline, **kwargs):
+        del self, deadline
+        excluded = set(kwargs["exclude_account_ids"])
+        selections.append(excluded)
+        if rejected_account not in excluded:
+            return proxy_module.AccountSelection(
+                account=Account(id=rejected_account, security_work_authorized=False),
+                error_message=None,
+            )
+        return proxy_module.AccountSelection(
+            account=None,
+            error_message="No active accounts available",
+            error_code="no_accounts",
+        )
+
+    async def ensure_fresh(self, account, **kwargs):
+        del self, kwargs
+        return account
+
+    async def open_upstream(self, account, headers, *, timeout_seconds, request_state=None):
+        del self, headers, timeout_seconds, request_state
+        opened_accounts.append(account.id)
+        return rejected
+
+    async def fake_handle_stream_error(self, account, error, code):
+        del self, account, error, code
+
+    async def fake_write_request_log(self, **kwargs):
+        del self, kwargs
+
+    monkeypatch.setattr(proxy_api_module, "_websocket_firewall_denial_response", allow_firewall)
+    monkeypatch.setattr(proxy_api_module, "validate_proxy_api_key_authorization", allow_proxy_api_key)
+    monkeypatch.setattr(proxy_module, "get_settings_cache", lambda: _FakeSettingsCache())
+    monkeypatch.setattr(proxy_module.ProxyService, "_select_account_with_budget_compatible", select_account)
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", ensure_fresh)
+    monkeypatch.setattr(proxy_module.ProxyService, "_open_upstream_websocket_with_budget", open_upstream)
+    monkeypatch.setattr(proxy_module.ProxyService, "_handle_stream_error", fake_handle_stream_error)
+    monkeypatch.setattr(proxy_module.ProxyService, "_write_request_log", fake_write_request_log)
+
+    with TestClient(app_instance) as client:
+        with client.websocket_connect("/backend-api/codex/responses") as websocket:
+            websocket.send_text(json.dumps(_websocket_response_create("retry only account")))
+            event = json.loads(websocket.receive_text())
+
+    assert selections == [set(), {rejected_account}]
+    assert opened_accounts == [rejected_account]
+    assert event == {
+        "type": "error",
+        "status": 404,
+        "error": {
+            "type": "invalid_request_error",
+            "code": "model_not_found",
+            "message": message,
+            "param": "model",
+        },
+    }
+
+
+def test_backend_responses_websocket_rechecks_owner_after_account_selection(app_instance, monkeypatch):
+    account = SimpleNamespace(id="acct_ws_non_neutral_owner", security_work_authorized=False)
+    selections: list[tuple[set[str], bool]] = []
+    message = "The model `gpt-5.5` does not exist or you do not have access to it."
+
+    class _FakeSettingsCache:
+        async def get(self):
+            return _websocket_settings()
+
+    async def allow_firewall(_websocket):
+        return None
+
+    async def allow_proxy_api_key(_authorization: str | None, *, request: object | None = None):
+        return None
+
+    async def select_account(self, deadline, **kwargs):
+        del self, deadline
+        excluded = set(kwargs.get("exclude_account_ids") or set())
+        require_preferred_account = not kwargs.get("fallback_on_preferred_account_unavailable", True)
+        selections.append((excluded, require_preferred_account))
+        if excluded:
+            return SimpleNamespace(
+                account=None,
+                error_code="no_accounts",
+                error_message="No active accounts available",
+                lease=None,
+                hard_affinity_owner_excluded=False,
+            )
+        return SimpleNamespace(
+            account=account,
+            error_code=None,
+            error_message=None,
+            lease=None,
+            hard_affinity_owner_excluded=False,
+        )
+
+    async def reject_connect(self, selected_account, headers, **kwargs):
+        del headers, kwargs
+        assert selected_account.id == account.id
+        payload = proxy_module.openai_error("model_not_found", message, error_type="invalid_request_error")
+        payload["error"]["param"] = "model"
+        raise proxy_module.ProxyResponseError(404, payload)
+
+    async def classify_connect_error(self, selected_account, exc):
+        del selected_account, exc
+        return {"failure_class": "retryable_transient"}
+
+    monkeypatch.setattr(proxy_api_module, "_websocket_firewall_denial_response", allow_firewall)
+    monkeypatch.setattr(proxy_api_module, "validate_proxy_api_key_authorization", allow_proxy_api_key)
+    monkeypatch.setattr(proxy_module, "get_settings_cache", lambda: _FakeSettingsCache())
+    monkeypatch.setattr(proxy_module.ProxyService, "_select_account_with_budget_compatible", select_account)
+    monkeypatch.setattr(proxy_module.ProxyService, "_try_open_websocket_connect_attempt", reject_connect)
+    monkeypatch.setattr(proxy_module.ProxyService, "_handle_websocket_connect_error", classify_connect_error)
+
+    request = _websocket_response_create("keep this reasoning request on its selected account")
+    request["input"] = [{"type": "reasoning", "id": "rs_owner", "encrypted_content": "owner-bound"}]
+    with TestClient(app_instance) as client:
+        with client.websocket_connect("/backend-api/codex/responses") as websocket:
+            websocket.send_text(json.dumps(request))
+            event = json.loads(websocket.receive_text())
+
+    assert event == {
+        "type": "error",
+        "status": 404,
+        "error": {
+            "type": "invalid_request_error",
+            "code": "model_not_found",
+            "message": message,
+            "param": "model",
+        },
+    }
+    assert selections == [(set(), False)]
 
 
 def test_backend_responses_websocket_previous_response_usage_limit_returns_upstream_unavailable(
@@ -15508,6 +16525,233 @@ def test_backend_responses_websocket_retries_anchored_accepted_capacity_error_wi
         anchor_response_id="resp_ws_anchor_capacity_turn_1",
     )
     assert (failover.FIRST_ACCOUNT_ID, "server_is_overloaded") in failover.stream_errors
+
+
+_PRECREATED_MODEL_REJECTIONS = [
+    pytest.param(
+        400,
+        {
+            "type": "invalid_request_error",
+            "code": "invalid_request_error",
+            "message": "The 'gpt-5.4' model is not supported when using Codex with a ChatGPT account.",
+        },
+        id="account_model_unsupported",
+    ),
+    pytest.param(
+        404,
+        {
+            "type": "invalid_request_error",
+            "code": "model_not_found",
+            "message": "The model `gpt-5.4` does not exist or you do not have access to it.",
+        },
+        id="model_not_found",
+    ),
+]
+
+
+@pytest.mark.parametrize("production_connector", [False, True], ids=["fake_connector", "production_connector"])
+@pytest.mark.parametrize(("status", "error"), _PRECREATED_MODEL_REJECTIONS)
+def test_backend_responses_websocket_retries_anchored_precreated_model_rejection_with_the_fresh_body(
+    app_instance,
+    monkeypatch,
+    status,
+    error,
+    production_connector,
+):
+    """A follow-up turn goes upstream anchored on the proxy-injected
+    ``previous_response_id`` and is therefore pinned to the anchor's owner at
+    dispatch. When that owner rejects the model before ``response.created``,
+    the pre-created replay must still swap in the retained full resend, release
+    the pin with the anchor and land on the other account: the owner decision
+    belongs after the body prep, once the pin is reconciled with the body that
+    is actually sent. Gating on the pre-replay pin surfaced the rejection on
+    every continuation turn, for the legacy entitlement message and for
+    ``model_not_found`` alike."""
+    first_upstream = _SequencedUpstreamWebSocket(
+        [],
+        deferred_message_batches=[
+            _completed_first_turn_upstream_batch("resp_ws_anchor_model_turn_1"),
+            [_ws_event({"type": "error", "status": status, "error": error})],
+        ],
+    )
+    recovered_upstream = _recovered_upstream("resp_ws_anchored_model_recovered")
+    failover = _TwoAccountWebSocketFailover(first_upstream, recovered_upstream)
+    real_connector = proxy_module.ProxyService._connect_proxy_websocket
+    failover.install(monkeypatch)
+
+    if production_connector:
+        # Keep both the connector and its account-selection policy real; only
+        # replace the load-balancer boundary and credential/network I/O.
+        async def select_account(self, deadline, **kwargs):
+            del self, deadline
+            excluded = set(kwargs["exclude_account_ids"])
+            preferred = kwargs["preferred_account_id"]
+            required = preferred if not kwargs["fallback_on_preferred_account_unavailable"] else None
+            failover.excluded_at_connect.append(excluded)
+            failover.required_at_connect.append(required)
+            candidates = [
+                account_id
+                for account_id in failover.upstreams_by_account
+                if account_id not in excluded and (required is None or account_id == required)
+            ]
+            assert candidates, "fresh-body replay must release the rejected anchor owner"
+            account = Account(id=candidates[0], security_work_authorized=False)
+            return proxy_module.AccountSelection(account=account, error_message=None)
+
+        async def ensure_fresh(self, account, **kwargs):
+            del self, kwargs
+            return account
+
+        async def open_upstream(self, account, headers, **kwargs):
+            del self, headers, kwargs
+            failover.connect_accounts.append(account.id)
+            return failover.upstreams_by_account[account.id].popleft()
+
+        monkeypatch.setattr(proxy_module.ProxyService, "_connect_proxy_websocket", real_connector)
+        monkeypatch.setattr(proxy_module.ProxyService, "_select_account_with_budget_compatible", select_account)
+        monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", ensure_fresh)
+        monkeypatch.setattr(proxy_module.ProxyService, "_open_upstream_websocket_with_budget", open_upstream)
+
+    events, disconnect = failover.run_anchored_follow_up(app_instance)
+
+    created_id = _assert_ws_single_response_lifecycle_completed(events, disconnect)
+    assert created_id == "resp_ws_anchored_model_recovered"
+    _assert_anchored_follow_up_replayed_with_fresh_body(
+        failover,
+        first_upstream=first_upstream,
+        recovered_upstream=recovered_upstream,
+        anchor_response_id="resp_ws_anchor_model_turn_1",
+    )
+
+
+@pytest.mark.parametrize("has_replacement", [True, False], ids=["replacement_rejects", "no_candidate"])
+@pytest.mark.parametrize(("status", "error"), _PRECREATED_MODEL_REJECTIONS)
+def test_backend_responses_websocket_preserves_exhausted_precreated_model_rejection(
+    app_instance,
+    monkeypatch,
+    status,
+    error,
+    has_replacement,
+):
+    """Exhausted movable model replay returns the latest rejected account's envelope.
+
+    The first rejection moves to one sibling account; when that account rejects
+    the same model with a distinct envelope, the real connector clears A's
+    fallback and surfaces B's exact envelope. When selection finds no replacement,
+    A's original envelope survives.
+    """
+    second_error = {
+        **error,
+        "message": f"Replacement rejection: {error['message']}",
+        "param": "reasoning.effort",
+    }
+    first_upstream = _SequencedUpstreamWebSocket(
+        [],
+        deferred_message_batches=[[_ws_event({"type": "error", "status": status, "error": error})]],
+    )
+    second_upstream = _SequencedUpstreamWebSocket(
+        [],
+        deferred_message_batches=[[_ws_event({"type": "error", "status": status, "error": second_error})]],
+    )
+    failover = _TwoAccountWebSocketFailover(first_upstream, second_upstream)
+    real_connector = proxy_module.ProxyService._connect_proxy_websocket
+    failover.install(monkeypatch)
+    available_accounts = (
+        [failover.FIRST_ACCOUNT_ID, failover.SECOND_ACCOUNT_ID] if has_replacement else [failover.FIRST_ACCOUNT_ID]
+    )
+
+    async def select_account(self, deadline, **kwargs):
+        del self, deadline
+        excluded = set(kwargs["exclude_account_ids"])
+        preferred = kwargs["preferred_account_id"]
+        required = preferred if not kwargs["fallback_on_preferred_account_unavailable"] else None
+        failover.excluded_at_connect.append(excluded)
+        failover.required_at_connect.append(required)
+        candidates = [
+            account_id
+            for account_id in available_accounts
+            if account_id not in excluded and (required is None or account_id == required)
+        ]
+        if not candidates:
+            return proxy_module.AccountSelection(
+                account=None,
+                error_message="No active accounts available",
+                error_code="no_accounts",
+            )
+        return proxy_module.AccountSelection(
+            account=Account(id=candidates[0], security_work_authorized=False),
+            error_message=None,
+        )
+
+    async def ensure_fresh(self, account, **kwargs):
+        del self, kwargs
+        return account
+
+    async def open_upstream(self, account, headers, **kwargs):
+        del self, headers, kwargs
+        failover.connect_accounts.append(account.id)
+        return failover.upstreams_by_account[account.id].popleft()
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_connect_proxy_websocket", real_connector)
+    monkeypatch.setattr(proxy_module.ProxyService, "_select_account_with_budget_compatible", select_account)
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", ensure_fresh)
+    monkeypatch.setattr(proxy_module.ProxyService, "_open_upstream_websocket_with_budget", open_upstream)
+
+    events, disconnect = failover.run(app_instance)
+
+    assert disconnect is None
+    if has_replacement:
+        assert events == [{"type": "error", "status": status, "error": second_error}]
+        assert failover.connect_accounts == [failover.FIRST_ACCOUNT_ID, failover.SECOND_ACCOUNT_ID]
+        assert len(first_upstream.sent_text) == 1
+        assert len(second_upstream.sent_text) == 1
+    else:
+        assert events == [{"type": "error", "status": status, "error": error}]
+        assert failover.connect_accounts == [failover.FIRST_ACCOUNT_ID]
+        assert len(first_upstream.sent_text) == 1
+        assert not second_upstream.sent_text
+
+
+@pytest.mark.parametrize(("status", "error"), _PRECREATED_MODEL_REJECTIONS)
+def test_backend_responses_websocket_surfaces_a_turn_state_owner_precreated_model_rejection(
+    app_instance,
+    monkeypatch,
+    status,
+    error,
+):
+    """Negative control: in a native ``x-codex-turn-state`` session the
+    follow-up is owner-bound by the turn state, which the fresh-body prep
+    cannot release. Re-sending the same model to the same owner would only be
+    rejected again, so the original rejection is surfaced as-is: no account is
+    excluded and no replacement connect is attempted."""
+    first_turn_upstream = _SequencedUpstreamWebSocket(
+        [],
+        deferred_message_batches=[_completed_first_turn_upstream_batch("resp_ws_turn_state_model_turn_1")],
+    )
+    rejecting_upstream = _SequencedUpstreamWebSocket(
+        [],
+        deferred_message_batches=[[_ws_event({"type": "error", "status": status, "error": error})]],
+    )
+    owner_unused_upstream = _recovered_upstream("resp_ws_turn_state_model_owner_unused")
+    other_account_upstream = _recovered_upstream("resp_ws_turn_state_model_other_account")
+    failover = _TwoAccountWebSocketFailover(first_turn_upstream, other_account_upstream)
+    failover.upstreams_by_account[failover.FIRST_ACCOUNT_ID].extend([rejecting_upstream, owner_unused_upstream])
+    failover.install(monkeypatch)
+
+    events, disconnect = failover.run_turn_state_follow_up(app_instance)
+
+    assert disconnect is None
+    assert [event["type"] for event in failover.turn_events[0]] == ["response.created", "response.completed"]
+    assert [event["type"] for event in events] == ["error"]
+    assert events[0]["status"] == status
+    assert events[0]["error"]["code"] == error["code"]
+    assert events[0]["error"]["message"] == error["message"]
+    assert not failover.refused_connects, failover.refused_connects
+    assert failover.connect_accounts == [failover.FIRST_ACCOUNT_ID, failover.FIRST_ACCOUNT_ID], (
+        failover.connect_accounts
+    )
+    assert owner_unused_upstream.sent_text == []
+    assert other_account_upstream.sent_text == []
 
 
 def test_backend_responses_websocket_replays_a_client_anchored_accepted_capacity_error_on_its_owner(

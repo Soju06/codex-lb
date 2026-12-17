@@ -463,6 +463,22 @@ def test_account_neutral_replay_projection_removes_response_owned_bookkeeping() 
             "internal_chat_message_metadata_passthrough": metadata,
         },
         {
+            "type": "tool_search_call",
+            "call_id": "call_search",
+            "arguments": {"query": "github"},
+            "execution": "client",
+            "status": "completed",
+            "internal_chat_message_metadata_passthrough": metadata,
+        },
+        {
+            "type": "tool_search_output",
+            "call_id": "call_search",
+            "execution": "client",
+            "status": "completed",
+            "tools": [],
+            "internal_chat_message_metadata_passthrough": metadata,
+        },
+        {
             "type": "message",
             "role": "assistant",
             "status": "completed",
@@ -1180,8 +1196,7 @@ def test_goal_followup_keeps_exact_tool_manifest_fences(changed: str) -> None:
             [
                 {"type": "custom_tool_call", "call_id": "call_1", "name": "shell", "input": "pwd"},
                 {"type": "custom_tool_call_output", "call_id": "call_1", "output": "/workspace"},
-                {"type": "tool_search_call", "call_id": "search_1", "status": "completed"},
-                {"type": "tool_search_output", "call_id": "search_1", "status": "completed", "tools": []},
+                {"type": "web_search_call", "action": {"type": "search", "query": "docs"}, "status": "completed"},
                 {
                     "type": "message",
                     "role": "assistant",
@@ -1194,6 +1209,30 @@ def test_goal_followup_keeps_exact_tool_manifest_fences(changed: str) -> None:
             {"call_1": "custom_tool_call"},
             True,
             id="retained-output-strips-bookkeeping-before-assistant-when-manifest-settled",
+        ),
+        pytest.param(
+            [
+                {"type": "custom_tool_call", "call_id": "call_1", "name": "shell", "input": "pwd"},
+                {"type": "custom_tool_call_output", "call_id": "call_1", "output": "/workspace"},
+                {
+                    "type": "tool_search_call",
+                    "call_id": "search_1",
+                    "arguments": {"query": "docs"},
+                    "status": "completed",
+                },
+                {"type": "tool_search_output", "call_id": "search_1", "status": "completed", "tools": []},
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "phase": "final_answer",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "done"}],
+                },
+                {"role": "user", "content": "continue"},
+            ],
+            {"call_1": "custom_tool_call"},
+            False,
+            id="retained-output-rejects-extra-tool-search-pair-before-assistant",
         ),
         pytest.param(
             [
@@ -3839,6 +3878,16 @@ def test_full_resend_tool_loop_manifest_rejects_call_id_reused_from_unsupported_
                 }
             ]
         },
+        {
+            "input": [
+                {
+                    "type": "tool_search_call",
+                    "call_id": "call_1",
+                    "status": "completed",
+                    "arguments": {"type": ["string", "null"], "tools": []},
+                }
+            ]
+        },
     ],
 )
 def test_account_neutral_fresh_replay_rejects_owner_scoped_or_unknown_state(
@@ -5062,6 +5111,20 @@ _POSITIONS: tuple[_Position, ...] = (
     _part_position(
         "file part in a tool result", _call_of("function_call_output", output=[_FILE_PART]), ("output", 0), "input_file"
     ),
+    _Position(
+        "tool search call",
+        _call_of("tool_search_call", execution="client", arguments={"query": "lookup"}),
+        (),
+        _ITEM_FIELDS["tool_search_call"],
+        frozenset({"arguments", "call_id", "execution"}),
+    ),
+    _Position(
+        "tool search output",
+        _call_of("tool_search_output", execution="client", tools=[_FUNCTION_TOOL]),
+        (),
+        _ITEM_FIELDS["tool_search_output"],
+        frozenset({"call_id", "execution", "tools"}),
+    ),
 )
 # Two legal values per field: the first says whether a field the identity omits
 # can change a key, and the pair together says whether a field the identity
@@ -5079,6 +5142,7 @@ _LEGAL_VALUES: dict[str, tuple[JsonValue, JsonValue]] = {
     "description": ("does a thing", "does another thing"),
     "detail": ("low", "high"),
     "diff": ("@@ -1 +1 @@", "@@ -2 +2 @@"),
+    "execution": ("client", "server"),
     "file_data": ("AAA", "BBB"),
     "file_id": ("file_one", "file_two"),
     "file_url": ("https://example.test/one.txt", "https://example.test/two.txt"),
@@ -5278,6 +5342,18 @@ _SAMPLE_ITEM_BY_TYPE: dict[str, dict[str, JsonValue]] = {
     "input_image": {"type": "input_image", "image_url": "https://example.test/bare.png", "detail": "low"},
     "input_text": {"type": "input_text", "text": "sent on its own"},
     "message": _user_item("go"),
+    "tool_search_call": {
+        "type": "tool_search_call",
+        "call_id": "call_s",
+        "execution": "client",
+        "arguments": {"query": "lookup"},
+    },
+    "tool_search_output": {
+        "type": "tool_search_output",
+        "call_id": "call_s",
+        "execution": "client",
+        "tools": [_FUNCTION_TOOL],
+    },
 }
 
 

@@ -158,6 +158,16 @@
       ]
     },
     {
+      "login": "627444640",
+      "name": "Vaughn",
+      "avatar_url": "https://avatars.githubusercontent.com/u/59245770?v=4",
+      "profile": "https://github.com/627444640",
+      "contributions": [
+        "code",
+        "test"
+      ]
+    },
+    {
       "login": "Quack6765",
       "name": "Quack",
       "avatar_url": "https://avatars.githubusercontent.com/u/5446230?v=4",
@@ -797,6 +807,17 @@
       ]
     },
     {
+      "login": "codex",
+      "name": "Codex",
+      "avatar_url": "https://avatars.githubusercontent.com/u/267193182?v=4",
+      "profile": "https://github.com/codex",
+      "contributions": [
+        "code",
+        "test",
+        "doc"
+      ]
+    },
+    {
       "login": "onlysdesign-ui",
       "name": "onlysdesign-ui",
       "avatar_url": "https://avatars.githubusercontent.com/u/251030415?v=4",
@@ -1120,6 +1141,15 @@
       "contributions": [
         "code",
         "test"
+      ]
+    },
+    {
+      "login": "DZamataev",
+      "name": "Denis",
+      "avatar_url": "https://avatars.githubusercontent.com/u/2046717?v=4",
+      "profile": "https://github.com/DZamataev",
+      "contributions": [
+        "code"
       ]
     },
     {
@@ -1724,6 +1754,15 @@
         "code",
         "test",
         "doc"
+      ]
+    },
+    {
+      "login": "gcs8",
+      "name": "gcs8",
+      "avatar_url": "https://avatars.githubusercontent.com/u/64696803?v=4",
+      "profile": "https://github.com/gcs8",
+      "contributions": [
+        "infra"
       ]
     },
     {

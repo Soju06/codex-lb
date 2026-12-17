@@ -684,13 +684,33 @@ class _RetryableStreamError(Exception):
         error: UpstreamError,
         *,
         exclude_account: bool = False,
+        error_type: str | None = None,
+        error_param: OpenAIErrorParam | JsonValue = None,
         is_local: bool = False,
     ) -> None:
         super().__init__(code)
         self.code = code
         self.error = error
         self.exclude_account = exclude_account
+        self.error_type = error_type
+        self.error_param = error_param
         self.is_local = is_local
+
+    @classmethod
+    def retryable(
+        cls,
+        code: str,
+        error: UpstreamError,
+        raw_error_type: str | None,
+        raw_error_param: OpenAIErrorParam | JsonValue,
+    ) -> _RetryableStreamError:
+        return cls(
+            code,
+            error,
+            exclude_account=True,
+            error_type=raw_error_type,
+            error_param=raw_error_param,
+        )
 
 
 class _WebSocketConnectFailureEmitted(Exception):
@@ -907,6 +927,7 @@ class _StreamSettlement:
     downstream_visible: bool = False
     downstream_text_visible: bool = False
     response_id: str | None = None
+    model_rejection_retry_allowed: bool = False
     usage_settlement_transferred: bool = False
     # Monotonic instant the upstream terminal frame (``response.completed`` /
     # ``response.failed`` / ``response.incomplete`` / ``error``) was parsed by
@@ -1140,6 +1161,9 @@ class _WebSocketRequestState:
     # response ownership is recorded separately after continuity lookup.
     source_route_excluded: bool = False
     request_usage_budget: ApiKeyRequestUsageBudget | None = None
+    # The budget the persisted API-key reservation was last grown to after the
+    # HTTP bridge injected its own ``previous_response_id`` (issue #2090).
+    api_key_reservation_anchor_budget: ApiKeyRequestUsageBudget | None = None
     request_text: str | None = None
     replay_count: int = 0
     # Counts only the one extra replay permitted after the initial recovery
@@ -1152,7 +1176,11 @@ class _WebSocketRequestState:
     pending_reader_terminal_settlement: bool = False
     auth_replay_count: int = 0
     auth_replay_counts_by_account: dict[str, int] = field(default_factory=dict)
+    model_rejection_replay_count: int = 0
     force_refresh_account_id: str | None = None
+    # Set only after a forced refresh completes; cleared by auth replay or an
+    # account switch so an unrelated account cannot inherit the model retry.
+    completed_forced_refresh_account_id: str | None = None
     excluded_account_ids: set[str] = field(default_factory=set)
     # A narrowly classified pre-acceptance account/model rejection may move
     # once to another account. Keep the original upstream error until that
@@ -1219,6 +1247,9 @@ class _WebSocketRequestState:
     # on, and dropping the anchor there would silently turn a continuation into
     # a context-free fresh turn.
     fresh_upstream_request_is_retry_safe: bool = False
+    # The fresh body was captured from the client history represented by the
+    # request's input count and fingerprint, before upstream sanitization.
+    fresh_upstream_request_preserves_client_history: bool = False
     # Verified prefix boundary before direct-WebSocket anchor injection.
     fresh_upstream_request_stored_input_count: int | None = None
     # Memo for the account installation-id stamp applied to ``request_text`` /

@@ -714,14 +714,14 @@ async def test_v1_images_edits_preserves_mixed_image_order_and_closes_spools_bef
         await original_close(upload)
         closed_uploads.append(upload)
 
-    async def fake_proxy_images_edit_request(**kwargs: object) -> JSONResponse:
+    async def fake_proxy_image_request(**kwargs: object) -> JSONResponse:
         assert len(closed_uploads) == 3
         assert all(upload.file.closed for upload in closed_uploads)
         captured.update(kwargs)
         return JSONResponse({"ok": True})
 
     monkeypatch.setattr(UploadFile, "close", record_close)
-    monkeypatch.setattr(proxy_api_module, "_proxy_images_edit_request", fake_proxy_images_edit_request)
+    monkeypatch.setattr(proxy_api_module, "_proxy_image_request", fake_proxy_image_request)
 
     response = await async_client.post(
         "/v1/images/edits",
@@ -734,8 +734,8 @@ async def test_v1_images_edits_preserves_mixed_image_order_and_closes_spools_bef
     )
 
     assert response.status_code == 200
-    assert captured["images"] == [(b"first", "image/png"), (b"second", "image/webp")]
-    assert captured["mask"] == (b"mask", "image/png")
+    assert captured["images"] == ["data:image/png;base64,Zmlyc3Q=", "data:image/webp;base64,c2Vjb25k"]
+    assert captured["mask"] == "data:image/png;base64,bWFzaw=="
 
 
 @pytest.mark.asyncio
@@ -773,10 +773,10 @@ async def test_v1_images_edits_rejects_invalid_file_shapes_before_pipeline(
     files: list[tuple[str, tuple[str | None, bytes | str, str] | tuple[None, str]]],
     expected_param: str,
 ) -> None:
-    async def fail_proxy_images_edit_request(**_kwargs: object) -> JSONResponse:
+    async def fail_proxy_image_request(**_kwargs: object) -> JSONResponse:
         raise AssertionError("invalid file shape must not reach image pipeline")
 
-    monkeypatch.setattr(proxy_api_module, "_proxy_images_edit_request", fail_proxy_images_edit_request)
+    monkeypatch.setattr(proxy_api_module, "_proxy_image_request", fail_proxy_image_request)
 
     response = await async_client.post("/v1/images/edits", files=files)
 
@@ -814,10 +814,10 @@ async def test_v1_images_edits_binary_limits_return_one_413_without_pipeline_wor
         ),
     )
 
-    async def fail_proxy_images_edit_request(**_kwargs: object) -> JSONResponse:
+    async def fail_proxy_image_request(**_kwargs: object) -> JSONResponse:
         raise AssertionError("oversized upload must not reach image pipeline")
 
-    monkeypatch.setattr(proxy_api_module, "_proxy_images_edit_request", fail_proxy_images_edit_request)
+    monkeypatch.setattr(proxy_api_module, "_proxy_image_request", fail_proxy_image_request)
     files: list[tuple[str, tuple[str | None, bytes | str, str] | tuple[None, str]]] = [
         ("image", ("image.png", image, "image/png")),
         ("prompt", (None, "bounded")),
@@ -855,11 +855,11 @@ async def test_v1_images_edits_allows_exact_small_binary_policy_boundary(
     )
     captured: dict[str, object] = {}
 
-    async def fake_proxy_images_edit_request(**kwargs: object) -> JSONResponse:
+    async def fake_proxy_image_request(**kwargs: object) -> JSONResponse:
         captured.update(kwargs)
         return JSONResponse({"ok": True})
 
-    monkeypatch.setattr(proxy_api_module, "_proxy_images_edit_request", fake_proxy_images_edit_request)
+    monkeypatch.setattr(proxy_api_module, "_proxy_image_request", fake_proxy_image_request)
 
     response = await async_client.post(
         "/v1/images/edits",
@@ -871,8 +871,8 @@ async def test_v1_images_edits_allows_exact_small_binary_policy_boundary(
     )
 
     assert response.status_code == 200
-    assert captured["images"] == [(b"1234", "image/png")]
-    assert captured["mask"] == (b"12", "image/png")
+    assert captured["images"] == ["data:image/png;base64,MTIzNA=="]
+    assert captured["mask"] == "data:image/png;base64,MTI="
 
 
 @pytest.mark.asyncio
@@ -912,10 +912,10 @@ async def test_v1_images_edits_body_and_text_limits_reject_before_pipeline(
 ) -> None:
     monkeypatch.setattr(proxy_api_module, "IMAGE_EDITS_MULTIPART_POLICY", policy)
 
-    async def fail_proxy_images_edit_request(**_kwargs: object) -> JSONResponse:
+    async def fail_proxy_image_request(**_kwargs: object) -> JSONResponse:
         raise AssertionError("oversized multipart input must not reach image pipeline")
 
-    monkeypatch.setattr(proxy_api_module, "_proxy_images_edit_request", fail_proxy_images_edit_request)
+    monkeypatch.setattr(proxy_api_module, "_proxy_image_request", fail_proxy_image_request)
 
     response = await async_client.post(
         "/v1/images/edits",
@@ -942,10 +942,10 @@ async def test_v1_images_edits_rejects_empty_binary_parts_before_pipeline(
     mask: bytes | None,
     expected_param: str,
 ) -> None:
-    async def fail_proxy_images_edit_request(**_kwargs: object) -> JSONResponse:
+    async def fail_proxy_image_request(**_kwargs: object) -> JSONResponse:
         raise AssertionError("empty multipart input must not reach image pipeline")
 
-    monkeypatch.setattr(proxy_api_module, "_proxy_images_edit_request", fail_proxy_images_edit_request)
+    monkeypatch.setattr(proxy_api_module, "_proxy_image_request", fail_proxy_image_request)
     files: list[tuple[str, tuple[str | None, bytes | str, str] | tuple[None, str]]] = [
         ("image", ("image.png", image, "image/png")),
         ("prompt", (None, "empty part")),
@@ -1194,12 +1194,12 @@ async def test_backend_codex_images_edits_json_data_urls_round_trip(async_client
 async def test_images_edits_passes_outer_started_at_after_file_reads(async_client, monkeypatch):
     captured: dict[str, Any] = {}
 
-    async def fake_proxy_images_edit_request(**kwargs):
+    async def fake_proxy_image_request(**kwargs):
         captured.update(kwargs)
         return JSONResponse({"ok": True})
 
     monkeypatch.setattr(proxy_api_module.time, "perf_counter", lambda: 123.456)
-    monkeypatch.setattr(proxy_api_module, "_proxy_images_edit_request", fake_proxy_images_edit_request)
+    monkeypatch.setattr(proxy_api_module, "_proxy_image_request", fake_proxy_image_request)
 
     image_bytes = b"\x89PNG\r\n\x1a\n"
     response = await async_client.post(
@@ -1213,7 +1213,7 @@ async def test_images_edits_passes_outer_started_at_after_file_reads(async_clien
 
     assert response.status_code == 200
     assert captured["started_at"] == 123.456
-    assert captured["images"] == [(image_bytes, "image/png")]
+    assert captured["images"] == [f"data:image/png;base64,{base64.b64encode(image_bytes).decode()}"]
 
 
 @pytest.mark.asyncio

@@ -325,6 +325,7 @@ from app.modules.proxy.images_observability import (
     IMAGE_ROUTE_MODEL_STATE,
     IMAGE_ROUTE_STARTED_AT_STATE,
     IMAGE_ROUTE_STREAM_STATE,
+    ImageRoute,
     record_images_route_observability,
 )
 from app.modules.proxy.request_policy import (
@@ -3073,7 +3074,8 @@ async def v1_images_generations(
             stream=bool(payload.stream),
         )
         return capability_transport_denial
-    return await _proxy_images_generation_request(
+    return await _proxy_image_request(
+        started_at=time.perf_counter(),
         request=request,
         payload=payload,
         context=context,
@@ -3232,7 +3234,7 @@ async def v1_images_edits(
             )
         mask = optional_upload(form, "mask")
 
-        images_payload: list[tuple[bytes, str | None]] = []
+        images_payload: list[str] = []
         for upload in merged_images:
             data = await read_bounded_upload(
                 upload,
@@ -3248,9 +3250,9 @@ async def v1_images_edits(
                     stream=observability_stream,
                     started_at=started_at,
                 )
-            images_payload.append((data, upload.content_type))
+            images_payload.append(images_service_module.image_data_url(data, upload.content_type))
 
-        mask_payload: tuple[bytes, str | None] | None = None
+        mask_payload: str | None = None
         if mask is not None:
             mask_data = await read_bounded_upload(
                 mask,
@@ -3266,7 +3268,7 @@ async def v1_images_edits(
                     stream=observability_stream,
                     started_at=started_at,
                 )
-            mask_payload = (mask_data, mask.content_type)
+            mask_payload = images_service_module.image_data_url(mask_data, mask.content_type)
 
     raw_form: dict[str, object] = {
         "model": model,
@@ -3307,7 +3309,7 @@ async def v1_images_edits(
         )
         return _logged_error_json_response(request, 400, openai_validation_error(exc))
 
-    return await _proxy_images_edit_request(
+    return await _proxy_image_request(
         request=request,
         payload=form_payload,
         images=images_payload,
@@ -3377,23 +3379,8 @@ async def codex_images_edits(
     observability_model = raw_model if isinstance(raw_model, str) else None
     raw_stream = raw_payload.get("stream", False)
     observability_stream = raw_stream if isinstance(raw_stream, bool) else False
-    raw_form: dict[str, object] = {
-        "model": raw_model,
-        "prompt": raw_payload.get("prompt"),
-        "n": raw_payload.get("n", 1),
-        "size": raw_payload.get("size", "auto"),
-        "quality": raw_payload.get("quality", "auto"),
-        "background": raw_payload.get("background", "auto"),
-        "output_format": raw_payload.get("output_format", "png"),
-        "output_compression": raw_payload.get("output_compression", 100),
-        "moderation": raw_payload.get("moderation", "auto"),
-        "partial_images": raw_payload.get("partial_images"),
-        "stream": raw_payload.get("stream", False),
-        "input_fidelity": raw_payload.get("input_fidelity"),
-        "user": raw_payload.get("user"),
-    }
     try:
-        form_payload = V1ImagesEditsForm.model_validate(raw_form)
+        form_payload = V1ImagesEditsForm.model_validate(raw_payload)
     except ValidationError as exc:
         _record_images_edit_early_rejection(
             model=observability_model,
@@ -3418,7 +3405,7 @@ async def codex_images_edits(
             ),
         )
 
-    images: list[tuple[bytes, str | None]] = []
+    images: list[str] = []
     for index, raw_image in enumerate(raw_images):
         if not is_json_mapping(raw_image) or not isinstance(image_url := raw_image.get("image_url"), str):
             _record_images_edit_early_rejection(
@@ -3435,7 +3422,8 @@ async def codex_images_edits(
                 ),
             )
         try:
-            images.append(images_service_module.decode_data_url(image_url))
+            images_service_module.decode_data_url(image_url)
+            images.append(image_url.strip())
         except ValueError as exc:
             _record_images_edit_early_rejection(
                 model=form_payload.model,
@@ -3448,7 +3436,7 @@ async def codex_images_edits(
                 images_service_module.make_invalid_request_error(str(exc), param="images"),
             )
 
-    return await _proxy_images_edit_request(
+    return await _proxy_image_request(
         request=request,
         payload=form_payload,
         images=images,
@@ -3597,349 +3585,36 @@ async def _resolve_image_host_model_for_api_key(
     )
 
 
-async def _proxy_images_generation_request(
+async def _proxy_image_request(
     *,
     request: Request,
-    payload: V1ImagesGenerationsRequest,
-    context: ProxyContext,
-    api_key: ApiKeyData | None,
-) -> Response:
-    started_at = time.perf_counter()
-    route: Literal["generations"] = "generations"
-    stream_requested = bool(payload.stream)
-    # Apply the API key's enforced model BEFORE running the cross-field
-    # validation matrix. Otherwise a request that passes validation
-    # under the client-supplied ``model`` (e.g. gpt-image-2 with a 16-
-    # multiple custom size) could silently be swapped to a different
-    # ``gpt-image-*`` variant whose validation matrix it does not
-    # satisfy, leading to a non-canonical upstream failure instead of
-    # a deterministic 400 at the API boundary.
-    requested_model = payload.model  # may be None; resolved below.
-    effective_model = _effective_model_for_api_key(
-        api_key,
-        requested_model or DEFAULT_PUBLIC_IMAGE_MODEL,
-    )
-    if not images_service_module.is_supported_image_model(effective_model):
-        record_images_route_observability(
-            route=route,
-            model=effective_model,
-            stream=stream_requested,
-            status=400,
-            outcome="invalid_request",
-            started_at=started_at,
-        )
-        return _logged_error_json_response(
-            request,
-            400,
-            images_service_module.make_invalid_request_error(
-                f"Effective model '{effective_model}' is not a 'gpt-image-*' model. "
-                f"This API key is pinned to '{effective_model}' which cannot be used on "
-                f"/v1/images/* routes; use a key that allows gpt-image models.",
-                param="model",
-            ),
-        )
-    if effective_model != requested_model:
-        # Rebind ``payload.model`` so the validation matrix below, the
-        # downstream translation, request logging, and tool config all
-        # see the enforced (or default-resolved) value.
-        payload = payload.model_copy(update={"model": effective_model})
-
-    try:
-        payload = images_service_module.validate_generations_payload(payload)
-    except ClientPayloadError as exc:
-        record_images_route_observability(
-            route=route,
-            model=effective_model,
-            stream=stream_requested,
-            status=400,
-            outcome="invalid_request",
-            started_at=started_at,
-        )
-        return _logged_error_json_response(request, 400, openai_client_payload_error(exc))
-
-    public_model = payload.model
-    assert public_model is not None
-
-    try:
-        validate_model_access(api_key, effective_model)
-    except ProxyModelNotAllowed:
-        record_images_route_observability(
-            route=route,
-            model=public_model,
-            stream=stream_requested,
-            status=403,
-            outcome="model_not_allowed",
-            started_at=started_at,
-        )
-        raise
-
-    host_model = await _resolve_image_host_model_for_api_key(
-        api_key,
-        load_balancer=getattr(context.service, "_load_balancer", None),
-    )
-
-    rate_limit_headers = await _rate_limit_headers_for_request(context, api_key)
-    try:
-        reservation = await _enforce_request_limits(
-            api_key,
-            request_model=effective_model,
-            request_service_tier=None,
-        )
-    except ProxyRateLimitError:
-        record_images_route_observability(
-            route=route,
-            model=public_model,
-            stream=stream_requested,
-            status=429,
-            outcome="rate_limited",
-            started_at=started_at,
-        )
-        raise
-
-    try:
-        responses_payload = images_service_module.images_generation_to_responses_request(payload, host_model=host_model)
-    except ValidationError as exc:
-        await _release_reservation(reservation)
-        record_images_route_observability(
-            route=route,
-            model=public_model,
-            stream=stream_requested,
-            status=400,
-            outcome="invalid_request",
-            started_at=started_at,
-        )
-        return _logged_error_json_response(
-            request,
-            400,
-            openai_validation_error(exc),
-            headers=rate_limit_headers,
-        )
-
-    # We always need an upstream stream because tool_usage.image_gen only
-    # appears on response.completed. For non-streaming clients we drain the
-    # stream and translate to a JSON envelope.
-    # Pass ``api_key_reservation=None`` so the standard stream settlement
-    # in ``_settle_stream_api_key_usage`` does NOT release/finalize the
-    # reservation from ``response.usage`` (which is typically empty for
-    # the image_generation tool path). The image route owns the
-    # reservation lifecycle and finalizes it from the captured
-    # ``tool_usage.image_gen`` tokens via ``_finalize_image_reservation``,
-    # which avoids the double-billing scenario where standard settlement
-    # would charge ``response.usage`` and we would also charge the image
-    # tokens.
-    upstream = context.service.stream_responses(
-        responses_payload,
-        request.headers,
-        codex_session_affinity=False,
-        propagate_http_errors=True,
-        openai_cache_affinity=True,
-        api_key=api_key,
-        api_key_reservation=None,
-        client_ip=resolve_request_client_host(request),
-    )
-
-    # ``images_service`` populates ``response_id`` once the upstream stream
-    # surfaces the Responses id, so we can rewrite the request log's model
-    # column from the internal host model to the public ``gpt-image-*``
-    # value the client actually requested.
-    captured: dict[str, object] = {}
-
-    # Prime the upstream stream so that errors raised before the first
-    # chunk (e.g. exhausted retries propagating a ProxyResponseError) are
-    # surfaced as structured OpenAI error envelopes instead of broken /
-    # truncated SSE streams. ``_prime_upstream_stream`` returns either
-    # ``(primed_iterator, None)`` on success or ``(None, error_response)``
-    # when the upstream raised before yielding anything.
-    primed_upstream, prime_error = await _prime_upstream_stream(
-        request,
-        upstream,
-        rate_limit_headers,
-        on_error=lambda: _release_reservation(reservation),
-    )
-    if prime_error is not None:
-        record_images_route_observability(
-            route=route,
-            model=public_model,
-            stream=stream_requested,
-            status=prime_error.status_code,
-            outcome="upstream_error",
-            started_at=started_at,
-        )
-        return prime_error
-    assert primed_upstream is not None
-
-    if payload.stream:
-        translated = images_service_module.translate_responses_stream_to_images_stream(
-            primed_upstream, captured=captured
-        )
-
-        async def _stream_with_log_rewrite() -> AsyncIterator[bytes]:
-            try:
-                async for chunk in translated:
-                    yield chunk.encode("utf-8") if isinstance(chunk, str) else chunk
-            except ProxyResponseError:
-                captured["image_stream_outcome"] = "upstream_error"
-                raise
-            finally:
-                # Run the request-log model rewrite even when the stream
-                # is cancelled mid-flight (e.g. client disconnect). Without
-                # this, an interrupted SSE response would leave the
-                # request_logs row pinned to the internal host model.
-                response_id = captured.get("response_id")
-                if response_id and isinstance(response_id, str):
-                    await context.service.rewrite_request_log_model(response_id, public_model)
-                # Finalize the reservation from the captured
-                # ``tool_usage.image_gen`` tokens (or release if
-                # upstream never produced a usable image). This is the
-                # single point where the image API charges API-key
-                # limits; standard stream settlement is bypassed via
-                # ``api_key_reservation=None`` above.
-                _input = captured.get("image_input_tokens")
-                _output = captured.get("image_output_tokens")
-                _cached = captured.get("image_cached_input_tokens")
-                await _finalize_image_reservation(
-                    context.service,
-                    api_key,
-                    reservation,
-                    model=public_model,
-                    input_tokens=_input if isinstance(_input, int) else None,
-                    output_tokens=_output if isinstance(_output, int) else None,
-                    cached_input_tokens=_cached if isinstance(_cached, int) else None,
-                )
-                stream_outcome = captured.get("image_stream_outcome")
-                if not isinstance(stream_outcome, str):
-                    stream_outcome = "stream_closed"
-                record_images_route_observability(
-                    route=route,
-                    model=public_model,
-                    stream=True,
-                    status=200,
-                    outcome=stream_outcome,
-                    started_at=started_at,
-                )
-
-        return StreamingResponse(
-            _stream_with_log_rewrite(),
-            media_type="text/event-stream",
-            headers={"Cache-Control": "no-cache", **rate_limit_headers},
-        )
-
-    try:
-        response_payload, error_envelope = await images_service_module.collect_responses_stream_for_images(
-            primed_upstream,
-            captured=captured,
-        )
-    except ProxyResponseError as exc:
-        await _release_reservation(reservation)
-        record_images_route_observability(
-            route=route,
-            model=public_model,
-            stream=False,
-            status=exc.status_code,
-            outcome="upstream_error",
-            started_at=started_at,
-        )
-        return _logged_error_json_response(
-            request,
-            exc.status_code,
-            exc.payload,
-            headers=rate_limit_headers,
-        )
-
-    response_id = captured.get("response_id")
-    if response_id and isinstance(response_id, str):
-        await context.service.rewrite_request_log_model(response_id, public_model)
-    _input = captured.get("image_input_tokens")
-    _output = captured.get("image_output_tokens")
-    _cached = captured.get("image_cached_input_tokens")
-    await _finalize_image_reservation(
-        context.service,
-        api_key,
-        reservation,
-        model=public_model,
-        input_tokens=_input if isinstance(_input, int) else None,
-        output_tokens=_output if isinstance(_output, int) else None,
-        cached_input_tokens=_cached if isinstance(_cached, int) else None,
-    )
-
-    if error_envelope is not None:
-        error_status = _status_for_image_error_envelope(error_envelope)
-        record_images_route_observability(
-            route=route,
-            model=public_model,
-            stream=False,
-            status=error_status,
-            outcome="image_error",
-            started_at=started_at,
-        )
-        return _logged_error_json_response(
-            request,
-            error_status,
-            error_envelope,
-            headers=rate_limit_headers,
-        )
-    assert response_payload is not None
-    images_result = images_service_module.images_response_from_responses(response_payload)
-    if not isinstance(images_result, V1ImageResponse):
-        image_status = _status_for_image_error_envelope(images_result)
-        record_images_route_observability(
-            route=route,
-            model=public_model,
-            stream=False,
-            status=image_status,
-            outcome="image_error",
-            started_at=started_at,
-        )
-        return _logged_error_json_response(
-            request,
-            image_status,
-            images_result,
-            headers=rate_limit_headers,
-        )
-    record_images_route_observability(
-        route=route,
-        model=public_model,
-        stream=False,
-        status=200,
-        outcome="success",
-        started_at=started_at,
-    )
-    return JSONResponse(
-        content=images_result.model_dump(mode="json", exclude_none=True),
-        headers=rate_limit_headers,
-    )
-
-
-async def _proxy_images_edit_request(
-    *,
-    request: Request,
-    payload: V1ImagesEditsForm,
-    images: list[tuple[bytes, str | None]],
-    mask: tuple[bytes, str | None] | None,
+    payload: V1ImagesGenerationsRequest | V1ImagesEditsForm,
     context: ProxyContext,
     api_key: ApiKeyData | None,
     started_at: float,
+    images: list[str] | None = None,
+    mask: str | None = None,
 ) -> Response:
-    route: Literal["edits"] = "edits"
-    stream_requested = bool(payload.stream)
-    # Apply the API key's enforced model BEFORE validating the
-    # cross-field matrix, so the matrix is checked against the model we
-    # will actually send upstream. See the matching comment in
-    # ``_proxy_images_generation_request``.
+    route: ImageRoute = "edits" if isinstance(payload, V1ImagesEditsForm) else "generations"
+
+    def record(status: int, outcome: str) -> None:
+        record_images_route_observability(
+            route=route,
+            model=effective_model,
+            stream=payload.stream,
+            status=status,
+            outcome=outcome,
+            started_at=started_at,
+        )
+
+    # Enforce the key's model before validating model-specific parameters.
     requested_model = payload.model
     effective_model = _effective_model_for_api_key(
         api_key,
         requested_model or DEFAULT_PUBLIC_IMAGE_MODEL,
     )
     if not images_service_module.is_supported_image_model(effective_model):
-        record_images_route_observability(
-            route=route,
-            model=effective_model,
-            stream=stream_requested,
-            status=400,
-            outcome="invalid_request",
-            started_at=started_at,
-        )
+        record(400, "invalid_request")
         return _logged_error_json_response(
             request,
             400,
@@ -3954,37 +3629,19 @@ async def _proxy_images_edit_request(
         payload = payload.model_copy(update={"model": effective_model})
 
     try:
-        payload = images_service_module.validate_edits_payload(payload)
+        images_service_module.validate_image_payload(payload)
     except ClientPayloadError as exc:
-        record_images_route_observability(
-            route=route,
-            model=effective_model,
-            stream=stream_requested,
-            status=400,
-            outcome="invalid_request",
-            started_at=started_at,
-        )
+        record(400, "invalid_request")
         return _logged_error_json_response(request, 400, openai_client_payload_error(exc))
-
-    public_model = payload.model
-    assert public_model is not None
 
     try:
         validate_model_access(api_key, effective_model)
     except ProxyModelNotAllowed:
-        record_images_route_observability(
-            route=route,
-            model=public_model,
-            stream=stream_requested,
-            status=403,
-            outcome="model_not_allowed",
-            started_at=started_at,
-        )
+        record(403, "model_not_allowed")
         raise
 
     host_model = await _resolve_image_host_model_for_api_key(
-        api_key,
-        load_balancer=getattr(context.service, "_load_balancer", None),
+        api_key, load_balancer=getattr(context.service, "_load_balancer", None)
     )
 
     rate_limit_headers = await _rate_limit_headers_for_request(context, api_key)
@@ -3995,50 +3652,29 @@ async def _proxy_images_edit_request(
             request_service_tier=None,
         )
     except ProxyRateLimitError:
-        record_images_route_observability(
-            route=route,
-            model=public_model,
-            stream=stream_requested,
-            status=429,
-            outcome="rate_limited",
-            started_at=started_at,
-        )
+        record(429, "rate_limited")
         raise
 
     try:
-        responses_payload = images_service_module.images_edit_to_responses_request(
-            payload,
-            host_model=host_model,
-            images=images,
-            mask=mask,
-        )
+        if isinstance(payload, V1ImagesEditsForm):
+            responses_payload = images_service_module.images_edit_to_responses_request(
+                payload, host_model=host_model, images=images or [], mask=mask
+            )
+        else:
+            responses_payload = images_service_module.images_generation_to_responses_request(
+                payload, host_model=host_model
+            )
     except (ValidationError, ValueError) as exc:
         await _release_reservation(reservation)
-        record_images_route_observability(
-            route=route,
-            model=public_model,
-            stream=stream_requested,
-            status=400,
-            outcome="invalid_request",
-            started_at=started_at,
+        record(400, "invalid_request")
+        error = (
+            openai_validation_error(exc)
+            if isinstance(exc, ValidationError)
+            else images_service_module.make_invalid_request_error(str(exc))
         )
-        if isinstance(exc, ValidationError):
-            return _logged_error_json_response(
-                request,
-                400,
-                openai_validation_error(exc),
-                headers=rate_limit_headers,
-            )
-        return _logged_error_json_response(
-            request,
-            400,
-            images_service_module.make_invalid_request_error(str(exc)),
-            headers=rate_limit_headers,
-        )
+        return _logged_error_json_response(request, 400, error, headers=rate_limit_headers)
 
-    # See ``_proxy_images_generation_request`` for why we pass
-    # ``api_key_reservation=None`` and finalize via
-    # ``_finalize_image_reservation`` instead.
+    # Only the image route settles the reservation, using tool_usage.image_gen.
     upstream = context.service.stream_responses(
         responses_payload,
         request.headers,
@@ -4059,20 +3695,30 @@ async def _proxy_images_edit_request(
         on_error=lambda: _release_reservation(reservation),
     )
     if prime_error is not None:
-        record_images_route_observability(
-            route=route,
-            model=public_model,
-            stream=stream_requested,
-            status=prime_error.status_code,
-            outcome="upstream_error",
-            started_at=started_at,
-        )
+        record(prime_error.status_code, "upstream_error")
         return prime_error
     assert primed_upstream is not None
 
+    async def settle() -> None:
+        response_id = captured.get("response_id")
+        if response_id and isinstance(response_id, str):
+            await context.service.rewrite_request_log_model(response_id, effective_model)
+        _input = captured.get("image_input_tokens")
+        _output = captured.get("image_output_tokens")
+        _cached = captured.get("image_cached_input_tokens")
+        await _finalize_image_reservation(
+            context.service,
+            api_key,
+            reservation,
+            model=effective_model,
+            input_tokens=_input if isinstance(_input, int) else None,
+            output_tokens=_output if isinstance(_output, int) else None,
+            cached_input_tokens=_cached if isinstance(_cached, int) else None,
+        )
+
     if payload.stream:
         translated = images_service_module.translate_responses_stream_to_images_stream(
-            primed_upstream, captured=captured, is_edit=True
+            primed_upstream, captured=captured, is_edit=route == "edits"
         )
 
         async def _stream_with_log_rewrite() -> AsyncIterator[bytes]:
@@ -4083,42 +3729,11 @@ async def _proxy_images_edit_request(
                 captured["image_stream_outcome"] = "upstream_error"
                 raise
             finally:
-                # Run the request-log model rewrite even when the stream
-                # is cancelled mid-flight (e.g. client disconnect). Without
-                # this, an interrupted SSE response would leave the
-                # request_logs row pinned to the internal host model.
-                response_id = captured.get("response_id")
-                if response_id and isinstance(response_id, str):
-                    await context.service.rewrite_request_log_model(response_id, public_model)
-                # Finalize the reservation from the captured
-                # ``tool_usage.image_gen`` tokens (or release if
-                # upstream never produced a usable image). This is the
-                # single point where the image API charges API-key
-                # limits; standard stream settlement is bypassed via
-                # ``api_key_reservation=None`` above.
-                _input = captured.get("image_input_tokens")
-                _output = captured.get("image_output_tokens")
-                _cached = captured.get("image_cached_input_tokens")
-                await _finalize_image_reservation(
-                    context.service,
-                    api_key,
-                    reservation,
-                    model=public_model,
-                    input_tokens=_input if isinstance(_input, int) else None,
-                    output_tokens=_output if isinstance(_output, int) else None,
-                    cached_input_tokens=_cached if isinstance(_cached, int) else None,
-                )
+                await settle()
                 stream_outcome = captured.get("image_stream_outcome")
                 if not isinstance(stream_outcome, str):
                     stream_outcome = "stream_closed"
-                record_images_route_observability(
-                    route=route,
-                    model=public_model,
-                    stream=True,
-                    status=200,
-                    outcome=stream_outcome,
-                    started_at=started_at,
-                )
+                record(200, stream_outcome)
 
         return StreamingResponse(
             _stream_with_log_rewrite(),
@@ -4133,14 +3748,7 @@ async def _proxy_images_edit_request(
         )
     except ProxyResponseError as exc:
         await _release_reservation(reservation)
-        record_images_route_observability(
-            route=route,
-            model=public_model,
-            stream=False,
-            status=exc.status_code,
-            outcome="upstream_error",
-            started_at=started_at,
-        )
+        record(exc.status_code, "upstream_error")
         return _logged_error_json_response(
             request,
             exc.status_code,
@@ -4148,66 +3756,20 @@ async def _proxy_images_edit_request(
             headers=rate_limit_headers,
         )
 
-    response_id = captured.get("response_id")
-    if response_id and isinstance(response_id, str):
-        await context.service.rewrite_request_log_model(response_id, public_model)
-    _input = captured.get("image_input_tokens")
-    _output = captured.get("image_output_tokens")
-    _cached = captured.get("image_cached_input_tokens")
-    await _finalize_image_reservation(
-        context.service,
-        api_key,
-        reservation,
-        model=public_model,
-        input_tokens=_input if isinstance(_input, int) else None,
-        output_tokens=_output if isinstance(_output, int) else None,
-        cached_input_tokens=_cached if isinstance(_cached, int) else None,
-    )
+    await settle()
 
-    if error_envelope is not None:
-        error_status = _status_for_image_error_envelope(error_envelope)
-        record_images_route_observability(
-            route=route,
-            model=public_model,
-            stream=False,
-            status=error_status,
-            outcome="image_error",
-            started_at=started_at,
-        )
-        return _logged_error_json_response(
-            request,
-            error_status,
-            error_envelope,
-            headers=rate_limit_headers,
-        )
-    assert response_payload is not None
-    images_result = images_service_module.images_response_from_responses(response_payload)
-    if not isinstance(images_result, V1ImageResponse):
-        image_status = _status_for_image_error_envelope(images_result)
-        record_images_route_observability(
-            route=route,
-            model=public_model,
-            stream=False,
-            status=image_status,
-            outcome="image_error",
-            started_at=started_at,
-        )
-        return _logged_error_json_response(
-            request,
-            image_status,
-            images_result,
-            headers=rate_limit_headers,
-        )
-    record_images_route_observability(
-        route=route,
-        model=public_model,
-        stream=False,
-        status=200,
-        outcome="success",
-        started_at=started_at,
-    )
+    if error_envelope is None:
+        assert response_payload is not None
+        result = images_service_module.images_response_from_responses(response_payload)
+    else:
+        result = error_envelope
+    if not isinstance(result, V1ImageResponse):
+        status = _status_for_image_error_envelope(result)
+        record(status, "image_error")
+        return _logged_error_json_response(request, status, result, headers=rate_limit_headers)
+    record(200, "success")
     return JSONResponse(
-        content=images_result.model_dump(mode="json", exclude_none=True),
+        content=result.model_dump(mode="json", exclude_none=True),
         headers=rate_limit_headers,
     )
 

@@ -301,7 +301,7 @@ class V1ImagesGenerationsRequest(BaseModel):
     partial_images: int | None = None
     stream: bool = False
     # ``input_fidelity`` is an edit-only parameter; the field is captured
-    # here so that ``validate_generations_payload`` can reject requests
+    # here so that ``validate_image_payload`` can reject requests
     # that send it (instead of silently dropping it via ``extra=ignore``).
     input_fidelity: str | None = None
     user: str | None = None
@@ -386,6 +386,13 @@ class V1ImageUsage(BaseModel):
     total_tokens: int | None = None
     input_tokens_details: dict[str, JsonValue] | None = None
     output_tokens_details: dict[str, JsonValue] | None = None
+
+    @property
+    def cached_tokens(self) -> int | None:
+        raw = (self.input_tokens_details or {}).get("cached_tokens")
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            return None
+        return int(raw)
 
 
 class V1ImageResponse(BaseModel):

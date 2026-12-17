@@ -2163,16 +2163,23 @@ def test_http_bridge_inserts_previous_response_id_for_hard_turn_advance() -> Non
     )
 
 
-def test_http_bridge_prepares_full_resend_shape_for_late_hard_anchor_injection() -> None:
+def _parallel_tool_outputs() -> list[proxy_service.JsonValue]:
+    return [
+        {"type": "function_call_output", "call_id": "call-one", "output": "one"},
+        {"type": "function_call_output", "call_id": "call-two", "output": "two"},
+    ]
+
+
+@pytest.mark.parametrize("tool_outputs", [False, True])
+def test_http_bridge_prepares_full_resend_shape_for_late_hard_anchor_injection(tool_outputs: bool) -> None:
     """Operation-ledger anchors retain the original payload's resend shape."""
     service = proxy_service.ProxyService(cast(Any, nullcontext()))
     payload = ResponsesRequest(
         model="gpt-5.6",
         instructions="",
-        input=[
-            {"role": "user", "content": "first"},
-            {"role": "user", "content": "second"},
-        ],
+        input=_parallel_tool_outputs()
+        if tool_outputs
+        else [{"role": "user", "content": "first"}, {"role": "user", "content": "second"}],
     )
 
     request_state, _text_data = service._prepare_response_bridge_request_state(
@@ -2191,7 +2198,7 @@ def test_http_bridge_prepares_full_resend_shape_for_late_hard_anchor_injection()
         response_id="resp-late-hard-anchor",
     )
 
-    assert request_state.proxy_injected_anchor_had_full_resend_payload is True
+    assert request_state.proxy_injected_anchor_had_full_resend_payload is (not tool_outputs)
 
 
 def test_http_bridge_operation_fingerprint_strips_account_installation_metadata() -> None:
@@ -18234,6 +18241,7 @@ async def _run_session_anchor_owner_stream(
     *,
     account_id: str,
     anchor_owner_account_id: str | None,
+    tool_outputs: bool = False,
 ) -> list[proxy_service.ResponsesRequest]:
     """Drive _stream_via_http_bridge for a trimmable session-anchor turn.
 
@@ -18251,7 +18259,9 @@ async def _run_session_anchor_owner_stream(
         {
             "model": "gpt-5.4",
             "instructions": "hi",
-            "input": [*prefix_items, {"role": "user", "content": [{"type": "input_text", "text": "d"}]}],
+            "input": _parallel_tool_outputs()
+            if tool_outputs
+            else [*prefix_items, {"role": "user", "content": [{"type": "input_text", "text": "d"}]}],
         },
     )
     request_state = proxy_service._WebSocketRequestState(
@@ -18283,7 +18293,9 @@ async def _run_session_anchor_owner_stream(
         return request_state, '{"type":"response.create"}'
 
     session = proxy_service._HTTPBridgeSession(
-        key=proxy_service._HTTPBridgeSessionKey("session_header", "sid-anchor-owner", None),
+        key=_make_account_neutral_replay_session_key("sid-anchor-owner")
+        if tool_outputs
+        else proxy_service._HTTPBridgeSessionKey("session_header", "sid-anchor-owner", None),
         headers={"x-codex-session-id": "sid-anchor-owner"},
         affinity=proxy_service._AffinityPolicy(
             key="sid-anchor-owner",
@@ -18346,15 +18358,21 @@ async def _run_session_anchor_owner_stream(
         queue_limit=4,
     ):
         pass
+    if tool_outputs:
+        assert request_state.proxy_injected_anchor_had_full_resend_payload is False
     return prepared_payloads
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("tool_outputs", [False, True])
 async def test_stream_via_http_bridge_injects_session_anchor_when_account_owns_it(
     monkeypatch: pytest.MonkeyPatch,
+    tool_outputs: bool,
 ) -> None:
     # Serving account owns the anchor -> the compact anchor is injected as normal.
-    prepared = await _run_session_anchor_owner_stream(monkeypatch, account_id="acc-1", anchor_owner_account_id="acc-1")
+    prepared = await _run_session_anchor_owner_stream(
+        monkeypatch, account_id="acc-1", anchor_owner_account_id="acc-1", tool_outputs=tool_outputs
+    )
     # Injection re-prepares the payload, so the final (sent) request carries the anchor.
     assert prepared[-1].previous_response_id == "resp_session_latest"
 
@@ -19011,6 +19029,36 @@ def test_verified_durable_full_resend_proof_is_sealed_immutable_and_request_boun
         update={"input": [*stored_input_items, {"role": "user", "content": "follow up"}]}
     )
     assert http_bridge_streaming_module._verify_durable_full_resend(incomplete_payload, durable_lookup) is None
+
+
+def test_durable_full_resend_verifier_stops_before_prefix_proof_for_output_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    payload = ResponsesRequest(model="gpt-5.4", instructions="hi", input=_parallel_tool_outputs())
+    durable_lookup = DurableBridgeLookup(
+        session_id="classifier-proof",
+        canonical_kind="session_header",
+        canonical_key="classifier-key",
+        api_key_scope="__anonymous__",
+        account_id="classifier-account",
+        owner_instance_id=None,
+        owner_epoch=1,
+        lease_expires_at=None,
+        state=HttpBridgeSessionState.CLOSED,
+        latest_turn_state=None,
+        latest_response_id="classifier-anchor",
+        latest_input_item_count=1,
+        latest_input_full_fingerprint="classifier-prefix",
+    )
+    check_prefix = Mock(return_value=False)
+    monkeypatch.setattr(http_bridge_streaming_module, "_input_prefix_matches_stored_context", check_prefix)
+
+    assert http_bridge_streaming_module._verify_durable_full_resend(payload, durable_lookup) is None
+    check_prefix.assert_not_called()
+
+    history = payload.model_copy(update={"input": [*_parallel_tool_outputs(), {"role": "user", "content": "next"}]})
+    assert http_bridge_streaming_module._verify_durable_full_resend(history, durable_lookup) is None
+    check_prefix.assert_called_once()
 
 
 @pytest.mark.parametrize("response_owned_output_id", [False, True])
@@ -45479,6 +45527,48 @@ def test_http_bridge_quarantine_registry_is_size_bounded() -> None:
     assert len(http_bridge_quarantine_module._http_bridge_quarantine_registry(service)) <= max_entries
 
 
+def test_http_bridge_quarantine_poison_overflow_has_a_fixed_key_scoped_bound(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    quarantine = http_bridge_quarantine_module
+    monkeypatch.setattr(quarantine, "_HTTP_BRIDGE_QUARANTINE_MAX_ENTRIES", 1)
+    monkeypatch.setattr(quarantine, "_HTTP_BRIDGE_QUARANTINE_OVERFLOW_MAX_ENTRIES", 1, raising=False)
+    now = 1000.0
+    service = SimpleNamespace(_clock=SimpleNamespace(monotonic=lambda: now))
+    primary = _make_bridge_session(key_value="primary")
+    overflow = _make_bridge_session(key_value="overflow")
+    other_scope = _make_bridge_session(
+        key=proxy_service._HTTPBridgeSessionKey("session_header", "overflow", "other-api-key")
+    )
+    poison = quarantine._HTTP_BRIDGE_QUARANTINE_POISONED_ANCHOR_REASON
+
+    quarantine._quarantine_http_bridge_session(service, primary, reason=poison, minimum_seconds=900.0)
+    quarantine._quarantine_http_bridge_session(service, overflow, reason=poison)
+    assert quarantine._http_bridge_session_key_poison_quarantined(service, overflow.key)
+    assert not quarantine._http_bridge_session_key_poison_quarantined(service, other_scope.key)
+
+    now = 1599.0
+    quarantine._quarantine_http_bridge_session(service, overflow, reason=poison, minimum_seconds=900.0)
+    for index in range(8):
+        rejected = _make_bridge_session(key_value=f"quarantine-test-{index}")
+        quarantine._quarantine_http_bridge_session(service, rejected, reason=poison)
+        assert not quarantine._http_bridge_session_key_poison_quarantined(service, rejected.key)
+    assert "event=admission_rejected" in caplog.text
+    assert "quarantine-test-" not in caplog.text
+    assert len(quarantine._http_bridge_quarantine_registry(service)) == 2
+
+    now = 1600.0
+    assert not quarantine._http_bridge_session_key_poison_quarantined(service, overflow.key)
+    assert quarantine._http_bridge_session_key_poison_quarantined(service, primary.key)
+    quarantine._quarantine_http_bridge_session(service, other_scope, reason=poison, minimum_seconds=10_000.0)
+    assert quarantine._http_bridge_session_key_poison_quarantined(service, other_scope.key)
+
+    now = 2799.0
+    assert quarantine._http_bridge_session_key_poison_quarantined(service, other_scope.key)
+    now = 2800.0
+    assert not quarantine._http_bridge_session_key_poison_quarantined(service, other_scope.key)
+
+
 def test_http_bridge_quarantine_eventless_strikes_require_threshold(caplog: pytest.LogCaptureFixture) -> None:
     service = SimpleNamespace()
     session = _make_bridge_session(key_value="quarantine-strikes")
@@ -49985,33 +50075,26 @@ async def test_waiterless_retirement_defers_relay_cancellation(
     )
 
 
-def test_the_cap_does_not_evict_an_active_poison_quarantine() -> None:
-    # During a mass incident the registry cap used to evict the least
-    # recently touched entries blind. An active poison quarantine's deadline
-    # is a required minimum (cooldown plus half-open lease): evicting it
-    # early hands the poisoned anchor back to the very probe it protects.
-    registry: dict[Any, Any] = {}
-    now = time.monotonic()
-    poison_key = proxy_service._HTTPBridgeSessionKey("session_header", "poison-oldest", None)
-    poison_entry = http_bridge_quarantine_module._HTTPBridgeQuarantineEntry()
-    poison_entry.reason = http_bridge_quarantine_module._HTTP_BRIDGE_QUARANTINE_POISONED_ANCHOR_REASON
-    poison_entry.quarantined_until = now + 600.0
-    poison_entry.last_touched_monotonic = now - 10_000.0
-    registry[poison_key] = poison_entry
-    for index in range(http_bridge_quarantine_module._HTTP_BRIDGE_QUARANTINE_MAX_ENTRIES):
-        weaker_key = proxy_service._HTTPBridgeSessionKey("session_header", f"weaker-{index}", None)
-        weaker_entry = http_bridge_quarantine_module._HTTPBridgeQuarantineEntry()
-        weaker_entry.reason = "wedged_reattach"
-        weaker_entry.quarantined_until = now + 60.0
-        weaker_entry.last_touched_monotonic = now - float(index)
-        registry[weaker_key] = weaker_entry
-
-    http_bridge_quarantine_module._prune_http_bridge_quarantine_registry(registry, now)
-
-    assert poison_key in registry, (
-        "the size cap must not evict an active poison quarantine before its required deadline"
+def test_the_cap_does_not_evict_an_active_poison_quarantine(monkeypatch: pytest.MonkeyPatch) -> None:
+    quarantine = http_bridge_quarantine_module
+    monkeypatch.setattr(quarantine, "_HTTP_BRIDGE_QUARANTINE_MAX_ENTRIES", 2)
+    now = 1000.0
+    service = SimpleNamespace(_clock=SimpleNamespace(monotonic=lambda: now))
+    poison = _make_bridge_session(key_value="poison-oldest")
+    quarantine._quarantine_http_bridge_session(
+        service, poison, reason=quarantine._HTTP_BRIDGE_QUARANTINE_POISONED_ANCHOR_REASON
     )
-    assert len(registry) == http_bridge_quarantine_module._HTTP_BRIDGE_QUARANTINE_MAX_ENTRIES
+    now += 1.0
+    first_weaker = _make_bridge_session(key_value="weaker-old")
+    last_weaker = _make_bridge_session(key_value="weaker-new")
+    for session in (first_weaker, last_weaker):
+        quarantine._quarantine_http_bridge_session(
+            service, session, reason=quarantine._HTTP_BRIDGE_QUARANTINE_WEDGED_REATTACH_REASON
+        )
+    assert quarantine._http_bridge_session_key_poison_quarantined(service, poison.key)
+    assert not quarantine._http_bridge_session_key_quarantined(service, first_weaker.key)
+    assert quarantine._http_bridge_session_key_quarantined(service, last_weaker.key)
+    assert len(quarantine._http_bridge_quarantine_registry(service)) == 2
 
 
 @pytest.mark.asyncio
@@ -51557,8 +51640,10 @@ async def test_the_stream_finalizer_holds_retirement_for_the_idle_settlement(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("capacity", ["free", "reserve", "exhausted"])
 async def test_canonicalized_continuity_loads_the_canonical_circuit_before_injection(
     monkeypatch: pytest.MonkeyPatch,
+    capacity: str,
 ) -> None:
     # Continuity can resolve through a session alias whose canonical key
     # differs from the incoming one. The pre-planning circuit load ran for
@@ -51567,6 +51652,18 @@ async def test_canonicalized_continuity_loads_the_canonical_circuit_before_injec
     # the poisoned durable anchor it exists to suppress.
     service = proxy_service.ProxyService(cast(Any, nullcontext()))
     session = _make_bridge_session(key_value="sid-canonical")
+    now = time.monotonic()
+    monkeypatch.setattr(service, "_clock", SimpleNamespace(monotonic=lambda: now, time=time.time))
+    if capacity != "free":
+        quarantine = http_bridge_quarantine_module
+        monkeypatch.setattr(quarantine, "_HTTP_BRIDGE_QUARANTINE_MAX_ENTRIES", 1)
+        monkeypatch.setattr(quarantine, "_HTTP_BRIDGE_QUARANTINE_OVERFLOW_MAX_ENTRIES", 1, raising=False)
+        for key in range(2 if capacity == "exhausted" else 1):
+            quarantine._quarantine_http_bridge_session(
+                service,
+                _make_bridge_session(key_value=f"existing-evidence-{key}"),
+                reason=quarantine._HTTP_BRIDGE_QUARANTINE_POISONED_ANCHOR_REASON,
+            )
     stored_prefix: list[Any] = [
         {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hello"}]},
     ]
@@ -51580,13 +51677,15 @@ async def test_canonicalized_continuity_loads_the_canonical_circuit_before_injec
         {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "continue"}]},
     ]
 
+    durable_epoch = time.time()
+
     async def lookup_retry_circuit(**kwargs: Any) -> Any:
         if kwargs.get("session_key_value") == "sid-canonical":
             return SimpleNamespace(
                 consecutive_failures=2,
-                cooldown_until_epoch=time.time() - 5.0,
+                cooldown_until_epoch=durable_epoch - 5.0,
                 last_detail="stream_incomplete",
-                updated_at_epoch=time.time(),
+                updated_at_epoch=durable_epoch,
             )
         return None
 
@@ -51677,13 +51776,35 @@ async def test_canonicalized_continuity_loads_the_canonical_circuit_before_injec
         pass
 
     canonical_key = proxy_service._HTTPBridgeSessionKey("session_header", "sid-canonical", None)
-    assert http_bridge_quarantine_module._http_bridge_session_key_poison_quarantined(service, canonical_key) is True, (
-        "the canonical key's poison row must arm the quarantine before anchor planning"
+    assert http_bridge_quarantine_module._http_bridge_session_key_poison_quarantined(service, canonical_key) is (
+        capacity != "exhausted"
     )
     assert submitted_texts, "the full resend must still dispatch after the suppression"
     assert "resp_poisoned_anchor" not in submitted_texts[0], (
         "an aliased full resend must not be reanchored to the canonical key's poisoned durable anchor"
     )
+    if capacity == "exhausted":
+        quarantine = http_bridge_quarantine_module
+        assert quarantine._http_bridge_session_key_has_unretained_poison(service, canonical_key)
+        now += quarantine._HTTP_BRIDGE_QUARANTINE_TTL_SECONDS
+
+        # The same durable snapshot must still install a fence once a slot
+        # opens, even though planning already knows the key's anchor is dead.
+        assert await service._load_http_bridge_retry_circuit(session)
+        assert quarantine._http_bridge_session_key_poison_quarantined(service, canonical_key)
+        assert not quarantine._http_bridge_session_key_has_unretained_poison(service, canonical_key)
+    if capacity == "reserve":
+        quarantine = http_bridge_quarantine_module
+        now += quarantine._HTTP_BRIDGE_QUARANTINE_TTL_SECONDS - 1.0
+        assert await service._load_http_bridge_retry_circuit(session)
+        # The existing planning cache is fresh, but its retained poison
+        # evidence expires before the next request. Planning must recheck.
+        now += 1.0
+        assert not quarantine._http_bridge_session_key_poison_quarantined(service, canonical_key)
+        await service._ensure_http_bridge_retry_circuit_loaded_for_key(
+            canonical_key, request_model=session.request_model
+        )
+        assert quarantine._http_bridge_session_key_poison_quarantined(service, canonical_key)
 
 
 @pytest.mark.asyncio
@@ -53843,7 +53964,8 @@ async def test_the_abandonment_settle_spares_a_claimed_replay_generation() -> No
 
 
 @pytest.mark.asyncio
-async def test_an_abandoned_tombstone_fails_deltas_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("tool_outputs", [False, True])
+async def test_an_abandoned_tombstone_fails_deltas_closed(monkeypatch: pytest.MonkeyPatch, tool_outputs: bool) -> None:
     # A restarted worker sees only the zeroed tombstone row: no quarantine,
     # no poison detail. The unanchored-delta gate must still fail closed on
     # it rather than start a new conversation.
@@ -53895,9 +54017,7 @@ async def test_an_abandoned_tombstone_fails_deltas_closed(monkeypatch: pytest.Mo
         {
             "model": "gpt-5.4",
             "instructions": "hi",
-            "input": [
-                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "continue"}]},
-            ],
+            "input": _parallel_tool_outputs() if tool_outputs else "continue",
         },
     )
     monkeypatch.setattr(
@@ -53919,7 +54039,8 @@ async def test_an_abandoned_tombstone_fails_deltas_closed(monkeypatch: pytest.Mo
     )
     monkeypatch.setattr(proxy_service, "get_settings", lambda: _make_app_settings())
     monkeypatch.setattr(service, "_get_or_create_http_bridge_session", AsyncMock(return_value=session))
-    monkeypatch.setattr(service, "_submit_http_bridge_request", AsyncMock())
+    submit = AsyncMock(side_effect=AssertionError("an unanchored continuation must not reach upstream"))
+    monkeypatch.setattr(service, "_submit_http_bridge_request", submit)
     monkeypatch.setattr(service, "_detach_http_bridge_request", AsyncMock())
 
     with pytest.raises(proxy_service.ProxyResponseError) as excinfo:
@@ -53943,6 +54064,7 @@ async def test_an_abandoned_tombstone_fails_deltas_closed(monkeypatch: pytest.Mo
     assert "bridge_previous_response_not_found" in str(excinfo.value.payload), (
         "a delta over an abandoned-continuity tombstone must fail closed, not start a new conversation"
     )
+    submit.assert_not_awaited()
 
 
 @pytest.mark.asyncio

@@ -1140,6 +1140,9 @@ class _WebSocketRequestState:
     # response ownership is recorded separately after continuity lookup.
     source_route_excluded: bool = False
     request_usage_budget: ApiKeyRequestUsageBudget | None = None
+    # The budget the persisted API-key reservation was last grown to after the
+    # HTTP bridge injected its own ``previous_response_id`` (issue #2090).
+    api_key_reservation_anchor_budget: ApiKeyRequestUsageBudget | None = None
     request_text: str | None = None
     replay_count: int = 0
     # Counts only the one extra replay permitted after the initial recovery
@@ -1219,6 +1222,9 @@ class _WebSocketRequestState:
     # on, and dropping the anchor there would silently turn a continuation into
     # a context-free fresh turn.
     fresh_upstream_request_is_retry_safe: bool = False
+    # The fresh body was captured from the client history represented by the
+    # request's input count and fingerprint, before upstream sanitization.
+    fresh_upstream_request_preserves_client_history: bool = False
     # Verified prefix boundary before direct-WebSocket anchor injection.
     fresh_upstream_request_stored_input_count: int | None = None
     # Memo for the account installation-id stamp applied to ``request_text`` /

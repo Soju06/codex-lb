@@ -42,6 +42,7 @@ async def inline_bridge_transport(async_client, app_instance, monkeypatch):
     never the raw path (tests that deliberately exercise a fallback re-patch
     it with a recorder).
     """
+    monkeypatch.delenv("CODEX_LB_HTTP_RESPONSES_SESSION_BRIDGE_INLINE_IMAGES_ENABLED", raising=False)
     dashboard = _make_dashboard_settings()
     dashboard.http_downstream_transport_policy = "smart"
     _install_proxy_settings(

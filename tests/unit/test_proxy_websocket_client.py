@@ -273,11 +273,27 @@ async def test_direct_adapter_distinguishes_local_receive_limit_from_peer_close(
 
     assert message.transport_ended
     assert message.close_frame_received is peer_first
+    assert message.local_close_initiated is False
     if peer_first:
         assert (message.kind, message.close_code, message.error_code) == ("close", 1009, None)
     else:
         assert (message.kind, message.close_code) == ("error", None)
         assert message.error_code == proxy_websocket_module.UPSTREAM_WEBSOCKET_RECEIVE_LIMIT_CODE
+
+
+@pytest.mark.asyncio
+async def test_direct_adapter_marks_peer_1009_reply_to_local_close_as_local_close_initiated() -> None:
+    peer_1009 = Close(1009, "message too big")
+    local_1000 = Close(1000, "idle shutdown")
+    connection = SimpleNamespace(
+        recv=AsyncMock(side_effect=ConnectionClosedError(peer_1009, local_1000, False)),
+        close=AsyncMock(),
+    )
+    adapter = WebsocketsUpstreamWebSocket(cast(Any, connection), uses_proxy=False, preserve_close_semantics=True)
+    await adapter.close()
+    message = await adapter.receive()
+
+    assert (message.kind, message.close_code, message.local_close_initiated) == ("close", 1009, True)
 
 
 @pytest.mark.asyncio

@@ -2132,6 +2132,11 @@ class _HTTPBridgeUpstreamEventsMixin:
                 error_code == "payload_too_large"
                 and upstream_close_code is not None
                 and close_classification == "payload_too_large"
+                and len(pending_request_states) == 1
+                and _websocket_unacknowledged_dispatch(
+                    request_state,
+                    send_attempted=getattr(request_state, "response_create_attempt_count", 0) > 0,
+                )
                 and request_state.operation_dispatched
                 and session.durable_session_id is not None
                 and session.durable_owner_epoch is not None
@@ -2684,9 +2689,18 @@ class _HTTPBridgeUpstreamEventsMixin:
                         break
                     continue
 
+                local_close_initiated = bool(getattr(message, "local_close_initiated", False))
                 async with session.pending_lock:
                     claim_reader_terminal_settlement_locked()
                     archive_request_state = session.pending_requests[0] if len(session.pending_requests) == 1 else None
+                    attributed_peer_1009_rejection = (
+                        archive_request_state is not None
+                        and not local_close_initiated
+                        and _websocket_unacknowledged_dispatch(
+                            archive_request_state,
+                            send_attempted=getattr(archive_request_state, "response_create_attempt_count", 0) > 0,
+                        )
+                    )
                     response_events_seen = max(
                         (request_state.response_event_count for request_state in session.pending_requests),
                         default=0,
@@ -2719,11 +2733,13 @@ class _HTTPBridgeUpstreamEventsMixin:
                 )
                 # A peer 1009 ends this transport without replay. Settlement
                 # attributes the rejection only when one unacknowledged send
-                # can explain the close.
+                # received a peer-initiated close rather than a local close reply.
                 payload_too_large_close = (
-                    message.kind in ("close", "error") and close_classification == "payload_too_large"
+                    message.kind in ("close", "error")
+                    and close_classification == "payload_too_large"
+                    and attributed_peer_1009_rejection
                 )
-                replay_allowed = not account_neutral and not payload_too_large_close
+                replay_allowed = not account_neutral and close_classification != "payload_too_large"
                 failure_code = (
                     "stream_incomplete"
                     if message.error_code == UPSTREAM_WEBSOCKET_RECEIVE_LIMIT_CODE
@@ -2792,7 +2808,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                         ),
                         retry_circuit_attempt_selection=reader_failure_retry_circuit_attempt_selection,
                         penalize_account=(
-                            not payload_too_large_close
+                            close_classification != "payload_too_large"
                             and not account_neutral
                             and not account_neutral_transport_drop
                             and not (message.kind == "close" and close_classification == "clean")
@@ -4131,6 +4147,9 @@ class _HTTPBridgeUpstreamEventsMixin:
                             session.queued_request_count += 1
                         status_request_state.awaiting_response_created = True
                         status_request_state.response_id = None
+                    status_request_state.quota_rejected_response_create_attempt = (
+                        status_request_state.response_create_attempt_count
+                    )
                     retried = await self._retry_http_bridge_precreated_request(session)
                     if retried:
                         return

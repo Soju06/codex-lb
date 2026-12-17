@@ -3134,6 +3134,11 @@ class _WebSocketMixin:
                             ):
                                 error_code = "payload_too_large"
                                 error_message = _upstream_websocket_payload_too_large_message()
+                                if (
+                                    request_state.error_code_override
+                                    == _facade()._SECURITY_WORK_AUTHORIZATION_REQUIRED_CODE
+                                ):
+                                    _clear_websocket_request_error_overrides(request_state)
                     account_neutral = peer_size_close or is_account_neutral_websocket_error_code(exc.error_code)
                     if reader_replay is not None:
                         # Publish ownership outside upstream_control before the

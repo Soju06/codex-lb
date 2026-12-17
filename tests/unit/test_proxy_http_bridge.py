@@ -61972,3 +61972,89 @@ def test_http_bridge_session_promoted_alias_is_not_borrowed_as_synthesized() -> 
     assert http_bridge_helpers_module._http_bridge_session_knows_synthesized_turn_state(session, explicit) is False
     session.downstream_turn_state = generated
     assert http_bridge_helpers_module._http_bridge_session_knows_synthesized_turn_state(session, generated) is True
+
+
+@pytest.mark.asyncio
+async def test_http_bridge_owner_pinned_inline_image_precreated_quota_clears_ambiguity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Owner-pinned pre-created usage_limit_reached clears inline-image send ambiguity for retry."""
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    fresh_text = json.dumps(
+        {
+            "type": "response.create",
+            "model": "gpt-5.4",
+            "input": [
+                {"role": "user", "content": [{"type": "input_image", "image_url": "data:image/png;base64,aGVsbG8="}]}
+            ],
+        }
+    )
+    session = _make_bridge_session(
+        key_value="bridge-inline-quota",
+        queued_request_count=1,
+    )
+    request_state = proxy_service._WebSocketRequestState(
+        request_id="inline-quota-owner-pinned",
+        model="gpt-5.4",
+        service_tier=None,
+        reasoning_effort=None,
+        api_key_reservation=None,
+        started_at=time.monotonic(),
+        transport="http",
+        awaiting_response_created=True,
+        previous_response_id="resp_owner_prev",
+        preferred_account_id=session.account.id,
+        proxy_injected_previous_response_id=True,
+        fresh_upstream_request_is_retry_safe=True,
+        fresh_upstream_request_text=fresh_text,
+        response_create_max_bytes_override=67_108_864,
+        response_create_attempt_count=1,
+        request_text=fresh_text,
+    )
+    session.pending_requests = deque([request_state])
+    quota_frame = UpstreamWebSocketMessage(
+        kind="text",
+        text=json.dumps(
+            {
+                "type": "response.failed",
+                "response": {
+                    "error": {
+                        "code": "usage_limit_reached",
+                        "message": "The usage limit has been reached",
+                    }
+                },
+            }
+        ),
+    )
+    session.upstream = cast(
+        UpstreamWebSocket,
+        SimpleNamespace(
+            receive=AsyncMock(side_effect=[quota_frame, UpstreamWebSocketMessage(kind="close", close_code=1000)]),
+            close=AsyncMock(),
+        ),
+    )
+    retry_checks: list[tuple[int | None, bool, bool]] = []
+
+    async def record_retry(target_session: proxy_service._HTTPBridgeSession, **_kwargs: object) -> bool:
+        ambiguous = http_bridge_helpers_module._http_bridge_image_send_is_ambiguous(request_state)
+        retryable = http_bridge_request_submit_module._http_bridge_request_is_retryable(
+            request_state,
+            transport_replay=False,
+            zero_event_replay=False,
+            last_upstream_close_code=None,
+        )
+        retry_checks.append((request_state.quota_rejected_response_create_attempt, ambiguous, retryable))
+        target_session.pending_requests.clear()
+        target_session.closed = True
+        return True
+
+    retry_mock = AsyncMock(side_effect=record_retry)
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: _make_app_settings())
+    monkeypatch.setattr(service, "_handle_or_defer_precreated_stream_health", AsyncMock())
+    monkeypatch.setattr(service, "_release_request_state_account_response_create_lease", AsyncMock())
+    monkeypatch.setattr(service, "_retry_http_bridge_precreated_request", retry_mock)
+
+    await service._relay_http_bridge_upstream_messages(session)
+
+    assert retry_mock.await_count == 1
+    assert retry_checks == [(1, False, True)]

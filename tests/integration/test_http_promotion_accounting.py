@@ -403,7 +403,10 @@ async def test_inline_image_inside_a_tool_output_does_not_pin_http(async_client,
     response = await async_client.post("/v1/responses", json={"model": "gpt-5.4", "input": history})
     assert response.status_code == 200, response.text
     assert len(upstreams) == 1
-    assert upstreams[0].sent_text, "the tool-output-nested inline image must be served by the bridge websocket"
+    assert len(upstreams[0].sent_text) == 1
+    frame = json.loads(upstreams[0].sent_text[0])
+    assert frame["type"] == "response.create"
+    assert frame["input"][-1] == history[-1]
     assert raw_calls == []
 
 

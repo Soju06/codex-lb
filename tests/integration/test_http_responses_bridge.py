@@ -241,6 +241,7 @@ def _make_app_settings(
         else {"http_responses_session_bridge_inline_images_enabled": inline_images_enabled}
     )
     return Settings(
+        _env_file=None,
         http_responses_session_bridge_enabled=enabled,
         http_responses_session_bridge_codex_prewarm_enabled=codex_prewarm_enabled,
         http_responses_session_bridge_max_sessions=max_sessions,
@@ -22492,6 +22493,7 @@ class _PromotionUpstreamWebSocket(_FakeBridgeUpstreamWebSocket):
 @pytest_asyncio.fixture
 async def promotion_transport(async_client, app_instance, monkeypatch):
     """Real routes, bridge/session/accounting; only replace upstream I/O."""
+    monkeypatch.delenv("CODEX_LB_HTTP_RESPONSES_SESSION_BRIDGE_INLINE_IMAGES_ENABLED", raising=False)
     dashboard = _make_dashboard_settings()
     dashboard.http_downstream_transport_policy = "smart"
     _install_proxy_settings(monkeypatch, app_settings=_make_app_settings(enabled=True), dashboard_settings=dashboard)

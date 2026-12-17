@@ -21,7 +21,7 @@ import json
 import time
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 import pytest_asyncio
@@ -225,6 +225,7 @@ async def inline_bridge_transport(async_client, app_instance, monkeypatch):
     never the raw path (tests that deliberately exercise a fallback re-patch
     it with a recorder).
     """
+    monkeypatch.delenv("CODEX_LB_HTTP_RESPONSES_SESSION_BRIDGE_INLINE_IMAGES_ENABLED", raising=False)
     dashboard = _make_dashboard_settings()
     dashboard.http_downstream_transport_policy = "smart"
     _install_proxy_settings(
@@ -235,15 +236,31 @@ async def inline_bridge_transport(async_client, app_instance, monkeypatch):
     account_id = await _import_account(async_client, "acc_inline_bounded", "inline-bounded@example.com")
     account = await _get_account(account_id)
     upstreams: list[Any] = [_PromotionUpstreamWebSocket(response_id_prefix="resp_inline_bounded")]
-    state = SimpleNamespace(connects=0, upstreams=upstreams, account=account)
+    selection_exclusions: list[set[str]] = []
+    stream_error_codes: list[str] = []
+    state = SimpleNamespace(
+        connects=0,
+        upstreams=upstreams,
+        account=account,
+        app_instance=app_instance,
+        selection_exclusions=selection_exclusions,
+        stream_error_codes=stream_error_codes,
+    )
 
     async def fake_select_account_with_budget(self, *args, **kwargs):
-        del self, args, kwargs
+        del self, args
+        selection_exclusions.append(set(kwargs.get("exclude_account_ids") or ()))
         return AccountSelection(account=account, error_message=None, error_code=None)
 
     async def fake_ensure_fresh_with_budget(self, target, **kwargs):
         del self, kwargs
         return target
+
+    orig_handle_stream_error = proxy_module.ProxyService._handle_stream_error
+
+    async def spy_handle_stream_error(self, target_account, error, code, *args, **kwargs):
+        stream_error_codes.append(code)
+        return await orig_handle_stream_error(self, target_account, error, code, *args, **kwargs)
 
     async def connect(headers, access_token, account_id_header, *, base_url=None, session=None):
         del headers, access_token, account_id_header, base_url, session
@@ -258,6 +275,7 @@ async def inline_bridge_transport(async_client, app_instance, monkeypatch):
 
     monkeypatch.setattr(proxy_module.ProxyService, "_select_account_with_budget", fake_select_account_with_budget)
     monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fake_ensure_fresh_with_budget)
+    monkeypatch.setattr(proxy_module.ProxyService, "_handle_stream_error", spy_handle_stream_error)
     monkeypatch.setattr(proxy_module, "connect_responses_websocket", connect)
     monkeypatch.setattr(proxy_module, "core_stream_responses", fail_legacy_stream)
     proxy_support.clear_upstream_websocket_transport_failure()
@@ -349,6 +367,10 @@ async def test_over_budget_image_is_explicit_400_and_never_dispatched(async_clie
     follow_up = await _collect_sse_events(async_client, "/v1/responses", json_body=_body(_text_turn("after reject")))
     _assert_created_text_delta_completed(follow_up)
     assert state.connects == 1
+    assert state.stream_error_codes == []
+    assert all(state.account.id not in excluded for excluded in state.selection_exclusions)
+    runtime = get_proxy_service_for_app(state.app_instance)._load_balancer._runtime.get(state.account.id)
+    assert runtime is None or runtime.error_count == 0
 
 
 @pytest.mark.asyncio
@@ -513,6 +535,10 @@ async def test_close_1009_before_events_is_terminal_400_without_retry(async_clie
     follow_up = await _collect_sse_events(async_client, "/v1/responses", json_body=_body(_text_turn("after 1009")))
     _assert_created_text_delta_completed(follow_up)
     assert state.connects == 2
+    assert state.stream_error_codes == []
+    assert all(state.account.id not in excluded for excluded in state.selection_exclusions)
+    runtime = get_proxy_service_for_app(state.app_instance)._load_balancer._runtime.get(state.account.id)
+    assert runtime is None or runtime.error_count == 0
 
 
 @pytest.mark.asyncio
@@ -576,7 +602,9 @@ async def test_ambiguous_disconnect_warns_without_retry(async_client, inline_bri
         assert response.status_code in (502, 503), response.text
         error = response.json()["error"]
     assert error["code"] == "stream_incomplete"
+    assert "may still be executing" in error["message"]
     assert "Automatic replay was suppressed" in error["message"]
+    assert "may duplicate upstream work" in error["message"]
     assert state.connects == 1
     assert len(dropping.sent_text) == 1
 
@@ -666,12 +694,13 @@ async def test_permanently_silent_image_terminates_bounded_then_recovers(app_ins
     # (ambiguous image sends are never blindly replayed), settle its bridge
     # state, and a later request must proceed once the upstream turns
     # healthy again.
+    monkeypatch.delenv("CODEX_LB_HTTP_RESPONSES_SESSION_BRIDGE_INLINE_IMAGES_ENABLED", raising=False)
     monkeypatch.setattr(http_bridge_helpers_module, "HTTP_BRIDGE_STUCK_GATE_RETIRE_AFTER_SECONDS", 0.01)
     dashboard = _make_dashboard_settings()
     dashboard.http_downstream_transport_policy = "smart"
     _install_proxy_settings(
         monkeypatch,
-        app_settings=_make_app_settings(enabled=True),
+        app_settings=_make_app_settings(enabled=True, inline_images_enabled=True),
         dashboard_settings=dashboard,
     )
     account_id = await _import_account(async_client, "acc_inline_perm_silent", "inline-perm-silent@example.com")
@@ -748,9 +777,10 @@ async def test_permanently_silent_image_terminates_bounded_then_recovers(app_ins
 
 @pytest.mark.asyncio
 async def test_client_cancellation_while_image_pending_settles(app_instance, async_client, monkeypatch):
+    monkeypatch.delenv("CODEX_LB_HTTP_RESPONSES_SESSION_BRIDGE_INLINE_IMAGES_ENABLED", raising=False)
     dashboard = _make_dashboard_settings()
     dashboard.http_downstream_transport_policy = "smart"
-    app_settings = _make_app_settings(enabled=True)
+    app_settings = _make_app_settings(enabled=True, inline_images_enabled=True)
     # Emit pre-created keepalives quickly so the test can cancel mid-wait.
     default_keepalive_interval = app_settings.sse_keepalive_interval_seconds
     app_settings.sse_keepalive_interval_seconds = 0.05
@@ -941,3 +971,145 @@ async def test_webp_image_rides_the_bridge_verbatim(async_client, inline_bridge_
     assert len(upstream.sent_text) == 1
     assert _collect_input_image_urls(upstream.sent_text[0]) == [_VALID_WEBP_DATA_URL]
     assert upstream.closed is False
+
+
+@pytest.mark.asyncio
+async def test_owner_pinned_inline_image_precreated_quota_switches_accounts(
+    async_client, inline_bridge_transport, monkeypatch
+):
+    """Pre-created usage_limit_reached on an owner-pinned inline image retries on another account."""
+    first_account = inline_bridge_transport.account
+    second_id = await _import_account(async_client, "acc_image_quota_b", "image-quota-b@example.com")
+    second_account = await _get_account(second_id)
+
+    class _QuotaOnSecondTurn(_PromotionUpstreamWebSocket):
+        async def send_text(self, text: str) -> None:
+            if not self.sent_text:
+                await super().send_text(text)
+                return
+            self.sent_text.append(text)
+            await self._messages.put(
+                _FakeUpstreamMessage(
+                    "text",
+                    text=json.dumps(
+                        {
+                            "type": "response.failed",
+                            "response": {
+                                "error": {
+                                    "code": "usage_limit_reached",
+                                    "message": "The usage limit has been reached",
+                                }
+                            },
+                        },
+                        separators=(",", ":"),
+                    ),
+                )
+            )
+
+    owner_upstream = _QuotaOnSecondTurn(response_id_prefix="resp_inline_quota_owner")
+    replacement_upstream = _PromotionUpstreamWebSocket(response_id_prefix="resp_inline_quota_backup")
+    connects, _ = _install_two_account_bridge_failover(
+        monkeypatch,
+        first_account=first_account,
+        second_account=second_account,
+        upstreams=[owner_upstream, replacement_upstream],
+    )
+
+    first_turn = await async_client.post(
+        "/backend-api/codex/responses",
+        json={
+            "model": "gpt-5.4",
+            "instructions": "Return OK",
+            "prompt_cache_key": _THREAD_KEY,
+            "input": [_text_turn("hello")],
+            "stream": True,
+        },
+    )
+    assert first_turn.status_code == 200, first_turn.text
+    assert len(owner_upstream.sent_text) == 1
+
+    second_turn_events = await _collect_sse_events(
+        async_client,
+        "/backend-api/codex/responses",
+        json_body={
+            "model": "gpt-5.4",
+            "instructions": "Return OK",
+            "prompt_cache_key": _THREAD_KEY,
+            "stream": True,
+            "input": [
+                _text_turn("hello"),
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "OK"}],
+                },
+                _image_turn(_SMALL_LEGAL_IMAGE_URL),
+            ],
+        },
+    )
+    _assert_created_text_delta_completed(second_turn_events)
+    assert connects == [first_account.chatgpt_account_id, second_account.chatgpt_account_id]
+    assert len(owner_upstream.sent_text) == 2
+    assert len(replacement_upstream.sent_text) == 1
+    assert _collect_input_image_urls(replacement_upstream.sent_text[0]) == [_SMALL_LEGAL_IMAGE_URL]
+
+
+@pytest.mark.asyncio
+async def test_local_close_reply_1009_does_not_mark_operation_rejected(
+    app_instance, async_client, inline_bridge_transport, monkeypatch
+):
+    """A peer 1009 reply to a locally initiated close keeps operation status unknown instead of rejected."""
+
+    class _LocalCloseReply1009Upstream(_PromotionUpstreamWebSocket):
+        async def send_text(self, text: str) -> None:
+            if not self.sent_text:
+                await super().send_text(text)
+                return
+            self.sent_text.append(text)
+            await self._messages.put(
+                _FakeUpstreamMessage(
+                    "close",
+                    close_code=1009,
+                    close_reason="message too big",
+                    local_close_initiated=True,
+                )
+            )
+
+    state = inline_bridge_transport
+    upstream = _LocalCloseReply1009Upstream(response_id_prefix="resp_local_close_parent")
+    replacement = _PromotionUpstreamWebSocket(response_id_prefix="resp_after_local_close_1009")
+    state.upstreams[:] = [upstream, replacement]
+    durable = get_proxy_service_for_app(app_instance)._durable_bridge
+    mark_rejected = AsyncMock(wraps=durable.mark_operation_rejected)
+    monkeypatch.setattr(durable, "mark_operation_rejected", mark_rejected)
+
+    first_turn = await async_client.post(
+        "/v1/responses",
+        json={
+            "model": "gpt-5.4",
+            "instructions": "Return OK",
+            "prompt_cache_key": _THREAD_KEY,
+            "input": [_text_turn("hello")],
+        },
+    )
+    assert first_turn.status_code == 200, first_turn.text
+    anchor = first_turn.json()["id"]
+
+    followup_body = {
+        "model": "gpt-5.4",
+        "instructions": "Return OK",
+        "prompt_cache_key": _THREAD_KEY,
+        "previous_response_id": anchor,
+        "input": [_image_turn(_SMALL_LEGAL_IMAGE_URL)],
+    }
+    first = await async_client.post("/v1/responses", json=followup_body, headers={"x-request-id": "local-close-1009-1"})
+    assert first.status_code == 502, first.text
+    assert first.json()["error"]["code"] == "stream_incomplete"
+    mark_rejected.assert_not_awaited()
+    assert len(replacement.sent_text) == 0
+
+    retry = await async_client.post("/v1/responses", json=followup_body, headers={"x-request-id": "local-close-1009-2"})
+    assert retry.status_code == 503, retry.text
+    assert retry.json()["error"]["code"] == "upstream_operation_status_unknown"
+    assert len(replacement.sent_text) == 0

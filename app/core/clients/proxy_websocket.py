@@ -213,6 +213,7 @@ class UpstreamWebSocketMessage:
     payload: dict[str, JsonValue] | None = None
     routing: NativeWebSocketRoutingMetadata | None = None
     transport_ended: bool = False
+    local_close_initiated: bool = False
     payload_has_finite_numbers: bool | None = field(default=None, compare=False)
 
 
@@ -403,6 +404,7 @@ class WebsocketsUpstreamWebSocket:
         self._connection = connection
         self._uses_proxy = uses_proxy
         self._preserve_close_semantics = preserve_close_semantics
+        self._local_close_initiated = False
         connection_lost_waiter = getattr(connection, "connection_lost_waiter", None)
         if isinstance(connection_lost_waiter, asyncio.Future):
             connection_lost_waiter.add_done_callback(_consume_connection_lost_exception)
@@ -429,10 +431,16 @@ class WebsocketsUpstreamWebSocket:
                 close_reason=_close_reason_from_exception(exc),
                 close_frame_received=exc.rcvd is not None,
                 transport_ended=True,
+                local_close_initiated=_websockets_local_close_initiated(
+                    exc, local_close_initiated=self._local_close_initiated
+                ),
             )
         except ConnectionClosedError as exc:
             if _websockets_local_receive_limit(exc):
                 return _websocket_receive_limit_message()
+            local_close_initiated = _websockets_local_close_initiated(
+                exc, local_close_initiated=self._local_close_initiated
+            )
             if self._preserve_close_semantics and exc.rcvd is not None:
                 return UpstreamWebSocketMessage(
                     kind="close",
@@ -440,6 +448,7 @@ class WebsocketsUpstreamWebSocket:
                     close_reason=_close_reason_from_exception(exc),
                     close_frame_received=True,
                     transport_ended=True,
+                    local_close_initiated=local_close_initiated,
                 )
             error_code = _websocket_transport_error_code(exc, uses_proxy=self._uses_proxy)
             await _rotate_after_websocket_network_failure(error_code)
@@ -463,6 +472,7 @@ class WebsocketsUpstreamWebSocket:
                 error_code=relay_error_code,
                 close_frame_received=exc.rcvd is not None,
                 transport_ended=True,
+                local_close_initiated=local_close_initiated,
             )
         except Exception as exc:
             error_code = _websocket_transport_error_code(exc, uses_proxy=self._uses_proxy)
@@ -482,6 +492,7 @@ class WebsocketsUpstreamWebSocket:
         return UpstreamWebSocketMessage(kind="error", error=f"Unexpected websocket message type: {type(message)!r}")
 
     async def close(self, code: int = 1000, reason: str = "") -> None:
+        self._local_close_initiated = True
         await self._connection.close(code=code, reason=reason)
 
     def response_header(self, name: str) -> str | None:
@@ -543,6 +554,7 @@ class NativeUpstreamWebSocket:
             routing=message.routing,
             close_frame_received=message.close_frame_received,
             transport_ended=message.kind == "close",
+            local_close_initiated=getattr(message, "local_close_initiated", False),
             payload_has_finite_numbers=message.payload_has_finite_numbers,
         )
 
@@ -588,6 +600,7 @@ class CodexUpstreamWebSocket:
         self._owns_codex_client = owns_codex_client
         self._endpoint_id = endpoint_id
         self._response_headers = _normalize_response_headers(response_headers)
+        self._local_close_initiated = False
 
     async def send_text(self, text: str) -> None:
         try:
@@ -637,6 +650,7 @@ class CodexUpstreamWebSocket:
                     ),
                     error_code=UPSTREAM_WEBSOCKET_LIVENESS_TIMEOUT_CODE,
                     transport_ended=True,
+                    local_close_initiated=self._local_close_initiated,
                 )
             close_code = _aiohttp_ws_close_code(self._websocket, msg)
             if msg.type != aiohttp.WSMsgType.CLOSE and is_upstream_message_too_big_close_code(close_code):
@@ -647,6 +661,7 @@ class CodexUpstreamWebSocket:
                 close_reason=_aiohttp_ws_close_reason(msg),
                 close_frame_received=msg.type == aiohttp.WSMsgType.CLOSE,
                 transport_ended=True,
+                local_close_initiated=self._local_close_initiated,
             )
         if msg.type == aiohttp.WSMsgType.ERROR:
             exception = (
@@ -678,6 +693,7 @@ class CodexUpstreamWebSocket:
                 ),
                 error_code=_relay_receive_error_code(error_code),
                 transport_ended=transport_ended,
+                local_close_initiated=self._local_close_initiated,
             )
         if msg.type == aiohttp.WSMsgType.TEXT:
             text = msg.data if isinstance(msg.data, str) else str(msg.data)
@@ -687,6 +703,7 @@ class CodexUpstreamWebSocket:
         return UpstreamWebSocketMessage(kind="error", error=f"Unexpected ws type: {msg.type!r}")
 
     async def close(self, code: int = 1000, reason: str = "") -> None:
+        self._local_close_initiated = True
         try:
             result = self._websocket.close(code=code, message=reason.encode("utf-8"))
             if asyncio.iscoroutine(result):
@@ -1460,6 +1477,16 @@ def _websockets_local_receive_limit(exc: ConnectionClosedError) -> bool:
 
 def _is_decode_error(exc: BaseException | None) -> bool:
     return isinstance(exc, UnicodeError)
+
+
+def _websockets_local_close_initiated(
+    exc: ConnectionClosedOK | ConnectionClosedError,
+    *,
+    local_close_initiated: bool,
+) -> bool:
+    return (exc.sent is not None and exc.rcvd_then_sent is False) or (
+        local_close_initiated and exc.rcvd_then_sent is not True
+    )
 
 
 def _close_code_from_exception(exc: ConnectionClosedOK | ConnectionClosedError) -> int | None:

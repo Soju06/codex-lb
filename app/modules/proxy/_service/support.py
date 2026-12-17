@@ -43,6 +43,7 @@ from app.modules.api_keys.service import (
     ApiKeyRequestUsageBudget,
     ApiKeyUsageReservationData,
 )
+from app.modules.model_sources.selection import ResponsesModelSourceOwnership
 from app.modules.proxy.affinity import _AffinityPolicy
 from app.modules.proxy.affinity_observation import AffinityObservation
 from app.modules.proxy.helpers import _normalize_error_code, _parse_openai_error, classify_upstream_failure
@@ -1139,6 +1140,9 @@ class _WebSocketRequestState:
     # response ownership is recorded separately after continuity lookup.
     source_route_excluded: bool = False
     request_usage_budget: ApiKeyRequestUsageBudget | None = None
+    # The budget the persisted API-key reservation was last grown to after the
+    # HTTP bridge injected its own ``previous_response_id`` (issue #2090).
+    api_key_reservation_anchor_budget: ApiKeyRequestUsageBudget | None = None
     request_text: str | None = None
     replay_count: int = 0
     # Counts only the one extra replay permitted after the initial recovery
@@ -1218,6 +1222,9 @@ class _WebSocketRequestState:
     # on, and dropping the anchor there would silently turn a continuation into
     # a context-free fresh turn.
     fresh_upstream_request_is_retry_safe: bool = False
+    # The fresh body was captured from the client history represented by the
+    # request's input count and fingerprint, before upstream sanitization.
+    fresh_upstream_request_preserves_client_history: bool = False
     # Verified prefix boundary before direct-WebSocket anchor injection.
     fresh_upstream_request_stored_input_count: int | None = None
     # Memo for the account installation-id stamp applied to ``request_text`` /
@@ -1347,6 +1354,14 @@ class _WebSocketRequestState:
     # continuity index/request-log lookup. Identifier syntax is never used as
     # an ownership signal, so ``None`` leaves configured source routing intact.
     previous_response_owner_account_id: str | None = None
+    # Registered alias evidence, separate from injected or fallback preferences.
+    # Refreshed and reconciled before either direct-WebSocket source guard.
+    turn_state_owner_account_id: str | None = None
+    # Cache the first model-source ownership lookup for this response.create.
+    # A catalog failure is a distinct result: it preserves the pre-guard
+    # subscription-selection behavior and must not be re-resolved later in the
+    # same request with a different outcome.
+    source_model_ownership: ResponsesModelSourceOwnership | None = None
     response_create_gate_acquired: bool = False
     response_create_gate: asyncio.Semaphore | None = None
     response_create_admission: AdmissionLease | None = None

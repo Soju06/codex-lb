@@ -298,6 +298,8 @@ def _account_to_summary(
         chatgpt_account_id=None if redact_identity else account.chatgpt_account_id,
         email=email,
         alias=account.alias,
+        subscription_expires_on=account.subscription_expires_on,
+        seller_url=account.seller_url,
         display_name=account.alias or email,
         workspace_id=None if redact_identity else account.workspace_id,
         workspace_label=None if redact_identity else account.workspace_label,

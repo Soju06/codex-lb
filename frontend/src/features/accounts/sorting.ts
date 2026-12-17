@@ -6,6 +6,8 @@ import { parseDate } from "@/utils/formatters";
 export type AccountSortMode =
   | "reset_soonest"
   | "reset_latest"
+  | "subscription_asc"
+  | "subscription_desc"
   | "name_asc"
   | "name_desc"
   | "most_reset_credits"
@@ -22,6 +24,8 @@ export const ACCOUNT_SORT_OPTIONS: readonly { value: AccountSortMode; label: str
   { value: "reset_soonest", label: "Reset time (soonest)" },
   { value: "reset_latest", label: "Reset time (latest)" },
   { value: "most_reset_credits", label: "Most reset credits" },
+  { value: "subscription_asc", label: "Subscription days (fewest first)" },
+  { value: "subscription_desc", label: "Subscription days (most first)" },
   { value: "name_asc", label: "Name (A-Z)" },
   { value: "name_desc", label: "Name (Z-A)" },
   { value: "status_asc", label: "Status (active first)" },
@@ -47,6 +51,10 @@ const STATUS_ORDER: Record<DashboardAccountStatus, number> = {
 
 function accountSortValue(account: AccountSummary, sortMode: AccountSortMode): number {
   switch (sortMode) {
+    case "subscription_asc":
+    case "subscription_desc":
+      // Every row subtracts the same today: comparing date-only values has the same order as days left.
+      return account.subscriptionExpiresOn ? Date.parse(account.subscriptionExpiresOn) : Infinity;
     case "status_asc":
     case "status_desc":
       return STATUS_ORDER[normalizeStatus(account.status)];
@@ -128,7 +136,7 @@ export function sortAccountsForDisplay(
   return accounts
     .slice()
     .sort((left, right) => {
-      if (sortMode.startsWith("status_") || sortMode.startsWith("quota_")) {
+      if (sortMode.startsWith("status_") || sortMode.startsWith("quota_") || sortMode.startsWith("subscription_")) {
         const comparison = compareKnownNumbers(
           accountSortValue(left, sortMode),
           accountSortValue(right, sortMode),

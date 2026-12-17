@@ -905,7 +905,7 @@ async def test_select_account_reports_missing_security_work_authorized_before_ex
 
 
 @pytest.mark.asyncio
-async def test_select_account_reports_missing_security_work_when_authorized_accounts_are_excluded() -> None:
+async def test_select_account_reports_security_work_exclusion_exhaustion() -> None:
     authorized = _make_account("acc-cyber", "cyber@example.com")
     authorized.security_work_authorized = True
 
@@ -920,7 +920,99 @@ async def test_select_account_reports_missing_security_work_when_authorized_acco
     )
 
     assert selection.account is None
-    assert selection.error_code == "no_security_work_authorized_accounts"
+    assert selection.error_code == load_balancer_module.SECURITY_WORK_AUTHORIZED_ACCOUNTS_EXHAUSTED
+    assert selection.error_message == "All accounts marked as authorized for security work were excluded"
+
+
+@pytest.mark.asyncio
+async def test_select_account_reports_security_work_exclusion_exhaustion_weekly_first() -> None:
+    authorized = _make_account("acc-cyber", "cyber@example.com")
+    authorized.security_work_authorized = True
+
+    accounts_repo = StubAccountsRepository([authorized])
+    usage_repo = StubUsageRepository(primary={}, secondary={})
+    sticky_repo = StubStickySessionsRepository()
+    balancer = LoadBalancer(lambda: _repo_factory(accounts_repo, usage_repo, sticky_repo))
+
+    selection = await balancer.select_account(
+        routing_strategy="weekly_first",
+        exclude_account_ids={authorized.id},
+        require_security_work_authorized=True,
+    )
+
+    assert selection.account is None
+    assert selection.error_code == load_balancer_module.SECURITY_WORK_AUTHORIZED_ACCOUNTS_EXHAUSTED
+    assert selection.error_message == "All accounts marked as authorized for security work were excluded"
+
+
+@pytest.mark.asyncio
+async def test_select_account_weekly_first_evaluates_before_exclusions() -> None:
+    now = utcnow()
+    now_epoch = int(now.replace(tzinfo=timezone.utc).timestamp())
+    sub_account = _make_account("acc-sub", "sub@example.com")
+    sub_account.plan_type = "prolite"
+    sub_account.security_work_authorized = True
+    funded_account = _make_account("acc-funded", "funded@example.com")
+    funded_account.plan_type = "prolite"
+    funded_account.security_work_authorized = True
+
+    primary = {
+        sub_account.id: UsageHistory(
+            id=1,
+            account_id=sub_account.id,
+            recorded_at=now,
+            window="primary",
+            used_percent=97.0,
+            reset_at=now_epoch + 3600,
+            window_minutes=10080,
+            credits_has=True,
+            credits_balance=500.0,
+        ),
+        funded_account.id: UsageHistory(
+            id=2,
+            account_id=funded_account.id,
+            recorded_at=now,
+            window="primary",
+            used_percent=100.0,
+            reset_at=now_epoch + 3600,
+            window_minutes=10080,
+            credits_has=True,
+            credits_balance=500.0,
+        ),
+    }
+    secondary = {
+        sub_account.id: UsageHistory(
+            id=3,
+            account_id=sub_account.id,
+            recorded_at=now,
+            window="secondary",
+            used_percent=0.0,
+            reset_at=now_epoch + 3600,
+            window_minutes=0,
+        ),
+        funded_account.id: UsageHistory(
+            id=4,
+            account_id=funded_account.id,
+            recorded_at=now,
+            window="secondary",
+            used_percent=0.0,
+            reset_at=now_epoch + 3600,
+            window_minutes=0,
+        ),
+    }
+    accounts_repo = StubAccountsRepository([sub_account, funded_account])
+    usage_repo = StubUsageRepository(primary=primary, secondary=secondary)
+    sticky_repo = StubStickySessionsRepository()
+    balancer = LoadBalancer(lambda: _repo_factory(accounts_repo, usage_repo, sticky_repo))
+
+    selection = await balancer.select_account(
+        routing_strategy="weekly_first",
+        exclude_account_ids={sub_account.id},
+        require_security_work_authorized=True,
+    )
+
+    assert selection.account is None
+    assert selection.error_code == load_balancer_module.SECURITY_WORK_AUTHORIZED_ACCOUNTS_EXHAUSTED
 
 
 @pytest.mark.asyncio

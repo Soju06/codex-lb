@@ -9,8 +9,8 @@ from app.db.migration_url import to_sync_database_url
 from tests.integration.test_affinity_identity_migration import migration_url  # noqa: F401
 
 pytestmark = pytest.mark.integration
-_PARENT = "20260909_070000_expand_telemetry_v2"
-_REVISION = "20261213_000000_add_pool_share"
+_PARENT = "20261214_010000_add_account_subscription_info"
+_REVISION = "20261217_020000_add_pool_share"
 
 
 def test_pool_share_migration(migration_url):  # noqa: F811

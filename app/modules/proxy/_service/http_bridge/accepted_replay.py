@@ -47,11 +47,19 @@ _ACCEPTED_CAPACITY_REPLAY_REPORTED_CODES = {
     "overloaded_error": "overloaded_error",
     "model_at_capacity": "server_is_overloaded",
 }
-# Quota and rate-limit codes keep their stronger classification after
+# Quota, rate-limit, and model-rejection codes keep their stronger classification after
 # acceptance even when the message names the selected-model capacity: an
-# accepted turn that hit a quota wall may already be billed.
+# accepted turn that hit a quota wall may already be billed, and an accepted
+# exact ``model_not_found`` must always fail closed.
 _ACCEPTED_REPLAY_FAIL_CLOSED_ERROR_CODES = frozenset(
-    {"rate_limit_exceeded", "usage_limit_reached", "insufficient_quota", "usage_not_included", "quota_exceeded"}
+    {
+        "rate_limit_exceeded",
+        "usage_limit_reached",
+        "insufficient_quota",
+        "usage_not_included",
+        "quota_exceeded",
+        "model_not_found",
+    }
 )
 _TERMINAL_EVENT_TYPES = frozenset({"error", "response.failed"})
 

@@ -5209,8 +5209,9 @@ class _HTTPBridgeRequestSubmitMixin:
                     return False
                 request_state.response_create_admission_reacquire_required = False
                 if clock.monotonic() >= retry_deadline:
-                    request_state.response_create_admission.release()
-                    request_state.response_create_admission = None
+                    if request_state.response_create_admission is not None:
+                        request_state.response_create_admission.release()
+                        request_state.response_create_admission = None
                     await self._release_request_state_account_response_create_lease(request_state)
                     return False
             if transport_replay or enforce_capacity_retry_deadline:

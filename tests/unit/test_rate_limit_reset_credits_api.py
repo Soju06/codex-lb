@@ -332,6 +332,43 @@ async def test_redeem_returns_409_when_cached_count_is_zero() -> None:
 
 
 @pytest.mark.asyncio
+async def test_redeem_allows_positive_count_only_seed_to_reach_authoritative_fetch(
+    fake_redeem_ledger: dict[tuple[str, str], str],
+) -> None:
+    store = RateLimitResetCreditsStore()
+    assert await store.seed_available_count("acc_1", 1)
+
+    consumed: list[str] = []
+
+    async def consume_fn(
+        access_token: str,
+        account_id: str | None,
+        credit_id: str,
+        **kwargs: Any,
+    ) -> ConsumeResetCreditResponse:
+        consumed.append(credit_id)
+        return ConsumeResetCreditResponse.model_validate(
+            {
+                "code": "reset",
+                "credit": {"id": credit_id, "status": "redeemed", "redeemed_at": "2026-06-13T13:12:31Z"},
+                "windows_reset": 1,
+            }
+        )
+
+    result = await _redeem_soonest_reset_credit(
+        account=_account(),
+        store=store,
+        encryptor=StubEncryptor(),
+        fetch_fn=_static_fetch_fn(_response([_credit("authoritative_credit")], available_count=1)),
+        consume_fn=consume_fn,
+    )
+
+    assert consumed == ["authoritative_credit"]
+    assert result.response.code == "reset"
+    assert store.get("acc_1") is None
+
+
+@pytest.mark.asyncio
 async def test_redeem_returns_409_when_snapshot_missing() -> None:
     store = RateLimitResetCreditsStore()
     with pytest.raises(DashboardConflictError):

@@ -2569,9 +2569,9 @@
     url = "https://registry.npmjs.org/react-hook-form/-/react-hook-form-7.93.0.tgz";
     hash = "sha512-2SOCGeOwo6l9e9ztFj43WaqfxHYmum0hPtESqbfLxMJVdcDtHk6SU0Jp5ErBDNYilCO6hRJeMu79cqZuMQAhsA==";
   };
-  "react-i18next@17.1.12" = fetchurl {
-    url = "https://registry.npmjs.org/react-i18next/-/react-i18next-17.1.12.tgz";
-    hash = "sha512-Gf8riCKF/EmqQ8I1g0N5pJOLvJCkAXGAEkzOuRNHc/sBGL3dfE3WZ7+sDLrUo/kw/xdug3g48jo7M+s/SKf0HQ==";
+  "react-i18next@18.0.3" = fetchurl {
+    url = "https://registry.npmjs.org/react-i18next/-/react-i18next-18.0.3.tgz";
+    hash = "sha512-S84rtVuaKuiRtoCOspbGEaDlFjka+KvK/A5YCOr4LQ41XF3iJOrJ5rqQTD/jJHFVUf6X1i4ZMN5PGGgpz8NN6g==";
   };
   "react-is@17.0.2" = fetchurl {
     url = "https://registry.npmjs.org/react-is/-/react-is-17.0.2.tgz";

@@ -35,7 +35,7 @@
     "react-day-picker": "^10.0.2",
     "react-dom": "^19.3.1",
     "react-hook-form": "^7.93.0",
-    "react-i18next": "^17.1.12",
+    "react-i18next": "^18.0.3",
     "react-router-dom": "^7.18.7",
     "recharts": "^3.11.3",
     "sonner": "^2.0.8",

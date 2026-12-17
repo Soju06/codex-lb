@@ -177,6 +177,8 @@ class _HTTPBridgeRetryCircuitState:
     persisted_admission_generation: int = 0
     last_failure_monotonic: float = 0.0
     last_durable_load_monotonic: float = 0.0
+    last_durable_install_monotonic: float = 0.0
+    durable_install_generation: int = 0
     last_half_open_release_monotonic: float = 0.0
     half_open_return_generation: int = 0
     consumed_half_open_return_generation: int = 0
@@ -257,7 +259,6 @@ def _initialize_http_bridge_retry_circuit(service: Any, reset_transient_cache: A
     # began before the settlement cannot adopt the pre-settlement row into
     # a fresh state and resurrect the settled cooldown.
     service._http_bridge_retry_circuit_reconcile_watermarks = {}
-    service._http_bridge_retry_circuit_pending_tombstone_reconcile_keys = set()
     # Timestamped negative cache for confirmed durable misses: healthy hard
     # keys have no circuit row, and without this every planning pass pays a
     # durable read on top of the submit-time load. Entries live for the
@@ -1176,6 +1177,8 @@ class _HTTPBridgeRetryCircuitMixin:
             state.last_touched_monotonic = now_monotonic
             if not defer_durable_snapshot:
                 state.last_durable_load_monotonic = now_monotonic
+                state.last_durable_install_monotonic = max(state.last_durable_install_monotonic, now_monotonic)
+                state.durable_install_generation += 1
             self._http_bridge_retry_circuit_loaded_keys.add(key)
             # A poison opening recorded by another replica reaches this
             # worker only through this load, and its quarantine is
@@ -1550,10 +1553,16 @@ class _HTTPBridgeRetryCircuitMixin:
                         # Always advance past this finished strike write so a
                         # deferred reset can still be adopted after the probe
                         # retires.
+                        post_write_monotonic = clock_for(self).monotonic()
                         state.last_durable_load_monotonic = max(
                             state.last_durable_load_monotonic,
-                            clock_for(self).monotonic(),
+                            post_write_monotonic,
                         )
+                        state.last_durable_install_monotonic = max(
+                            state.last_durable_install_monotonic,
+                            post_write_monotonic,
+                        )
+                        state.durable_install_generation += 1
             async with self._http_bridge_retry_circuit_lock:
                 if self._http_bridge_retry_circuits.get(session.key) is state:
                     self._http_bridge_retry_circuit_persisted_keys.add(session.key)
@@ -2723,6 +2732,10 @@ class _HTTPBridgeRetryCircuitMixin:
         expected_consecutive_failures: int | None,
         new_detail: str | None,
         observed_at_monotonic: float | None = None,
+        observed_state: _HTTPBridgeRetryCircuitState | None = None,
+        observed_install_generation: int | None = None,
+        observed_row: Any = None,
+        watermark_monotonic: float | None = None,
     ) -> None:
         """Align cached local circuit state after a transitional tombstone settles."""
         if key.strength != "hard":
@@ -2732,7 +2745,15 @@ class _HTTPBridgeRetryCircuitMixin:
             state = self._http_bridge_retry_circuits.get(key)
             if state is None or state.last_detail != _HTTP_BRIDGE_RETRY_CIRCUIT_ANCHOR_ABANDONED_DETAIL:
                 return
-            if observed_at_monotonic is not None and state.last_durable_load_monotonic > observed_at_monotonic:
+            if observed_at_monotonic is not None and (
+                state.last_durable_load_monotonic > observed_at_monotonic
+                or state.last_durable_install_monotonic > observed_at_monotonic
+            ):
+                return
+            if observed_install_generation is not None and (
+                (observed_state is not None and state is not observed_state)
+                or state.durable_install_generation != observed_install_generation
+            ):
                 return
             if state.last_failure_monotonic > state.last_durable_load_monotonic:
                 return
@@ -2746,7 +2767,28 @@ class _HTTPBridgeRetryCircuitMixin:
                 and state.consecutive_failures != expected_consecutive_failures
             ):
                 return
-            self._http_bridge_retry_circuit_reconcile_watermarks[key] = now_monotonic
+            if observed_row is not None and (
+                max(0, observed_row.consecutive_failures) > 0 or observed_row.cooldown_until_epoch > 0.0
+            ):
+                # Another writer replaced the transitional tombstone with an
+                # active failure/cooldown episode. Clear the stale tombstone and
+                # adopt the durable counters without bumping the reconcile
+                # watermark so concurrent admission loads reading that row stand.
+                state.last_detail = new_detail
+                state.consecutive_failures = max(
+                    state.consecutive_failures,
+                    max(0, observed_row.consecutive_failures),
+                )
+                observed_cooldown_remaining = max(0.0, observed_row.cooldown_until_epoch - clock_for(self).time())
+                if observed_cooldown_remaining > 0.0:
+                    state.cooldown_until = max(state.cooldown_until, now_monotonic + observed_cooldown_remaining)
+                self._http_bridge_retry_circuit_loaded_keys.discard(key)
+                return
+            effective_watermark = watermark_monotonic if watermark_monotonic is not None else now_monotonic
+            self._http_bridge_retry_circuit_reconcile_watermarks[key] = max(
+                self._http_bridge_retry_circuit_reconcile_watermarks.get(key, 0.0),
+                effective_watermark,
+            )
             if (
                 new_detail is None
                 and state.consecutive_failures == 0
@@ -2774,6 +2816,11 @@ class _HTTPBridgeRetryCircuitMixin:
         """
         for reconcile_attempt in range(2):
             try:
+                async with self._http_bridge_retry_circuit_lock:
+                    observed_state = self._http_bridge_retry_circuits.get(session.key)
+                    observed_install_generation = (
+                        observed_state.durable_install_generation if observed_state is not None else 0
+                    )
                 lookup_started_monotonic = clock_for(self).monotonic()
                 row = await self._durable_bridge.lookup_retry_circuit(
                     session_key_kind=session.key.affinity_kind,
@@ -2787,6 +2834,10 @@ class _HTTPBridgeRetryCircuitMixin:
                         expected_consecutive_failures=None,
                         new_detail=row.last_detail if row is not None else None,
                         observed_at_monotonic=lookup_started_monotonic,
+                        observed_state=observed_state,
+                        observed_install_generation=observed_install_generation,
+                        observed_row=row,
+                        watermark_monotonic=lookup_started_monotonic,
                     )
                     return
                 new_detail = (
@@ -2886,6 +2937,7 @@ class _HTTPBridgeRetryCircuitMixin:
         expected_episode: tuple[float, int, int] | tuple[float, int, int, int] | None = None,
         probe_owner: object | None = None,
         local_failure_fence: int | None = None,
+        tombstone_stranded_out: list[bool] | None = None,
     ) -> bool:
         """Settle a hard key's retry circuit; ``True`` when settlement held.
 
@@ -2909,6 +2961,7 @@ class _HTTPBridgeRetryCircuitMixin:
                 expected_episode=expected_episode,
                 probe_owner=probe_owner,
                 local_failure_fence=local_failure_fence,
+                tombstone_stranded_out=tombstone_stranded_out,
             )
         finally:
             key_lock.release()
@@ -2922,12 +2975,9 @@ class _HTTPBridgeRetryCircuitMixin:
         expected_episode: tuple[float, int, int] | tuple[float, int, int, int] | None = None,
         probe_owner: object | None = None,
         local_failure_fence: int | None = None,
+        tombstone_stranded_out: list[bool] | None = None,
     ) -> bool:
         key = session.key
-        pending_reconcile = getattr(self, "_http_bridge_retry_circuit_pending_tombstone_reconcile_keys", None)
-        if pending_reconcile is not None:
-            async with self._http_bridge_retry_circuit_lock:
-                pending_reconcile.discard(key)
         durable_load_succeeded = await self._load_http_bridge_retry_circuit(
             session, local_failure_fence=local_failure_fence
         )
@@ -3224,10 +3274,16 @@ class _HTTPBridgeRetryCircuitMixin:
                                     )
                                 state.persisted_updated_at_epoch = surviving.updated_at_epoch
                                 state.persisted_admission_generation = getattr(surviving, "admission_generation", 0)
+                                reconciled_monotonic = clock_for(self).monotonic()
                                 state.last_durable_load_monotonic = max(
                                     state.last_durable_load_monotonic,
-                                    clock_for(self).monotonic(),
+                                    reconciled_monotonic,
                                 )
+                                state.last_durable_install_monotonic = max(
+                                    state.last_durable_install_monotonic,
+                                    reconciled_monotonic,
+                                )
+                                state.durable_install_generation += 1
                             self._http_bridge_retry_circuits[key] = state
                             self._http_bridge_retry_circuit_loaded_keys.add(key)
                             self._http_bridge_retry_circuit_persisted_keys.add(key)
@@ -3263,8 +3319,8 @@ class _HTTPBridgeRetryCircuitMixin:
             # state present here was resurrected by exactly such a load —
             # drop it with the same fence.
             self._http_bridge_retry_circuit_reconcile_watermarks[key] = clock_for(self).monotonic()
-            if pending_reconcile is not None and tombstone_stranded:
-                pending_reconcile.add(key)
+            if tombstone_stranded and tombstone_stranded_out is not None:
+                tombstone_stranded_out.append(True)
             resurrected = self._http_bridge_retry_circuits.get(key)
             if (
                 resurrected is not None

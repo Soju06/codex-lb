@@ -54561,6 +54561,142 @@ async def test_reconcile_local_tombstone_skips_stale_observation_after_newer_loa
 
 
 @pytest.mark.asyncio
+async def test_reconcile_tombstone_fences_on_install_time_and_generation_when_load_started_earlier() -> None:
+    clock = VirtualClock()
+    clock.monotonic_value = 10.0
+    clock.epoch_value = 1000.0
+    service = proxy_service.ProxyService(cast(Any, nullcontext()), clock=clock)
+    session = _make_bridge_session(key_value="bridge-reconcile-load-install-race")
+    load_started = asyncio.Event()
+    release_load = asyncio.Event()
+    tombstone_row = SimpleNamespace(
+        consecutive_failures=0,
+        cooldown_until_epoch=0.0,
+        last_detail="anchor_abandoned",
+        updated_at_epoch=1001.0,
+    )
+    lookup_calls = 0
+
+    async def lookup_retry_circuit(**_kwargs: object) -> Any:
+        nonlocal lookup_calls
+        lookup_calls += 1
+        if lookup_calls == 1:
+            load_started.set()
+            await release_load.wait()
+            return tombstone_row
+        return None
+
+    service._durable_bridge = cast(Any, SimpleNamespace(lookup_retry_circuit=lookup_retry_circuit))
+    load_task = asyncio.create_task(service._load_http_bridge_retry_circuit(session))
+    await load_started.wait()
+
+    # Reconciliation starts at t=11.0 (AFTER load L started at t=10.0) and reads None.
+    clock.monotonic_value = 11.0
+    reconcile_task = asyncio.create_task(service._http_bridge_reconcile_transitional_tombstone(session))
+    await asyncio.sleep(0)
+
+    # Load L finishes installing at t=12.0 while carrying last_durable_load_monotonic=10.0.
+    clock.monotonic_value = 12.0
+    release_load.set()
+    await load_task
+    await reconcile_task
+
+    state = cast(Any, service)._http_bridge_retry_circuits.get(session.key)
+    assert state is not None
+    assert state.last_detail == "anchor_abandoned"
+    assert state.durable_install_generation >= 1
+    assert session.key not in cast(Any, service)._http_bridge_retry_circuit_reconcile_watermarks
+
+
+@pytest.mark.asyncio
+async def test_reconcile_local_tombstone_adopts_active_cooldown_without_bumping_watermark() -> None:
+    clock = VirtualClock()
+    clock.monotonic_value = 100.0
+    clock.epoch_value = 1000.0
+    service = proxy_service.ProxyService(cast(Any, nullcontext()), clock=clock)
+    session = _make_bridge_session(key_value="bridge-reconcile-adopts-cooldown")
+    state = http_bridge_retry_circuit_module._HTTPBridgeRetryCircuitState(last_touched_monotonic=95.0)
+    state.consecutive_failures = 0
+    state.last_detail = "anchor_abandoned"
+    state.persisted_updated_at_epoch = 990.0
+    state.last_durable_load_monotonic = 95.0
+    cast(Any, service)._http_bridge_retry_circuits[session.key] = state
+    cast(Any, service)._http_bridge_retry_circuit_loaded_keys.add(session.key)
+
+    active_row = SimpleNamespace(
+        consecutive_failures=2,
+        cooldown_until_epoch=1060.0,
+        last_detail="stream_incomplete",
+        updated_at_epoch=1001.0,
+    )
+    service._durable_bridge = cast(
+        Any,
+        SimpleNamespace(lookup_retry_circuit=AsyncMock(return_value=active_row)),
+    )
+
+    await service._http_bridge_reconcile_transitional_tombstone(session)
+
+    assert state.last_detail == "stream_incomplete"
+    assert state.consecutive_failures == 2
+    assert state.cooldown_until == pytest.approx(160.0)
+    assert session.key not in cast(Any, service)._http_bridge_retry_circuit_reconcile_watermarks
+    assert await service._http_bridge_precreated_retry_allowed(session) is False
+
+
+@pytest.mark.asyncio
+async def test_stale_clear_fence_failure_does_not_drop_tombstone_stranded_signal_or_leak_state() -> None:
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    assert not hasattr(service, "_http_bridge_retry_circuit_pending_tombstone_reconcile_keys")
+
+    session = _make_bridge_session(key_value="bridge-stale-clear-no-clobber")
+    row_epoch = time.time() - 5.0
+    poison_row = SimpleNamespace(
+        consecutive_failures=2,
+        cooldown_until_epoch=0.0,
+        last_detail="stream_incomplete",
+        updated_at_epoch=row_epoch,
+        admission_generation=0,
+    )
+    clear_durable = AsyncMock(return_value=True)
+    service._durable_bridge = cast(
+        Any,
+        SimpleNamespace(
+            lookup_retry_circuit=AsyncMock(return_value=poison_row),
+            clear_retry_circuit=clear_durable,
+        ),
+    )
+
+    # Simulate a stale timeout settlement that fails its expected_episode check before commit:
+    # it must return False without affecting any shared pending state or the real completion's out-list.
+    stale_out: list[bool] = []
+    assert (
+        await service._clear_http_bridge_retry_circuit(
+            session,
+            expected_episode=(row_epoch - 10.0, 1, 0),
+            tombstone_stranded_out=stale_out,
+        )
+        is False
+    )
+    assert stale_out == []
+
+    # Now the real completion settles with settled_detail=None and upgrades to anchor_abandoned:
+    completion_out: list[bool] = []
+    assert (
+        await service._clear_http_bridge_retry_circuit(
+            session,
+            settled_detail=None,
+            expected_episode=(row_epoch, 2, 0),
+            tombstone_stranded_out=completion_out,
+        )
+        is True
+    )
+    assert completion_out == [True]
+    assert clear_durable.await_args is not None
+    assert clear_durable.await_args.kwargs["reset_detail"] == "anchor_abandoned"
+    assert not hasattr(service, "_http_bridge_retry_circuit_pending_tombstone_reconcile_keys")
+
+
+@pytest.mark.asyncio
 async def test_sub_threshold_poison_detail_completion_does_not_write_tombstone(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

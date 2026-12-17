@@ -4322,6 +4322,7 @@ class _HTTPBridgeUpstreamEventsMixin:
             completion_registration_possible = (
                 response_id is not None and matched_request_state is not None and not completed_empty_prewarm
             )
+            completion_circuit_tombstone_stranded: list[bool] = []
             if (
                 not terminal_request_state.verified_stale_anchor_replay
                 and completion_settles_onto_tombstone
@@ -4362,6 +4363,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                     optional_kwargs={
                         "probe_owner": terminal_request_state,
                         "local_failure_fence": completion_local_failure_fence,
+                        "tombstone_stranded_out": completion_circuit_tombstone_stranded,
                     },
                     settled_detail=(
                         _HTTP_BRIDGE_RETRY_CIRCUIT_ANCHOR_ABANDONED_DETAIL
@@ -4405,12 +4407,7 @@ class _HTTPBridgeUpstreamEventsMixin:
         ):
             registered_response_id = response_id
             registered_request_state = matched_request_state
-            upgraded_to_tombstone = False
-            pending_reconcile = getattr(self, "_http_bridge_retry_circuit_pending_tombstone_reconcile_keys", None)
-            if pending_reconcile is not None:
-                async with self._http_bridge_retry_circuit_lock:
-                    upgraded_to_tombstone = session.key in pending_reconcile
-                    pending_reconcile.discard(session.key)
+            upgraded_to_tombstone = bool(completion_circuit_tombstone_stranded)
             needs_tombstone_reconcile = not completion_circuit_settlement_failed and (
                 completion_settles_onto_tombstone or upgraded_to_tombstone
             )

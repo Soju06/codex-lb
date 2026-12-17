@@ -253,6 +253,19 @@ def _mysql_dimension_length(column_type: Any, column_name: str) -> int:
     return mysql_string_length_for(column_name)
 
 
+def _with_mysql_variant(column_type: Any, variant_type: Any) -> Any:
+    base_type = column_type
+    if _has_dialect_variant(column_type):
+        base_type = column_type.copy()
+        mapping = {
+            k: v
+            for k, v in (getattr(column_type, "_variant_mapping", None) or {}).items()
+            if k not in MYSQL_DIALECT_NAMES
+        }
+        base_type._variant_mapping = type(column_type._variant_mapping)(mapping)
+    return base_type.with_variant(variant_type, "mysql", "mariadb")
+
+
 def _size_strings_for_mysql(target: Any, connection: Any, **_: Any) -> None:
     if not is_mysql(connection):
         return
@@ -279,10 +292,15 @@ def _size_strings_for_mysql(target: Any, connection: Any, **_: Any) -> None:
             # Rollup dimension columns carry the DIMENSION_SENTINEL encoding;
             # a byte-exact collation keeps the sentinel and the empty string
             # distinct (utf8mb4_0900_ai_ci treats U+001F as ignorable).
-            column.type = VARCHAR(
-                _mysql_dimension_length(column_type, column.name),
-                collation=MYSQL_BINARY_COLLATION,
-            )
+            mysql_variant = (getattr(column_type, "_variant_mapping", None) or {}).get("mysql")
+            if getattr(mysql_variant, "collation", None) != MYSQL_BINARY_COLLATION:
+                column.type = _with_mysql_variant(
+                    column_type,
+                    VARCHAR(
+                        _mysql_dimension_length(column_type, column.name),
+                        collation=MYSQL_BINARY_COLLATION,
+                    ),
+                )
             continue
         if _has_dialect_variant(column_type):
             # The model already declares this dialect's type explicitly.
@@ -292,17 +310,29 @@ def _size_strings_for_mysql(target: Any, connection: Any, **_: Any) -> None:
             # that carry a key are hashes (sha256 = 32 bytes measured), so a
             # VARBINARY is both correct and indexable.
             if column_type.length is None and column.name in keyed_names:
-                column.type = VARBINARY(MYSQL_KEYED_BINARY_LENGTH)
+                column.type = column_type.with_variant(
+                    VARBINARY(MYSQL_KEYED_BINARY_LENGTH),
+                    "mysql",
+                    "mariadb",
+                )
             continue
         if isinstance(column_type, Text):
             override = MYSQL_TEXT_AS_VARCHAR.get(column.name.lower())
             if override is not None:
-                column.type = VARCHAR(override)
+                column.type = column_type.with_variant(VARCHAR(override), "mysql", "mariadb")
             elif column.name in keyed_names:
-                column.type = VARCHAR(mysql_string_length_for(column.name))
+                column.type = column_type.with_variant(
+                    VARCHAR(mysql_string_length_for(column.name)),
+                    "mysql",
+                    "mariadb",
+                )
             continue
         if isinstance(column_type, String) and column_type.length is None:
-            column.type = VARCHAR(mysql_string_length_for(column.name))
+            column.type = column_type.with_variant(
+                VARCHAR(mysql_string_length_for(column.name)),
+                "mysql",
+                "mariadb",
+            )
 
 
 event.listen(Table, "before_create", _size_strings_for_mysql)

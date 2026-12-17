@@ -321,7 +321,7 @@ class greatest(FunctionElement):
     name = "greatest"
 
     @property
-    def type(self) -> Any:  # ty: ignore[invalid-property-type-override]
+    def type(self) -> Any:  # ty: ignore[incompatible-property-override]
         return list(self.clauses)[0].type
 
 
@@ -332,7 +332,7 @@ class least(FunctionElement):
     name = "least"
 
     @property
-    def type(self) -> Any:  # ty: ignore[invalid-property-type-override]
+    def type(self) -> Any:  # ty: ignore[incompatible-property-override]
         return list(self.clauses)[0].type
 
 

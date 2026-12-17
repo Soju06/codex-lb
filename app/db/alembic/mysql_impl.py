@@ -32,12 +32,12 @@ class _IndexExistenceCompat:
     def create_index(self, index: Any, **kw: Any) -> None:
         if kw.pop("if_not_exists", False) and self._index_exists(index):
             return
-        super().create_index(index, **kw)  # ty: ignore[unresolved-attribute]
+        super().create_index(index, **kw)  # ty: ignore[missing-attribute]
 
     def drop_index(self, index: Any, **kw: Any) -> None:
         if kw.pop("if_exists", False) and not self._index_exists(index):
             return
-        super().drop_index(index, **kw)  # ty: ignore[unresolved-attribute]
+        super().drop_index(index, **kw)  # ty: ignore[missing-attribute]
 
 
 class CodexLbMySQLImpl(_IndexExistenceCompat, MySQLImpl):

@@ -28,6 +28,7 @@ from app.core.clients.proxy import codex_control_request as core_codex_control_r
 from app.core.config.settings import get_settings
 from app.core.config.settings_cache import get_settings_cache
 from app.core.errors import openai_error
+from app.core.openai.images import V1ImageUsage
 from app.core.resilience.toggles import bind_resilience_toggles
 from app.core.upstream_proxy import ResolvedUpstreamRoute, UpstreamProxyRouteError
 from app.core.utils.request_id import ensure_request_id, get_request_id
@@ -267,6 +268,8 @@ class _CodexControlMixin:
         allow_cross_account_retry: bool = True,
         api_key: ApiKeyData | None = None,
         success_gate: Callable[[str, CodexControlResponse], Awaitable[bool]] | None = None,
+        image_model: str | None = None,
+        image_usage: V1ImageUsage | None = None,
         privacy_policy: CodexControlRequestPrivacyPolicy = CodexControlRequestPrivacyPolicy.STANDARD,
     ) -> CodexControlResponse:
         proxy = cast(_CodexControlServiceProtocol, self)
@@ -288,7 +291,8 @@ class _CodexControlMixin:
             codex_session_affinity=codex_session_affinity,
             body_session_id=body_session_id,
         )
-        selection_model = api_key.enforced_model if api_key is not None else None
+        # Image models are not text catalog entries. The API has already enforced the image model.
+        selection_model = api_key.enforced_model if api_key is not None and image_model is None else None
         routing_strategy = _routing_strategy(settings)
         account_id_value: str | None = None
         log_status = "error"
@@ -341,7 +345,7 @@ class _CodexControlMixin:
                 redact_sensitive_details=sensitive_realtime_request,
             )
             account = selection.account
-            if not account:
+            if not account and image_model is None:
                 account = await proxy._select_codex_control_account_without_budget(
                     affinity=affinity,
                     api_key=api_key,
@@ -351,11 +355,11 @@ class _CodexControlMixin:
                     prefer_earlier_reset_window=_prefer_earlier_reset_window(settings),
                     privacy_policy=effective_privacy_policy,
                 )
-                if account is None:
-                    log_error_code = selection.error_code or "no_accounts"
-                    log_error_message = selection.error_message or "No active accounts available"
-                    status_code, error_payload = selection_failure_response(selection)
-                    raise ProxyResponseError(status_code, error_payload)
+            if account is None:
+                log_error_code = selection.error_code or "no_accounts"
+                log_error_message = selection.error_message or "No active accounts available"
+                status_code, error_payload = selection_failure_response(selection)
+                raise ProxyResponseError(status_code, error_payload)
             account_id_value = account.id
 
             async def _call_control(target: Account) -> CodexControlResponse:
@@ -599,7 +603,10 @@ class _CodexControlMixin:
                 account_id=None if sensitive_realtime_request else account_id_value,
                 api_key=api_key,
                 request_id=request_id,
-                model=None,
+                model=image_model,
+                input_tokens=image_usage.input_tokens if image_usage else None,
+                output_tokens=image_usage.output_tokens if image_usage else None,
+                cached_input_tokens=image_usage.cached_tokens if image_usage else None,
                 latency_ms=int((_service_time().monotonic() - start) * 1000),
                 status=log_status,
                 error_code=None if sensitive_realtime_request else log_error_code,

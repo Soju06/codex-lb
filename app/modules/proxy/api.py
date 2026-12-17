@@ -63,6 +63,7 @@ from app.core.clients.proxy import (
     _SSE_SEPARATOR_OVERLAP,
     CODEX_0150_RESPONSES_WEBSOCKET_WIRE_PROFILE,
     CODEX_LB_REQUIRED_CAPABILITY_HEADER,
+    IMAGEGEN_REQUEST_ID_HEADER,
     MAX_SSE_EVENT_BYTES,
     CodexControlRequestPrivacyPolicy,
     CodexControlResponse,
@@ -71,6 +72,7 @@ from app.core.clients.proxy import (
     _find_sse_separator,
     _is_native_codex_request,
     _safe_retry_after_header,
+    imagegen_request_id,
 )
 from app.core.clients.proxy_websocket import (
     REALTIME_LIVE_CALL_ID_ROUTE_REGEX,
@@ -155,6 +157,7 @@ from app.core.openai.images import (
     V1ImageResponse,
     V1ImagesEditsForm,
     V1ImagesGenerationsRequest,
+    V1ImageUsage,
 )
 from app.core.openai.model_registry import (
     UpstreamModel,
@@ -3585,6 +3588,90 @@ async def _resolve_image_host_model_for_api_key(
     )
 
 
+async def _native_image_request(
+    request: Request,
+    context: ProxyContext,
+    api_key: ApiKeyData | None,
+    route: ImageRoute,
+    payload: V1ImagesGenerationsRequest | V1ImagesEditsForm,
+    image_urls: list[str],
+    reservation: ApiKeyUsageReservationData | None,
+    rate_limit_headers: Mapping[str, str],
+    started_at: float,
+) -> Response:
+    model = payload.model
+    assert model is not None
+    usage = V1ImageUsage()
+    response_headers = dict(rate_limit_headers)
+
+    async def validate_result(_account_id: str, response: CodexControlResponse) -> bool:
+        if request_id := imagegen_request_id(response.headers):
+            response_headers[IMAGEGEN_REQUEST_ID_HEADER] = request_id
+        try:
+            result = V1ImageResponse.model_validate_json(response.body)
+        except ValidationError:
+            raise ProxyResponseError(502, openai_error("invalid_response", "Invalid native Images response")) from None
+        if response.status_code != 200 or len(result.data) != 1 or not result.data[0].b64_json:
+            raise ProxyResponseError(502, openai_error("invalid_response", "Expected one native image"))
+        if result.usage:
+            usage.input_tokens = result.usage.input_tokens
+            usage.output_tokens = result.usage.output_tokens
+            usage.input_tokens_details = result.usage.input_tokens_details
+        return True
+
+    try:
+        body = payload.model_dump(mode="json", exclude_unset=True, exclude_none=True)
+        if image_urls:
+            body["images"] = [{"image_url": url} for url in image_urls]
+        headers = {
+            k: v
+            for k, v in request.headers.items()
+            if k in {"originator", "user-agent", "x-codex-turn-id", "x-codex-turn-metadata", "session_id"}
+        }
+        headers.update({"content-type": "application/json", "accept": "application/json"})
+
+        response = await context.service.codex_control_request(
+            f"images/{route}",
+            method="POST",
+            payload=json.dumps(body).encode(),
+            query_params=(),
+            headers=headers,
+            api_key=api_key,
+            success_gate=validate_result,
+            image_model=model,
+            image_usage=usage,
+        )
+    except BaseException as exc:
+        if reservation is not None:
+            await _release_reservation_deferring_cancellation(reservation)
+        if not isinstance(exc, ProxyResponseError):
+            raise
+        record_images_route_observability(
+            route=route,
+            model=model,
+            stream=False,
+            status=exc.status_code,
+            outcome="upstream_error",
+            started_at=started_at,
+        )
+        if exc.imagegen_request_id:
+            response_headers[IMAGEGEN_REQUEST_ID_HEADER] = exc.imagegen_request_id
+        return _logged_error_json_response(request, exc.status_code, exc.payload, headers=response_headers)
+    await _finalize_image_reservation(
+        context.service,
+        api_key,
+        reservation,
+        model=model,
+        input_tokens=usage.input_tokens,
+        output_tokens=usage.output_tokens,
+        cached_input_tokens=usage.cached_tokens,
+    )
+    record_images_route_observability(
+        route=route, model=model, stream=False, status=200, outcome="success", started_at=started_at
+    )
+    return Response(content=response.body, media_type="application/json", headers=response_headers)
+
+
 async def _proxy_image_request(
     *,
     request: Request,
@@ -3640,9 +3727,16 @@ async def _proxy_image_request(
         record(403, "model_not_allowed")
         raise
 
-    host_model = await _resolve_image_host_model_for_api_key(
-        api_key, load_balancer=getattr(context.service, "_load_balancer", None)
+    native = (
+        request.url.path.endswith(f"{router.prefix}/images/{route}")
+        and effective_model == "gpt-image-2"
+        and not payload.stream
     )
+    host_model = None
+    if not native:
+        host_model = await _resolve_image_host_model_for_api_key(
+            api_key, load_balancer=getattr(context.service, "_load_balancer", None)
+        )
 
     rate_limit_headers = await _rate_limit_headers_for_request(context, api_key)
     try:
@@ -3654,6 +3748,11 @@ async def _proxy_image_request(
     except ProxyRateLimitError:
         record(429, "rate_limited")
         raise
+
+    if host_model is None:
+        return await _native_image_request(
+            request, context, api_key, route, payload, images or [], reservation, rate_limit_headers, started_at
+        )
 
     try:
         if isinstance(payload, V1ImagesEditsForm):

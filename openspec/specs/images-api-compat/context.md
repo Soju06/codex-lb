@@ -5,7 +5,7 @@
 codex-lb exposes OpenAI-compatible `/v1/images/*` endpoints and Codex-native
 aliases below `/backend-api/codex/images/*`. The native aliases let Codex's
 built-in `$imagegen` tool use the same account selection, validation, usage
-accounting, and response pipeline as other image clients.
+accounting and validation as other image clients. For non-streaming GPT Image 2 the proxy calls Codex Images directly. Streaming and legacy requests still use Responses.
 
 Codex client setup is part of this compatibility boundary. A working server
 route is insufficient when a custom-provider gateway hides the image tool

@@ -855,6 +855,16 @@ class _CodexSSEResponse:
         await release_codex_response(self._response)
 
 
+IMAGEGEN_REQUEST_ID_HEADER = "x-codex-imagegen-request-id"
+
+
+def imagegen_request_id(headers: Mapping[str, str]) -> str | None:
+    for name, value in headers.items():
+        if name.lower() == IMAGEGEN_REQUEST_ID_HEADER and re.fullmatch(r"[!-~]{1,256}", value):
+            return value
+    return None
+
+
 class ProxyResponseError(Exception):
     status_code: int
     payload: OpenAIErrorEnvelope
@@ -875,6 +885,7 @@ class ProxyResponseError(Exception):
         retry_after_header: str | None = None,
         reservation_released: bool = False,
         local_pre_dispatch_refusal: bool = False,
+        imagegen_request_id: str | None = None,
     ) -> None:
         super().__init__(f"Proxy response error ({status_code})")
         self.status_code = status_code
@@ -897,6 +908,7 @@ class ProxyResponseError(Exception):
         # refusing instance may be another replica: an internal bridge forward
         # carries the provenance back so the origin reaches the same verdict.
         self.local_pre_dispatch_refusal = local_pre_dispatch_refusal
+        self.imagegen_request_id = imagegen_request_id
 
 
 def _safe_retry_after_header(headers: Mapping[str, object] | None) -> str | None:
@@ -6205,7 +6217,11 @@ async def codex_control_request(
             if status_code >= 400:
                 error_payload = await _codex_error_payload_from_response(response)
                 error_code, error_message = _error_details_from_envelope(error_payload)
-                raise ProxyResponseError(status_code, error_payload)
+                raise ProxyResponseError(
+                    status_code,
+                    error_payload,
+                    imagegen_request_id=imagegen_request_id(_codex_response_headers(response)),
+                )
             return CodexControlResponse(
                 status_code=status_code,
                 body=body,
@@ -6239,7 +6255,12 @@ async def codex_control_request(
             if resp.status >= 400:
                 error_payload = await _error_payload_from_raw_body(resp, body)
                 error_code, error_message = _error_details_from_envelope(error_payload)
-                raise ProxyResponseError(resp.status, error_payload, failure_phase="status")
+                raise ProxyResponseError(
+                    resp.status,
+                    error_payload,
+                    failure_phase="status",
+                    imagegen_request_id=imagegen_request_id(resp.headers),
+                )
             return CodexControlResponse(
                 status_code=resp.status,
                 body=body,

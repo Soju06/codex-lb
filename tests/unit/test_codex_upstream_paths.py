@@ -411,6 +411,33 @@ async def test_thread_goal_request_uses_codex_client_when_route_is_resolved(rout
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("value", "expected"), [("req-image-1", "req-image-1"), ("bad\r\nX-Test: injected", None), ("x" * 257, None)]
+)
+async def test_routed_image_error_preserves_safe_imagegen_id(
+    route: ResolvedUpstreamRoute, value: str, expected: str | None
+) -> None:
+    class Failure:
+        status_code = 400
+        headers = {"X-Codex-ImageGen-Request-Id": value}
+        content = b'{"error":{"message":"invalid image","type":"invalid_request_error"}}'
+
+    with pytest.raises(ProxyResponseError) as error:
+        await codex_control_request(
+            "images/edits",
+            method="POST",
+            payload=b"{}",
+            query_params={},
+            headers={},
+            access_token="access",
+            account_id="chatgpt_account",
+            route=route,
+            codex_client=cast(Any, _CodexClient(Failure())),
+        )
+    assert error.value.imagegen_request_id == expected
+
+
+@pytest.mark.asyncio
 async def test_codex_control_request_uses_codex_client_when_route_is_resolved(route: ResolvedUpstreamRoute) -> None:
     client = _CodexClient()
     trace = UpstreamProxyRouteTrace()

@@ -7011,6 +7011,39 @@ async def test_write_request_log_persists_conversation_id_with_useragent_fields(
 
 
 @pytest.mark.asyncio
+async def test_native_image_log_uses_supplied_model_without_catalog_filter(monkeypatch) -> None:
+    from app.core.openai.images import V1ImageUsage
+
+    settings = _make_proxy_settings()
+    logs = _RequestLogsRecorder()
+    service = proxy_service.ProxyService(_repo_factory(logs))
+    account = _make_account("acc_image_log")
+    select = AsyncMock(return_value=AccountSelection(account=account, error_message=None))
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(service, "_select_account_with_budget_compatible", select)
+    monkeypatch.setattr(service, "_ensure_fresh_with_budget", AsyncMock(return_value=account))
+    monkeypatch.setattr(
+        proxy_service,
+        "core_codex_control_request",
+        AsyncMock(return_value=proxy_module.CodexControlResponse(status_code=200, body=b"{}", headers={})),
+    )
+    await service.codex_control_request(
+        "images/generations",
+        method="POST",
+        payload=b"{}",
+        query_params={},
+        headers={},
+        image_model="gpt-image-test",
+        image_usage=V1ImageUsage(input_tokens=5, output_tokens=7),
+    )
+    assert await service.drain_persistence_tasks(timeout_seconds=1)
+    assert select.await_args is not None
+    assert select.await_args.kwargs["model"] is None
+    assert logs.calls[0]["model"] == "gpt-image-test"
+
+
+@pytest.mark.asyncio
 async def test_conversation_id_is_null_for_unsupported_useragent_request_path(monkeypatch) -> None:
     settings = _make_proxy_settings()
     request_logs = _RequestLogsRecorder()

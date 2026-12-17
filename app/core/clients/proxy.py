@@ -6092,12 +6092,14 @@ _NATIVE_IMAGE_MAX_BYTES = 64 * 1024 * 1024
 
 
 async def _read_native_image_body(response: Any) -> bytes:
+    status = _codex_response_status(response)
+    error_status = status if status >= 400 else 502
     body = bytearray()
     try:
         async for chunk in _CodexSSEContent(response).iter_chunked(_IMAGE_INLINE_CHUNK_SIZE):
             if len(body) + len(chunk) > _NATIVE_IMAGE_MAX_BYTES:
                 raise ProxyResponseError(
-                    502,
+                    error_status,
                     openai_error("upstream_response_too_large", "Native image response exceeds size limit"),
                     failure_phase="body_read",
                     imagegen_request_id=imagegen_request_id(response.headers),
@@ -6105,7 +6107,7 @@ async def _read_native_image_body(response: Any) -> bytes:
             body.extend(chunk)
     except (aiohttp.ClientError, TimeoutError, NativeEgressError, CodexTransportError) as exc:
         raise ProxyResponseError(
-            502,
+            error_status,
             openai_error("upstream_unavailable", "Failed to read native image response"),
             failure_phase="body_read",
             imagegen_request_id=imagegen_request_id(response.headers),

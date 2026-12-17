@@ -439,8 +439,9 @@ async def test_routed_image_error_preserves_safe_imagegen_id(
 
 @pytest.mark.parametrize("routed", [False, True])
 @pytest.mark.parametrize("overflow", [False, True])
-async def test_image_read_failure_preserves_id(
-    monkeypatch, route: ResolvedUpstreamRoute, routed: bool, overflow: bool
+@pytest.mark.parametrize(("status", "expected"), [(200, 502), (401, 401), (429, 429)])
+async def test_image_read_failure_preserves_id_and_rejection_status(
+    monkeypatch, route: ResolvedUpstreamRoute, routed: bool, overflow: bool, status: int, expected: int
 ) -> None:
     class Body:
         async def iter_chunked(self, size: int):
@@ -452,7 +453,7 @@ async def test_image_read_failure_preserves_id(
 
     monkeypatch.setattr(proxy_module, "_NATIVE_IMAGE_MAX_BYTES", 4)
     response = MagicMock(
-        status=200, status_code=200, headers={"X-Codex-ImageGen-Request-Id": "req-image"}, content=Body()
+        status=status, status_code=status, headers={"X-Codex-ImageGen-Request-Id": "req-image"}, content=Body()
     )
     client = _CodexClient(response)
     session = MagicMock()
@@ -470,7 +471,9 @@ async def test_image_read_failure_preserves_id(
             codex_client=cast(Any, client) if routed else None,
             session=None if routed else session,
         )
-    assert error.value.status_code == 502
+    assert error.value.status_code == expected
+    if not overflow:
+        assert isinstance(error.value.__cause__, aiohttp.ClientPayloadError)
     assert error.value.failure_phase == "body_read"
     assert error.value.imagegen_request_id == "req-image"
     if routed:

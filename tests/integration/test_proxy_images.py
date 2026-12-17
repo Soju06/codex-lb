@@ -734,8 +734,8 @@ async def test_v1_images_edits_preserves_mixed_image_order_and_closes_spools_bef
     )
 
     assert response.status_code == 200
-    assert captured["images"] == ["data:image/png;base64,Zmlyc3Q=", "data:image/webp;base64,c2Vjb25k"]
-    assert captured["mask"] == "data:image/png;base64,bWFzaw=="
+    assert captured["uploads"] == [(b"first", "image/png"), (b"second", "image/webp")]
+    assert captured["mask"] == (b"mask", "image/png")
 
 
 @pytest.mark.asyncio
@@ -871,8 +871,8 @@ async def test_v1_images_edits_allows_exact_small_binary_policy_boundary(
     )
 
     assert response.status_code == 200
-    assert captured["images"] == ["data:image/png;base64,MTIzNA=="]
-    assert captured["mask"] == "data:image/png;base64,MTI="
+    assert captured["uploads"] == [(b"1234", "image/png")]
+    assert captured["mask"] == (b"12", "image/png")
 
 
 @pytest.mark.asyncio
@@ -1278,7 +1278,7 @@ async def test_images_edits_passes_outer_started_at_after_file_reads(async_clien
 
     assert response.status_code == 200
     assert captured["started_at"] == 123.456
-    assert captured["images"] == [f"data:image/png;base64,{base64.b64encode(image_bytes).decode()}"]
+    assert captured["uploads"] == [(image_bytes, "image/png")]
 
 
 @pytest.mark.asyncio
@@ -1356,6 +1356,11 @@ async def test_images_edits_validation_error_records_supplied_model(async_client
 
 @pytest.mark.asyncio
 async def test_images_edits_quota_rejection_records_route_observability(async_client, monkeypatch, caplog):
+    def unexpected_encoding(*args, **kwargs):
+        pytest.fail("quota rejection must precede base64 encoding")
+
+    monkeypatch.setattr(proxy_api_module.images_service_module, "image_data_url", unexpected_encoding)
+
     async def reject_request_limits(*args, **kwargs):
         del args, kwargs
         raise ProxyRateLimitError("API key quota exceeded")

@@ -3237,7 +3237,7 @@ async def v1_images_edits(
             )
         mask = optional_upload(form, "mask")
 
-        images_raw: list[tuple[bytes, str | None]] = []
+        images_payload: list[tuple[bytes, str | None]] = []
         for upload in merged_images:
             data = await read_bounded_upload(
                 upload,
@@ -3253,9 +3253,9 @@ async def v1_images_edits(
                     stream=observability_stream,
                     started_at=started_at,
                 )
-            images_raw.append((data, upload.content_type))
+            images_payload.append((data, upload.content_type))
 
-        mask_raw: tuple[bytes, str | None] | None = None
+        mask_payload: tuple[bytes, str | None] | None = None
         if mask is not None:
             mask_data = await read_bounded_upload(
                 mask,
@@ -3271,7 +3271,7 @@ async def v1_images_edits(
                     stream=observability_stream,
                     started_at=started_at,
                 )
-            mask_raw = (mask_data, mask.content_type)
+            mask_payload = (mask_data, mask.content_type)
 
     raw_form: dict[str, object] = {
         "model": model,
@@ -3312,26 +3312,10 @@ async def v1_images_edits(
         )
         return _logged_error_json_response(request, 400, openai_validation_error(exc))
 
-    effective_or_response = _validate_public_image_request_boundary(
-        request=request,
-        payload=form_payload,
-        api_key=api_key,
-        route="edits",
-        started_at=started_at,
-    )
-    if isinstance(effective_or_response, Response):
-        return effective_or_response
-    form_payload = cast(V1ImagesEditsForm, effective_or_response)
-
-    # Defer base64 data-URL encoding until scalar and model validation pass so invalid
-    # multipart requests avoid allocating ~67 MB of encoded strings.
-    images_payload = [images_service_module.image_data_url(data, content_type) for data, content_type in images_raw]
-    mask_payload = images_service_module.image_data_url(*mask_raw) if mask_raw is not None else None
-
     return await _proxy_image_request(
         request=request,
         payload=form_payload,
-        images=images_payload,
+        uploads=images_payload,
         mask=mask_payload,
         context=context,
         api_key=api_key,
@@ -3459,7 +3443,6 @@ async def codex_images_edits(
         request=request,
         payload=form_payload,
         images=images,
-        mask=None,
         context=context,
         api_key=api_key,
         started_at=started_at,
@@ -3688,29 +3671,37 @@ async def _native_image_request(
     return Response(content=response.body, media_type="application/json", headers=response_headers)
 
 
-def _validate_public_image_request_boundary(
+async def _proxy_image_request(
     *,
     request: Request,
     payload: V1ImagesGenerationsRequest | V1ImagesEditsForm,
+    context: ProxyContext,
     api_key: ApiKeyData | None,
-    route: ImageRoute,
     started_at: float,
-) -> V1ImagesGenerationsRequest | V1ImagesEditsForm | Response:
-    """Validate public image model support and model-specific parameters, returning an HTTP 400 Response on failure."""
+    images: list[str] | None = None,
+    uploads: list[tuple[bytes, str | None]] | None = None,
+    mask: tuple[bytes, str | None] | None = None,
+) -> Response:
+    route: ImageRoute = "edits" if isinstance(payload, V1ImagesEditsForm) else "generations"
+
+    def record(status: int, outcome: str) -> None:
+        record_images_route_observability(
+            route=route,
+            model=effective_model,
+            stream=payload.stream,
+            status=status,
+            outcome=outcome,
+            started_at=started_at,
+        )
+
+    # Enforce the key's model before validating model-specific parameters.
     requested_model = payload.model
     effective_model = _effective_model_for_api_key(
         api_key,
         requested_model or DEFAULT_PUBLIC_IMAGE_MODEL,
     )
     if not images_service_module.is_supported_image_model(effective_model):
-        record_images_route_observability(
-            route=route,
-            model=effective_model,
-            stream=payload.stream,
-            status=400,
-            outcome="invalid_request",
-            started_at=started_at,
-        )
+        record(400, "invalid_request")
         return _logged_error_json_response(
             request,
             400,
@@ -3723,53 +3714,12 @@ def _validate_public_image_request_boundary(
         )
     if effective_model != requested_model:
         payload = payload.model_copy(update={"model": effective_model})
+
     try:
         images_service_module.validate_image_payload(payload)
     except ClientPayloadError as exc:
-        record_images_route_observability(
-            route=route,
-            model=effective_model,
-            stream=payload.stream,
-            status=400,
-            outcome="invalid_request",
-            started_at=started_at,
-        )
+        record(400, "invalid_request")
         return _logged_error_json_response(request, 400, openai_client_payload_error(exc))
-    return payload
-
-
-async def _proxy_image_request(
-    *,
-    request: Request,
-    payload: V1ImagesGenerationsRequest | V1ImagesEditsForm,
-    context: ProxyContext,
-    api_key: ApiKeyData | None,
-    started_at: float,
-    images: list[str] | None = None,
-    mask: str | None = None,
-) -> Response:
-    route: ImageRoute = "edits" if isinstance(payload, V1ImagesEditsForm) else "generations"
-    validated_or_response = _validate_public_image_request_boundary(
-        request=request,
-        payload=payload,
-        api_key=api_key,
-        route=route,
-        started_at=started_at,
-    )
-    if isinstance(validated_or_response, Response):
-        return validated_or_response
-    payload = validated_or_response
-    effective_model = payload.model or DEFAULT_PUBLIC_IMAGE_MODEL
-
-    def record(status: int, outcome: str) -> None:
-        record_images_route_observability(
-            route=route,
-            model=effective_model,
-            stream=payload.stream,
-            status=status,
-            outcome=outcome,
-            started_at=started_at,
-        )
 
     try:
         validate_model_access(api_key, effective_model)
@@ -3807,7 +3757,10 @@ async def _proxy_image_request(
     try:
         if isinstance(payload, V1ImagesEditsForm):
             responses_payload = images_service_module.images_edit_to_responses_request(
-                payload, host_model=host_model, images=images or [], mask=mask
+                payload,
+                host_model=host_model,
+                images=images or [images_service_module.image_data_url(*part) for part in uploads or ()],
+                mask=images_service_module.image_data_url(*mask) if mask else None,
             )
         else:
             responses_payload = images_service_module.images_generation_to_responses_request(

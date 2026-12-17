@@ -391,7 +391,9 @@ class V1ImageUsage(BaseModel):
     @property
     def cached_tokens(self) -> int | None:
         raw = (self.input_tokens_details or {}).get("cached_tokens")
-        if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw):
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            return None
+        if isinstance(raw, float) and not math.isfinite(raw):
             return None
         return int(raw)
 

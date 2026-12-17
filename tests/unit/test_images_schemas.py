@@ -86,6 +86,7 @@ class TestV1ImageResponse:
         [
             (12, 12),
             (12.0, 12),
+            (10**400, 10**400),
             (True, None),
             (float("inf"), None),
             (float("-inf"), None),

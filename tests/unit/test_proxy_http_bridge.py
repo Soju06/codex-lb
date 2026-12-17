@@ -61537,3 +61537,82 @@ def test_http_bridge_session_promoted_alias_is_not_borrowed_as_synthesized() -> 
     assert http_bridge_helpers_module._http_bridge_session_knows_synthesized_turn_state(session, explicit) is False
     session.downstream_turn_state = generated
     assert http_bridge_helpers_module._http_bridge_session_knows_synthesized_turn_state(session, generated) is True
+
+
+@pytest.mark.asyncio
+async def test_http_bridge_turn_state_owner_keeps_precreated_model_rejection_without_moving(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A turn-state-pinned bridge request with a neutral body and no previous_response_id
+    must surface pre-created model_not_found on its owner without switching accounts."""
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    session = _make_bridge_session(
+        key=proxy_service._HTTPBridgeSessionKey("turn_state_header", "ts-owner-1", None),
+        key_value="ts-owner-1",
+    )
+    owner = session.account
+    owner.id = "acc_bridge_turn_state_owner"
+    request_state = proxy_service._WebSocketRequestState(
+        request_id="req-bridge-turn-state-model",
+        model="gpt-5.4",
+        service_tier=None,
+        reasoning_effort=None,
+        api_key_reservation=None,
+        started_at=time.monotonic(),
+        awaiting_response_created=True,
+        event_queue=asyncio.Queue(),
+        request_text='{"type":"response.create","model":"gpt-5.4","input":"hello"}',
+        preferred_account_id=owner.id,
+        hard_continuity_anchor=True,
+        affinity_policy=proxy_service._AffinityPolicy(
+            codex_session_source="turn_state",
+        ),
+        transport="http",
+        skip_request_log=True,
+    )
+    session.pending_requests = deque([request_state])
+    session.queued_request_count = 1
+    session.upstream_turn_state = "ts-owner-1"
+    session.downstream_turn_state = "ts-owner-1"
+    session.headers = {"x-codex-turn-state": "ts-owner-1"}
+    retry_calls = AsyncMock(return_value=False)
+    monkeypatch.setattr(service, "_retry_http_bridge_precreated_request", retry_calls)
+    monkeypatch.setattr(service, "_handle_stream_error", AsyncMock())
+    monkeypatch.setattr(service, "_finalize_websocket_request_state", AsyncMock())
+    monkeypatch.setattr(
+        proxy_service,
+        "get_settings_cache",
+        lambda: SimpleNamespace(get=AsyncMock(return_value=DashboardSettings())),
+    )
+
+    upstream_error = {
+        "type": "response.failed",
+        "response": {
+            "id": "",
+            "status": "failed",
+            "error": {
+                "type": "invalid_request_error",
+                "code": "model_not_found",
+                "message": "The model does not exist.",
+                "param": "model",
+            },
+        },
+    }
+    await service._process_http_bridge_upstream_text(session, json.dumps(upstream_error, separators=(",", ":")))
+
+    retry_calls.assert_not_awaited()
+    assert session.upstream_turn_state == "ts-owner-1"
+    assert session.downstream_turn_state == "ts-owner-1"
+    assert session.headers.get("x-codex-turn-state") == "ts-owner-1"
+    assert owner.id not in request_state.excluded_account_ids
+    event_queue = request_state.event_queue
+    assert event_queue is not None
+    emitted = await event_queue.get()
+    assert isinstance(emitted, str)
+    parsed = proxy_service.parse_sse_data_json(emitted)
+    assert isinstance(parsed, dict)
+    response_obj = parsed["response"]
+    assert isinstance(response_obj, dict)
+    error_obj = response_obj["error"]
+    assert isinstance(error_obj, dict)
+    assert error_obj["code"] == "model_not_found"

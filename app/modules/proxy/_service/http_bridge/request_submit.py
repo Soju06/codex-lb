@@ -5048,7 +5048,14 @@ class _HTTPBridgeRequestSubmitMixin:
                 elif zero_event_replay:
                     request_state.preferred_account_id = session.account.id
                 elif not request_state.file_required_preferred_account:
-                    if hard_owner_bound and not model_fallback_replay and not fresh_hard_request_account_switch_allowed:
+                    turn_state_owner_pinned = request_state.hard_continuity_anchor or (
+                        request_state.affinity_policy.codex_session_source == "turn_state"
+                        and request_state.preferred_account_id is not None
+                    )
+                    if hard_owner_bound and (
+                        turn_state_owner_pinned
+                        or (not model_fallback_replay and not fresh_hard_request_account_switch_allowed)
+                    ):
                         request_state.preferred_account_id = session.account.id
                     else:
                         request_state.preferred_account_id = None
@@ -5057,9 +5064,9 @@ class _HTTPBridgeRequestSubmitMixin:
                         # is the only account selection can return, so the
                         # exclusion would spin on ``hard_affinity_saturated``
                         # until the bridge request budget ran out.
-                        if model_fallback_replay or _http_bridge_accepted_replay_may_exclude_account(
-                            request_state, session
-                        ):
+                        if (
+                            model_fallback_replay and not turn_state_owner_pinned
+                        ) or _http_bridge_accepted_replay_may_exclude_account(request_state, session):
                             request_state.excluded_account_ids.add(session.account.id)
             if session.account.id in request_state.excluded_account_ids:
                 session.upstream_turn_state = None
@@ -5131,7 +5138,17 @@ class _HTTPBridgeRequestSubmitMixin:
                     reconnect_reader_kwargs["release_account_response_create_lease"] = True
                 else:
                     await self._release_request_state_account_response_create_lease(request_state)
-            if hard_owner_bound and not model_fallback_replay and not fresh_hard_request_account_switch_allowed:
+            turn_state_owner_pinned_on_reconnect = request_state.previous_response_id is None and (
+                request_state.hard_continuity_anchor
+                or (
+                    request_state.affinity_policy.codex_session_source == "turn_state"
+                    and request_state.preferred_account_id is not None
+                )
+            )
+            if hard_owner_bound and (
+                turn_state_owner_pinned_on_reconnect
+                or (not model_fallback_replay and not fresh_hard_request_account_switch_allowed)
+            ):
                 await self._reconnect_http_bridge_session(
                     session,
                     request_state=request_state,

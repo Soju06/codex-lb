@@ -4125,6 +4125,11 @@ class _HTTPBridgeUpstreamEventsMixin:
             retry_error_code in {_ACCOUNT_MODEL_UNSUPPORTED_ERROR_CODE, "model_not_found"}
             and not is_previous_response_not_found_event
             and status_request_state is not None
+            and not (status_request_state.hard_continuity_anchor and status_request_state.previous_response_id is None)
+            and not (
+                status_request_state.affinity_policy.codex_session_source == "turn_state"
+                and status_request_state.preferred_account_id is not None
+            )
             and _websocket_auth_request_can_switch_account(status_request_state)
             and (
                 retry_error_code != "model_not_found"

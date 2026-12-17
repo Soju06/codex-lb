@@ -1999,7 +1999,7 @@ class _CompactMixin:
                             error.code if error else None,
                             error.type if error else None,
                         )
-                        if exc.status_code == 500:
+                        if exc.status_code == 500 and code != "model_not_found":
                             classified = classify_upstream_failure(
                                 error_code=code,
                                 error=_upstream_error_from_openai(error),

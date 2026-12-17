@@ -2164,7 +2164,15 @@ class _StreamingRetryMixin:
                             account_id=last_permanent_refresh_error_account_id,
                         )
                         return
-                    if selection.error_code == USAGE_LIMIT_REACHED and _retained_model_rejection() is None:
+                    has_retained_http_500 = (
+                        isinstance(last_retryable_stream_error, ProxyResponseError)
+                        and last_retryable_stream_error.status_code == 500
+                    ) or (last_transient_exc is not None and last_transient_exc.status_code == 500)
+                    if (
+                        selection.error_code == USAGE_LIMIT_REACHED
+                        and _retained_model_rejection() is None
+                        and not has_retained_http_500
+                    ):
                         await _drain_pending_post_refresh_penalty_on_terminal(settlement)
                         no_accounts_msg = selection.error_message or "Usage limit reached"
                         status_code, error_payload = selection_failure_response(selection)
@@ -3019,7 +3027,19 @@ class _StreamingRetryMixin:
                                 ):
                                     yield block
                                 return
-                            if isinstance(tex, ProxyResponseError) and tex.status_code != 500:
+                            tex_proxy_code = ""
+                            if isinstance(tex, ProxyResponseError):
+                                tex_proxy_error = _parse_openai_error(tex.payload)
+                                tex_proxy_code = (
+                                    _normalize_error_code(
+                                        tex_proxy_error.code if tex_proxy_error else None,
+                                        tex_proxy_error.type if tex_proxy_error else None,
+                                    )
+                                    or ""
+                                )
+                            if isinstance(tex, ProxyResponseError) and (
+                                tex.status_code != 500 or tex_proxy_code == "model_not_found"
+                            ):
                                 error = _parse_openai_error(tex.payload)
                                 code = _normalize_error_code(
                                     error.code if error else None,
@@ -3927,6 +3947,8 @@ class _StreamingRetryMixin:
                                 if close_cancellation is not None:
                                     raise close_cancellation
                         except _RetryableStreamError as exc:
+                            if exc.code != "model_not_found":
+                                raise
                             await _handle_or_defer_keyed_stream_health(account, exc.error, exc.code)
                             last_transient_exc = None
                             last_pre_dispatch_transport_error = None

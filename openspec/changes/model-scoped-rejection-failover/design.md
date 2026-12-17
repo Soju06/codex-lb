@@ -72,6 +72,7 @@ proposal and delta specs for the contract.
 
 ## Migration Plan
 
-No data migration or deployment migration is required. Rollback is the focused
-GitButler tail commit; the existing pre-change route behavior is restored by
-reverting that commit.
+No data migration or deployment migration is required. Because the feature
+merges cleanly onto `main` as a squashed or multi-commit change, roll back to
+pre-change routing behavior by reverting the complete PR merge or commit range
+for this change rather than a single merge commit against its first parent.

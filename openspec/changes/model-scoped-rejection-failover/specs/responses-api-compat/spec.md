@@ -2,12 +2,18 @@
 
 ### Requirement: Pre-created WebSocket model rejection retries only movable requests
 
-A pre-created WebSocket request MAY use bounded replay only for terminal
-`error`/`response.failed` with exact `model_not_found`, before
-`response.created`, visible output or accepted ID, and with no other request
-pending. Account selection MUST require a movable prepared body. Keep
-non-releasable owners pinned; release a proxy anchor only when its fresh body
-is self-contained and account-neutral. After acceptance or output, fail closed.
+For exact `model_not_found`, a pre-created WebSocket request MAY use bounded
+replay before `response.created`, visible output, or an accepted ID (with no
+other request pending); the legacy entitlement replay path retains its own
+conditions. Selection MUST require a movable body, keeping non-releasable
+owners pinned. After acceptance, exact `model_not_found` MUST fail closed,
+even when its message matches capacity wording.
+
+#### Scenario: Accepted model_not_found fails closed despite capacity wording
+
+- **GIVEN** a WebSocket turn has already received `response.created`
+- **WHEN** upstream emits exact `model_not_found` whose message says the selected model is at capacity
+- **THEN** exact `model_not_found` precedence applies and the turn surfaces unchanged without capacity replay
 
 #### Scenario: Movable pre-created model rejection retries an eligible account
 
@@ -91,7 +97,12 @@ is self-contained and account-neutral. After acceptance or output, fail closed.
 
 ### Requirement: HTTP bridge preserves exhausted model rejection
 
-An unanchored HTTP bridge request that receives exact `model_not_found` before acceptance MUST use bounded account replay. If no replacement is eligible, the bridge MUST preserve the upstream error envelope instead of returning `stream_incomplete`.
+When deterministic failover is enabled and the request is eligible to switch
+accounts (unanchored or neutral fresh replay without a turn-state or file owner
+pin), an unanchored HTTP bridge request that receives exact `model_not_found`
+before acceptance MUST use bounded account replay. When replay is disallowed or
+no eligible replacement account exists, the bridge MUST preserve the original
+upstream error envelope instead of returning `stream_incomplete`.
 
 #### Scenario: Exhausted pre-created bridge rejection keeps its envelope
 

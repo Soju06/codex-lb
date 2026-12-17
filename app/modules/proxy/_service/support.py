@@ -704,13 +704,12 @@ class _RetryableStreamError(Exception):
         raw_error_type: str | None,
         raw_error_param: OpenAIErrorParam | JsonValue,
     ) -> _RetryableStreamError:
-        has_model_rejection = code == "model_not_found"
         return cls(
             code,
             error,
             exclude_account=True,
-            error_type=raw_error_type if has_model_rejection else None,
-            error_param=raw_error_param if has_model_rejection else None,
+            error_type=raw_error_type,
+            error_param=raw_error_param,
         )
 
 

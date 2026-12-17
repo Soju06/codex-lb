@@ -8377,18 +8377,20 @@ async def _probe_stream_startup_error(
 ) -> tuple[AsyncIterator[str], ProxyResponseError | OpenAIErrorEnvelopeModel | None]:
     if timeout_seconds is None:
         timeout_seconds = _STREAM_STARTUP_ERROR_PROBE_SECONDS
+    deadline = clock.monotonic() + timeout_seconds
+    leading_comments: list[str] = []
     first_task = _create_first_stream_probe_task(stream, scheduler=scheduler)
-    probe_done = await _wait_for_first_stream_probe(
-        first_task,
-        timeout_seconds=timeout_seconds,
-        capacity_wait_event=capacity_wait_event,
-        capacity_ready_event=capacity_ready_event,
-        scheduler=scheduler,
-        clock=clock,
-    )
     if service_cleanup_ready_event is not None:
+        probe_done = await _wait_for_first_stream_probe(
+            first_task,
+            timeout_seconds=timeout_seconds,
+            capacity_wait_event=capacity_wait_event,
+            capacity_ready_event=capacity_ready_event,
+            scheduler=scheduler,
+            clock=clock,
+        )
         buffered_before_cleanup_ready: list[str] = []
-        handoff_deadline = clock.monotonic() + timeout_seconds
+        handoff_deadline = deadline
         while not service_cleanup_ready_event.is_set():
             remaining = handoff_deadline - clock.monotonic()
             if remaining <= 0:
@@ -8468,31 +8470,48 @@ async def _probe_stream_startup_error(
             ),
             None,
         )
-    if not probe_done:
-        # Probe window elapsed before the first item arrived. Hand the still-
-        # running task off to be consumed by the streamed response. asyncio.wait
-        # (rather than wait_for + shield) never cancels the task on timeout,
-        # avoiding the Python 3.14 "exception in shielded future" log when the
-        # upstream later returns an error such as a 429 from the admission gate.
-        if handoff_task_sink is not None:
-            handoff_task_sink.append(first_task)
-        return _prepend_first_task(first_task, stream), None
-    try:
-        first = first_task.result()
-    except StopAsyncIteration:
-        return _prepend_first(None, stream), None
-    except ProxyResponseError as exc:
-        return _prepend_first(None, stream), exc
-    if selector_refusal_headers is not None:
-        selector_refusal_headers.update(unattempted_selector_headers(first))
-    if convert_event_errors:
-        first_error = _stream_event_error_envelope(first)
-        if first_error is not None:
-            aclose = getattr(stream, "aclose", None)
-            if callable(aclose):
-                await aclose()
-            return _prepend_first(None, stream), first_error
-    return _prepend_first(first, stream), None
+    while True:
+        remaining = max(0.0, deadline - clock.monotonic())
+        probe_done = await _wait_for_first_stream_probe(
+            first_task,
+            timeout_seconds=remaining,
+            capacity_wait_event=capacity_wait_event,
+            capacity_ready_event=capacity_ready_event,
+            scheduler=scheduler,
+            clock=clock,
+        )
+        if not probe_done:
+            # Probe window elapsed before the first item arrived. Hand the still-
+            # running task off to be consumed by the streamed response. asyncio.wait
+            # (rather than wait_for + shield) never cancels the task on timeout,
+            # avoiding the Python 3.14 "exception in shielded future" log when the
+            # upstream later returns an error such as a 429 from the admission gate.
+            if handoff_task_sink is not None:
+                handoff_task_sink.append(first_task)
+            body_stream = _prepend_first_task(first_task, stream)
+            return (_prepend_items(leading_comments, body_stream) if leading_comments else body_stream), None
+        try:
+            first = first_task.result()
+        except StopAsyncIteration:
+            empty_stream = _prepend_first(None, stream)
+            return (_prepend_items(leading_comments, empty_stream) if leading_comments else empty_stream), None
+        except ProxyResponseError as exc:
+            return _prepend_first(None, stream), exc
+        if _looks_like_sse_comment_block(first):
+            leading_comments.append(first)
+            first_task = _create_first_stream_probe_task(stream, scheduler=scheduler)
+            continue
+        if selector_refusal_headers is not None:
+            selector_refusal_headers.update(unattempted_selector_headers(first))
+        if convert_event_errors:
+            first_error = _stream_event_error_envelope(first)
+            if first_error is not None:
+                aclose = getattr(stream, "aclose", None)
+                if callable(aclose):
+                    await aclose()
+                return _prepend_first(None, stream), first_error
+        body_stream = _prepend_first(first, stream)
+        return (_prepend_items(leading_comments, body_stream) if leading_comments else body_stream), None
 
 
 _CHAT_COMPLETIONS_STARTUP_EVENT_TYPES: Final[set[str]] = {
@@ -9839,22 +9858,45 @@ async def _normalize_public_responses_stream(
 
         def format_replay(payloads: list[dict[str, JsonValue]], terminal_sequence: int | None = None) -> Iterator[str]:
             nonlocal next_sequence_number
-            # Fit synthetic events before the first upstream sequence, even when that sequence is zero.
-            cursor = next_sequence_number if terminal_sequence is None else terminal_sequence - len(payloads)
-            for index, payload in enumerate(payloads):
-                if (sequence := _public_event_sequence(payload)) is not None:
-                    cursor = sequence - index
-                    break
-            for payload in payloads:
-                sequence = _public_event_sequence(payload)
-                if sequence is None:
-                    # If the failure immediately follows the last delta, there is no slot for a synthetic item.done.
-                    if payload.get("type") == "response.output_item.done" and cursor == terminal_sequence:
-                        continue
+
+            def _plan_preserving_upstream() -> tuple[list[tuple[dict[str, JsonValue], int]], int, bool]:
+                # Fit synthetic events before the first upstream sequence, even when that sequence is zero.
+                cursor = next_sequence_number if terminal_sequence is None else terminal_sequence - len(payloads)
+                for index, payload in enumerate(payloads):
+                    if (sequence := _public_event_sequence(payload)) is not None:
+                        cursor = sequence - index
+                        break
+                planned: list[tuple[dict[str, JsonValue], int]] = []
+                prev_sequence: int | None = None
+                for payload in payloads:
+                    sequence = _public_event_sequence(payload)
+                    if sequence is None:
+                        # If the failure immediately follows the last delta, there is no slot for a synthetic item.done.
+                        if payload.get("type") == "response.output_item.done" and cursor == terminal_sequence:
+                            continue
+                        sequence = cursor
+                        item = {**payload, "sequence_number": sequence}
+                    else:
+                        item = payload
+                    if prev_sequence is not None and sequence <= prev_sequence:
+                        return [], 0, False
+                    if terminal_sequence is not None and sequence >= terminal_sequence:
+                        return [], 0, False
+                    planned.append((item, sequence))
+                    prev_sequence = sequence
+                    cursor = sequence + 1
+                return planned, cursor, True
+
+            planned, cursor, fits = _plan_preserving_upstream()
+            if not fits:
+                cursor = next_sequence_number
+                planned = []
+                for payload in payloads:
                     sequence = cursor
-                    payload = {**payload, "sequence_number": sequence}
-                cursor = sequence + 1
-                next_sequence_number = max(next_sequence_number, cursor)
+                    planned.append(({**payload, "sequence_number": sequence}, sequence))
+                    cursor = sequence + 1
+            next_sequence_number = max(next_sequence_number, cursor)
+            for payload, _sequence in planned:
                 yield format_sse_event(payload)
 
         async for event_block in stream:
@@ -9975,6 +10017,8 @@ async def _normalize_public_responses_stream(
                 elif synthetic_created is not None:
                     native_response_id = _response_id_from_event_payload(synthetic_created)
             if enforce_openai_sdk_contract and event_type == "response.failed":
+                if sequence is not None and sequence < next_sequence_number:
+                    sequence = next_sequence_number
                 if sequence is not None and _public_event_sequence(normalized_payload) != sequence:
                     normalized_payload = {**normalized_payload, "sequence_number": sequence}
                 if sequence is None:

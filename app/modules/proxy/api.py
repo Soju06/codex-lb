@@ -15,6 +15,7 @@ from collections.abc import (
     Coroutine,
     Generator,
     Iterable,
+    Iterator,
     Mapping,
 )
 from contextlib import asynccontextmanager, contextmanager
@@ -387,6 +388,7 @@ from app.modules.proxy.source_dispatch import (
     open_with_disconnect_watch,
     settlement_stream,
 )
+from app.modules.proxy.tool_call_dedupe import response_id_from_payload
 from app.modules.proxy.types import (
     CreditStatusDetailsData,
     RateLimitResetCreditsData,
@@ -8375,18 +8377,20 @@ async def _probe_stream_startup_error(
 ) -> tuple[AsyncIterator[str], ProxyResponseError | OpenAIErrorEnvelopeModel | None]:
     if timeout_seconds is None:
         timeout_seconds = _STREAM_STARTUP_ERROR_PROBE_SECONDS
+    deadline = clock.monotonic() + timeout_seconds
+    leading_comments: list[str] = []
     first_task = _create_first_stream_probe_task(stream, scheduler=scheduler)
-    probe_done = await _wait_for_first_stream_probe(
-        first_task,
-        timeout_seconds=timeout_seconds,
-        capacity_wait_event=capacity_wait_event,
-        capacity_ready_event=capacity_ready_event,
-        scheduler=scheduler,
-        clock=clock,
-    )
     if service_cleanup_ready_event is not None:
+        probe_done = await _wait_for_first_stream_probe(
+            first_task,
+            timeout_seconds=timeout_seconds,
+            capacity_wait_event=capacity_wait_event,
+            capacity_ready_event=capacity_ready_event,
+            scheduler=scheduler,
+            clock=clock,
+        )
         buffered_before_cleanup_ready: list[str] = []
-        handoff_deadline = clock.monotonic() + timeout_seconds
+        handoff_deadline = deadline
         while not service_cleanup_ready_event.is_set():
             remaining = handoff_deadline - clock.monotonic()
             if remaining <= 0:
@@ -8466,31 +8470,48 @@ async def _probe_stream_startup_error(
             ),
             None,
         )
-    if not probe_done:
-        # Probe window elapsed before the first item arrived. Hand the still-
-        # running task off to be consumed by the streamed response. asyncio.wait
-        # (rather than wait_for + shield) never cancels the task on timeout,
-        # avoiding the Python 3.14 "exception in shielded future" log when the
-        # upstream later returns an error such as a 429 from the admission gate.
-        if handoff_task_sink is not None:
-            handoff_task_sink.append(first_task)
-        return _prepend_first_task(first_task, stream), None
-    try:
-        first = first_task.result()
-    except StopAsyncIteration:
-        return _prepend_first(None, stream), None
-    except ProxyResponseError as exc:
-        return _prepend_first(None, stream), exc
-    if selector_refusal_headers is not None:
-        selector_refusal_headers.update(unattempted_selector_headers(first))
-    if convert_event_errors:
-        first_error = _stream_event_error_envelope(first)
-        if first_error is not None:
-            aclose = getattr(stream, "aclose", None)
-            if callable(aclose):
-                await aclose()
-            return _prepend_first(None, stream), first_error
-    return _prepend_first(first, stream), None
+    while True:
+        remaining = max(0.0, deadline - clock.monotonic())
+        probe_done = await _wait_for_first_stream_probe(
+            first_task,
+            timeout_seconds=remaining,
+            capacity_wait_event=capacity_wait_event,
+            capacity_ready_event=capacity_ready_event,
+            scheduler=scheduler,
+            clock=clock,
+        )
+        if not probe_done:
+            # Probe window elapsed before the first item arrived. Hand the still-
+            # running task off to be consumed by the streamed response. asyncio.wait
+            # (rather than wait_for + shield) never cancels the task on timeout,
+            # avoiding the Python 3.14 "exception in shielded future" log when the
+            # upstream later returns an error such as a 429 from the admission gate.
+            if handoff_task_sink is not None:
+                handoff_task_sink.append(first_task)
+            body_stream = _prepend_first_task(first_task, stream)
+            return (_prepend_items(leading_comments, body_stream) if leading_comments else body_stream), None
+        try:
+            first = first_task.result()
+        except StopAsyncIteration:
+            empty_stream = _prepend_first(None, stream)
+            return (_prepend_items(leading_comments, empty_stream) if leading_comments else empty_stream), None
+        except ProxyResponseError as exc:
+            return _prepend_first(None, stream), exc
+        if _looks_like_sse_comment_block(first):
+            leading_comments.append(first)
+            first_task = _create_first_stream_probe_task(stream, scheduler=scheduler)
+            continue
+        if selector_refusal_headers is not None:
+            selector_refusal_headers.update(unattempted_selector_headers(first))
+        if convert_event_errors:
+            first_error = _stream_event_error_envelope(first)
+            if first_error is not None:
+                aclose = getattr(stream, "aclose", None)
+                if callable(aclose):
+                    await aclose()
+                return _prepend_first(None, stream), first_error
+        body_stream = _prepend_first(first, stream)
+        return (_prepend_items(leading_comments, body_stream) if leading_comments else body_stream), None
 
 
 _CHAT_COMPLETIONS_STARTUP_EVENT_TYPES: Final[set[str]] = {
@@ -9823,11 +9844,11 @@ async def _normalize_public_responses_stream(
                 return [raw_block]
             return [*synthetic_blocks, format_sse_event(payload)]
 
-        def buffered_pre_created_payloads_to_replay(response_id: str | None) -> list[str]:
+        def take_buffered_output(response_id: str | None) -> list[dict[str, JsonValue]]:
             try:
                 if _pre_created_buffer_has_indexed_lifecycle(pre_created_buffer):
                     return []
-                return _format_legacy_pre_created_payloads(
+                return _legacy_pre_created_replay_payloads(
                     pre_created_buffer,
                     response_id=response_id,
                     seen_text_delta_keys=seen_text_delta_keys,
@@ -9835,32 +9856,48 @@ async def _normalize_public_responses_stream(
             finally:
                 pre_created_buffer.clear()
 
-        def normalize_public_failure_sequence(
-            payload: dict[str, JsonValue],
-            *,
-            reserve_created_sequence: bool,
-        ) -> tuple[dict[str, JsonValue], int | None]:
+        def format_replay(payloads: list[dict[str, JsonValue]], terminal_sequence: int | None = None) -> Iterator[str]:
             nonlocal next_sequence_number
-            sequence_number = payload.get("sequence_number")
-            if isinstance(sequence_number, int) and not isinstance(sequence_number, bool):
-                next_sequence_number = max(next_sequence_number, sequence_number + 1)
-                if (
-                    enforce_openai_sdk_contract
-                    and reserve_created_sequence
-                    and payload.get("type") == "response.failed"
-                ):
-                    return payload, sequence_number - 1
-                return payload, None
-            if enforce_openai_sdk_contract and payload.get("type") == "response.failed":
-                created_sequence_number: int | None = None
-                if reserve_created_sequence:
-                    created_sequence_number = next_sequence_number
-                    next_sequence_number += 1
-                normalized_payload = dict(payload)
-                normalized_payload["sequence_number"] = next_sequence_number
-                next_sequence_number += 1
-                return normalized_payload, created_sequence_number
-            return payload, None
+
+            def _plan_preserving_upstream() -> tuple[list[tuple[dict[str, JsonValue], int]], int, bool]:
+                # Fit synthetic events before the first upstream sequence, even when that sequence is zero.
+                cursor = next_sequence_number if terminal_sequence is None else terminal_sequence - len(payloads)
+                for index, payload in enumerate(payloads):
+                    if (sequence := _public_event_sequence(payload)) is not None:
+                        cursor = sequence - index
+                        break
+                planned: list[tuple[dict[str, JsonValue], int]] = []
+                prev_sequence: int | None = None
+                for payload in payloads:
+                    sequence = _public_event_sequence(payload)
+                    if sequence is None:
+                        # If the failure immediately follows the last delta, there is no slot for a synthetic item.done.
+                        if payload.get("type") == "response.output_item.done" and cursor == terminal_sequence:
+                            continue
+                        sequence = cursor
+                        item = {**payload, "sequence_number": sequence}
+                    else:
+                        item = payload
+                    if prev_sequence is not None and sequence <= prev_sequence:
+                        return [], 0, False
+                    if terminal_sequence is not None and sequence >= terminal_sequence:
+                        return [], 0, False
+                    planned.append((item, sequence))
+                    prev_sequence = sequence
+                    cursor = sequence + 1
+                return planned, cursor, True
+
+            planned, cursor, fits = _plan_preserving_upstream()
+            if not fits:
+                cursor = next_sequence_number
+                planned = []
+                for payload in payloads:
+                    sequence = cursor
+                    planned.append(({**payload, "sequence_number": sequence}, sequence))
+                    cursor = sequence + 1
+            next_sequence_number = max(next_sequence_number, cursor)
+            for payload, _sequence in planned:
+                yield format_sse_event(payload)
 
         async for event_block in stream:
             if event_block.strip() == "data: [DONE]":
@@ -9949,22 +9986,46 @@ async def _normalize_public_responses_stream(
             if enforce_openai_sdk_contract and event_type == "codex_lb.warning":
                 yield format_sse_event(normalized_payload)
                 continue
+            converted_error = enforce_openai_sdk_contract and event_type == "error"
+            if converted_error:
+                if response_id_from_payload(normalized_payload) is None:
+                    pre_created_buffer.clear()
+                normalized_payload = _public_response_failed_payload_from_error(normalized_payload)
+                event_type = "response.failed"
             synthetic_created = None
             if (
                 enforce_openai_sdk_contract
                 and not created_emitted
                 and isinstance(event_type, str)
-                and event_type != "response.created"
+                and event_type not in {"response.created", "error"}
             ):
                 synthetic_created = _synthetic_response_created_envelope(normalized_payload)
-            normalized_payload, synthetic_created_sequence = normalize_public_failure_sequence(
-                normalized_payload,
-                reserve_created_sequence=synthetic_created is not None,
-            )
-            if synthetic_created is not None and synthetic_created_sequence is not None:
-                synthetic_created["sequence_number"] = synthetic_created_sequence
-            if preserve_native_failure_lifecycle and native_response_id is None and event_type == "response.created":
-                native_response_id = _response_id_from_event_payload(normalized_payload)
+            sequence = _public_event_sequence(parsed_payload)
+            if synthetic_created is not None:
+                response_id = _response_id_from_event_payload(synthetic_created)
+                buffered_output = take_buffered_output(response_id)
+                if event_type == "response.failed" or buffered_output:
+                    synthetic_created.pop("sequence_number", None)
+                    for block in format_replay([synthetic_created, *buffered_output], sequence):
+                        yield block
+                else:
+                    yield format_sse_event(synthetic_created)
+                created_emitted = True
+            if preserve_native_failure_lifecycle and native_response_id is None:
+                if event_type == "response.created":
+                    native_response_id = _response_id_from_event_payload(normalized_payload)
+                elif synthetic_created is not None:
+                    native_response_id = _response_id_from_event_payload(synthetic_created)
+            if enforce_openai_sdk_contract and event_type == "response.failed":
+                if sequence is not None and sequence < next_sequence_number:
+                    sequence = next_sequence_number
+                if sequence is not None and _public_event_sequence(normalized_payload) != sequence:
+                    normalized_payload = {**normalized_payload, "sequence_number": sequence}
+                if sequence is None:
+                    sequence = next_sequence_number
+                    normalized_payload = {**normalized_payload, "sequence_number": sequence}
+            if sequence is not None:
+                next_sequence_number = max(next_sequence_number, sequence + 1)
             if not enforce_openai_sdk_contract and event_type in {"error", "response.failed"}:
                 terminal_seen = True
                 if normalized_payload is parsed_payload:
@@ -9978,19 +10039,11 @@ async def _normalize_public_responses_stream(
                     created_emitted = True
                     yield format_sse_event(normalized_payload)
                     response_id = _response_id_from_event_payload(normalized_payload)
-                    for formatted_payload in buffered_pre_created_payloads_to_replay(response_id):
-                        yield formatted_payload
+                    for block in format_replay(take_buffered_output(response_id)):
+                        yield block
                     continue
 
-                if synthetic_created is not None:
-                    yield format_sse_event(synthetic_created)
-                    created_emitted = True
-                    response_id = _response_id_from_event_payload(synthetic_created)
-                    if preserve_native_failure_lifecycle and native_response_id is None:
-                        native_response_id = response_id
-                    for formatted_payload in buffered_pre_created_payloads_to_replay(response_id):
-                        yield formatted_payload
-                elif _should_buffer_public_pre_created_event(event_type):
+                if _should_buffer_public_pre_created_event(event_type):
                     if len(pre_created_buffer) >= _PUBLIC_RESPONSES_PRE_CREATED_BUFFER_LIMIT:
                         error_kind = contract_violation_kind or "upstream_stream_truncated"
                         for formatted_payload in _public_response_failed_event_blocks(
@@ -10003,14 +10056,6 @@ async def _normalize_public_responses_stream(
                     pre_created_buffer.append(normalized_payload)
                     continue
                 elif event_type in _PUBLIC_RESPONSE_STREAM_TERMINAL_TYPES:
-                    if event_type == "error":
-                        for formatted_payload in _public_response_failed_event_blocks_from_error(
-                            normalized_payload,
-                            include_created=True,
-                            sequence_number=next_sequence_number,
-                        ):
-                            yield formatted_payload
-                        return
                     error_kind = contract_violation_kind or "upstream_stream_truncated"
                     for formatted_payload in _public_response_failed_event_blocks(
                         error_kind,
@@ -10019,15 +10064,6 @@ async def _normalize_public_responses_stream(
                     ):
                         yield formatted_payload
                     return
-
-            if enforce_openai_sdk_contract and event_type == "error":
-                for formatted_payload in _public_response_failed_event_blocks_from_error(
-                    normalized_payload,
-                    include_created=not created_emitted,
-                    sequence_number=next_sequence_number,
-                ):
-                    yield formatted_payload
-                return
 
             _collect_output_item_event(normalized_payload, output_items)
             if event_type == "response.output_text.delta":
@@ -10048,6 +10084,8 @@ async def _normalize_public_responses_stream(
                 yield formatted_payload
             if isinstance(event_type, str) and event_type in _PUBLIC_RESPONSE_STREAM_TERMINAL_TYPES:
                 terminal_seen = True
+                if converted_error:
+                    return
         if terminal_seen:
             if not done_seen and not enforce_openai_sdk_contract:
                 yield "data: [DONE]\n\n"
@@ -10119,12 +10157,7 @@ def _public_response_failed_event_blocks(
     return blocks
 
 
-def _public_response_failed_event_blocks_from_error(
-    payload: dict[str, JsonValue],
-    *,
-    include_created: bool,
-    sequence_number: int,
-) -> list[str]:
+def _public_response_failed_payload_from_error(payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
     envelope = _parse_event_error_envelope(payload)
     error = envelope.error
     if error is None:
@@ -10140,25 +10173,16 @@ def _public_response_failed_event_blocks_from_error(
         raw_error_type = payload.get("error_type")
         if isinstance(raw_error_type, str) and raw_error_type.strip():
             error_type = raw_error_type.strip()
-    failed_payload = cast(
+    return cast(
         dict[str, JsonValue],
         response_failed_event(
             error.code or "upstream_error",
             message or "Upstream error",
             error_type or "server_error",
-            response_id=f"resp_{error.code or 'upstream_error'}",
+            response_id=response_id_from_payload(payload) or f"resp_{error.code or 'upstream_error'}",
             error_param=error.param_state,
         ),
     )
-    failed_payload["sequence_number"] = sequence_number + int(include_created)
-    blocks: list[str] = []
-    if include_created:
-        synthetic_created = _synthetic_response_created_envelope(failed_payload)
-        if synthetic_created is not None:
-            synthetic_created["sequence_number"] = sequence_number
-            blocks.append(format_sse_event(synthetic_created))
-    blocks.append(format_sse_event(failed_payload))
-    return blocks
 
 
 _REPLAYABLE_PUBLIC_PRE_CREATED_EVENT_TYPES = frozenset(
@@ -10191,15 +10215,15 @@ def _pre_created_buffer_has_indexed_lifecycle(payloads: list[dict[str, JsonValue
     return False
 
 
-def _format_legacy_pre_created_payloads(
+def _legacy_pre_created_replay_payloads(
     payloads: list[dict[str, JsonValue]],
     *,
     response_id: str | None,
     seen_text_delta_keys: set[tuple[str | None, int | None]],
-) -> list[str]:
-    formatted: list[str] = []
+) -> list[dict[str, JsonValue]]:
+    replay_payloads: list[dict[str, JsonValue]] = []
     if not payloads:
-        return formatted
+        return replay_payloads
 
     item_id = _synthetic_pre_created_item_id(response_id)
     output_index = 0
@@ -10208,7 +10232,7 @@ def _format_legacy_pre_created_payloads(
     text_parts: list[str] = []
     final_text: str | None = None
 
-    def open_text_item(sequence_number: int) -> None:
+    def open_text_item() -> None:
         nonlocal text_item_opened
         if text_item_opened:
             return
@@ -10216,7 +10240,6 @@ def _format_legacy_pre_created_payloads(
             dict[str, JsonValue],
             {
                 "type": "response.output_item.added",
-                "sequence_number": sequence_number,
                 "output_index": output_index,
                 "item": {
                     "id": item_id,
@@ -10227,72 +10250,66 @@ def _format_legacy_pre_created_payloads(
                 },
             },
         )
-        formatted.append(format_sse_event(output_item_added))
+        replay_payloads.append(output_item_added)
         content_part_added = cast(
             dict[str, JsonValue],
             {
                 "type": "response.content_part.added",
-                "sequence_number": sequence_number,
                 "output_index": output_index,
                 "content_index": content_index,
                 "item_id": item_id,
                 "part": {"type": "output_text", "text": ""},
             },
         )
-        formatted.append(format_sse_event(content_part_added))
+        replay_payloads.append(content_part_added)
         text_item_opened = True
 
-    sequence_number = 0
     for payload in payloads:
         event_type = payload.get("type")
         if not isinstance(event_type, str) or event_type not in _REPLAYABLE_PUBLIC_PRE_CREATED_EVENT_TYPES:
             continue
-        sequence_number = _payload_sequence_number(payload, sequence_number + 1)
         if event_type in {"response.output_text.delta", "response.refusal.delta"}:
             delta = payload.get("delta")
             if not isinstance(delta, str):
                 continue
-            open_text_item(sequence_number)
+            open_text_item()
             text_parts.append(delta)
             normalized = dict(payload)
-            normalized["sequence_number"] = sequence_number
             normalized["output_index"] = output_index
             normalized["content_index"] = content_index
             normalized["item_id"] = item_id
             normalized.setdefault("logprobs", [])
-            formatted.append(format_sse_event(normalized))
+            replay_payloads.append(normalized)
             seen_text_delta_keys.add((item_id, output_index))
             continue
         if event_type in {"response.output_text.done", "response.refusal.done"}:
             text = payload.get("text")
             if not isinstance(text, str):
                 text = "".join(text_parts)
-            open_text_item(sequence_number)
+            open_text_item()
             final_text = text
             normalized = dict(payload)
-            normalized["sequence_number"] = sequence_number
             normalized["output_index"] = output_index
             normalized["content_index"] = content_index
             normalized["item_id"] = item_id
             normalized.setdefault("logprobs", [])
-            formatted.append(format_sse_event(normalized))
+            replay_payloads.append(normalized)
             continue
         part = payload.get("part")
         if is_json_mapping(part) and part.get("type") in _PUBLIC_RESPONSE_TEXT_PART_TYPES:
             text = part.get("text")
             if isinstance(text, str):
                 final_text = text
-            open_text_item(sequence_number)
+            open_text_item()
             normalized = dict(payload)
-            normalized["sequence_number"] = sequence_number
             normalized["output_index"] = output_index
             normalized["content_index"] = content_index
             normalized["item_id"] = item_id
-            formatted.append(format_sse_event(normalized))
+            replay_payloads.append(normalized)
         else:
             # Preserve legacy unindexed non-text content_part.done events for
             # raw SSE clients. They are not used to assemble SDK output.
-            formatted.append(format_sse_event(payload))
+            replay_payloads.append(payload)
 
     if text_item_opened:
         seen_text_delta_keys.add((None, output_index))
@@ -10301,7 +10318,6 @@ def _format_legacy_pre_created_payloads(
             dict[str, JsonValue],
             {
                 "type": "response.output_item.done",
-                "sequence_number": sequence_number + 1,
                 "output_index": output_index,
                 "item": {
                     "id": item_id,
@@ -10312,13 +10328,13 @@ def _format_legacy_pre_created_payloads(
                 },
             },
         )
-        formatted.append(format_sse_event(output_item_done))
-    return formatted
+        replay_payloads.append(output_item_done)
+    return replay_payloads
 
 
-def _payload_sequence_number(payload: Mapping[str, JsonValue], fallback: int) -> int:
-    sequence_number = payload.get("sequence_number")
-    return sequence_number if isinstance(sequence_number, int) else fallback
+def _public_event_sequence(payload: Mapping[str, JsonValue]) -> int | None:
+    sequence = payload.get("sequence_number")
+    return sequence if isinstance(sequence, int) and not isinstance(sequence, bool) else None
 
 
 def _response_id_from_event_payload(payload: Mapping[str, JsonValue]) -> str | None:

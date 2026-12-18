@@ -61,7 +61,10 @@ Codex `rust-v0.158.0`, including the reasoning levels and every available plan.
 - **AND** it reports `priority=1`, `visibility="list"`, and `prefer_websockets=true`
 - **AND** it reports `tool_mode="code_mode_only"`, `multi_agent_version="v2"`, and `use_responses_lite=true`
 - **AND** it reports `apply_patch_tool_type="freeform"`, `web_search_tool_type="text_and_image"`, and `supports_image_detail_original=true`
-- **AND** `base_instructions` contains the Astra instruction template captured from `rust-v0.158.0`
+- **AND** `model_messages` equals the complete `model_messages` object from the `gpt-6-astra` entry in OpenAI Codex commit `064c6b8c737f5b41d171fdda80bd9ef10ad06eb3`, `codex-rs/models-manager/models.json`
+- **AND** `base_instructions` equals `model_messages.instructions_template` for legacy clients
+- **AND** `GET /v1/models` returns the same fields in the Codex catalog shape when `client_version` is non-empty
+- **AND** `GET /v1/models` retains the OpenAI-compatible list shape when `client_version` is omitted or empty
 
 #### Scenario: GPT-6 Astra exposes upstream reasoning and service-tier metadata
 

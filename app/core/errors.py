@@ -150,6 +150,8 @@ _USAGE_LIMIT_MESSAGE_MARKERS = (
 )
 _MESSAGE_SENTENCE_SEPARATOR_RE = re.compile(r"[.!?](?:\s+|$)")
 _MESSAGE_WORD_SEPARATOR_RE = re.compile(r"[^a-z0-9]+")
+PREVIOUS_RESPONSE_OWNER_UNAVAILABLE_CODE = "previous_response_owner_unavailable"
+PREVIOUS_RESPONSE_OWNER_UNAVAILABLE_MESSAGE = "Previous response owner account is unavailable; retry later."
 
 
 def openai_error(
@@ -157,9 +159,12 @@ def openai_error(
     message: str,
     error_type: str = "server_error",
     *,
+    param: JsonValue | None = None,
     resets_at: int | float | None = None,
 ) -> OpenAIErrorEnvelope:
     detail: OpenAIErrorDetail = {"message": message, "type": error_type, "code": code}
+    if param is not None:
+        detail["param"] = param
     if resets_at is not None:
         detail["resets_at"] = int(resets_at)
     return {"error": detail}

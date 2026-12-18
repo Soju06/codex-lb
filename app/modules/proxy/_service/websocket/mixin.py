@@ -5,7 +5,7 @@ import json
 import logging
 import sys
 from collections import deque
-from collections.abc import Generator
+from collections.abc import Collection, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -60,6 +60,7 @@ from app.core.clients.proxy import codex_control_request as core_codex_control_r
 from app.core.clients.proxy import compact_responses as core_compact_responses  # noqa: F401
 from app.core.clients.proxy import transcribe_audio as core_transcribe_audio  # noqa: F401
 from app.core.clients.proxy_websocket import (
+    UPSTREAM_WEBSOCKET_RECEIVE_LIMIT_CODE,
     UpstreamWebSocket,
     UpstreamWebSocketTransportError,
     filter_inbound_websocket_headers,
@@ -71,6 +72,8 @@ from app.core.clock import Clock, Scheduler, clock_for, scheduler_for
 from app.core.errors import (
     PREVIOUS_RESPONSE_MALFORMED_PARAM_REASON,
     PREVIOUS_RESPONSE_NOT_FOUND_CODE,
+    PREVIOUS_RESPONSE_OWNER_UNAVAILABLE_CODE,
+    PREVIOUS_RESPONSE_OWNER_UNAVAILABLE_MESSAGE,
     STREAM_INCOMPLETE_ANCHOR_NEUTRAL_MESSAGES,
     OpenAIErrorEnvelope,
     OpenAIErrorParam,
@@ -93,7 +96,7 @@ from app.core.resilience.network_recovery import (
     ProcessNetworkRecovery,
     process_network_error_code,
 )
-from app.core.resilience.toggles import bind_resilience_toggles
+from app.core.resilience.toggles import bind_resilience_toggles, current_resilience_toggles
 from app.core.types import JsonValue
 from app.core.upstream_proxy import UpstreamProxyRouteError
 from app.core.usage.logs import CANCELLED_STATUS, CONTROLLED_INTERRUPTION_ERROR_CODE
@@ -112,8 +115,9 @@ from app.modules.api_keys.service import (
     ApiKeysService,
 )
 from app.modules.model_sources.selection import (
+    ResponsesModelSourceOwnership,
     effective_model_for_api_key,
-    responses_model_is_source_owned,
+    resolve_responses_model_source_ownership,
 )
 from app.modules.proxy._service.api_key_usage import (
     _API_KEY_RESERVATION_HEARTBEAT_SECONDS as _API_KEY_RESERVATION_HEARTBEAT_SECONDS,
@@ -344,7 +348,6 @@ from app.modules.proxy._service.support import (
     _MODEL_OUTPUT_EVENT_TYPES,
     _REQUEST_TRANSPORT_HTTP,
     _REQUEST_TRANSPORT_WEBSOCKET,
-    _UPSTREAM_WEBSOCKET_PAYLOAD_TOO_LARGE_MESSAGE,
     _WEBSOCKET_FULL_REPLAY_WAIT_POLL_SECONDS,  # noqa: F401
     _account_capacity_wait_payload,
     _clear_websocket_precreated_replay_fallback,
@@ -360,6 +363,7 @@ from app.modules.proxy._service.support import (
     _StreamSettlement,
     _wait_for_websocket_continuity_gap,
     _websocket_full_replay_should_wait_for_continuity,
+    _websocket_unacknowledged_dispatch,
     _WebSocketConnectFailureEmitted,
     _WebSocketContinuityState,
     _WebSocketReceiveTimeout,
@@ -369,6 +373,9 @@ from app.modules.proxy._service.support import (
     clear_upstream_websocket_transport_failure,
     mark_upstream_websocket_transport_failure,
     websocket_connect_transport_failure_code,
+)
+from app.modules.proxy._service.support import (
+    _call_with_supported_optional_kwargs as _supported_kwargs_call,
 )
 from app.modules.proxy._service.support import (
     _HTTPBridgeOwnerForward as _HTTPBridgeOwnerForward,
@@ -438,10 +445,12 @@ from app.modules.proxy._service.websocket.helpers import (
     _sanitize_public_websocket_event_payload,
     _sanitize_websocket_connect_failure,
     _sanitize_websocket_previous_response_error,
+    _sanitize_websocket_previous_response_input_items,
     _sanitize_websocket_terminal_error_fields,
     _serialize_websocket_error_event,
     _trim_websocket_previous_response_input_items,
     _upstream_websocket_disconnect_message,
+    _upstream_websocket_payload_too_large_message,
     _websocket_accepted_replay_can_switch_account,
     _websocket_accepted_replay_may_exclude_account,
     _websocket_auth_failure_requires_reauth,
@@ -465,6 +474,7 @@ from app.modules.proxy._service.websocket.helpers import (
     _websocket_precreated_replay_fallback_error,
     _websocket_precreated_retry_error_code,
     _websocket_receive_timeout_for_pending_requests,
+    _websocket_request_requires_preferred_account,
     _websocket_response_id,
     _wrapped_websocket_error_event,
 )
@@ -479,6 +489,7 @@ from app.modules.proxy.affinity import (
     _sticky_key_for_responses_request,
     _sticky_key_from_session_header,  # noqa: F401
     _sticky_key_from_turn_state_header,
+    _turn_state_header_present,
     _websocket_continuity_aliases_from_headers,
 )
 from app.modules.proxy.affinity_observation import AffinityObservation
@@ -511,7 +522,11 @@ from app.modules.proxy.http_bridge_forwarding import (
 from app.modules.proxy.http_bridge_forwarding import (
     OwnerForwardRelayFailure as OwnerForwardRelayFailure,
 )
-from app.modules.proxy.load_balancer import AccountLease, effective_account_concurrency_caps
+from app.modules.proxy.load_balancer import (
+    SECURITY_WORK_AUTHORIZED_ACCOUNTS_EXHAUSTED,
+    AccountLease,
+    effective_account_concurrency_caps,
+)
 from app.modules.proxy.request_policy import (
     apply_api_key_enforcement,
     apply_enforced_service_tier_model_fallback,
@@ -545,6 +560,11 @@ _WEBSOCKET_PINNED_REFRESH_UNAVAILABLE_MESSAGE = "Account refresh is temporarily 
 # Scope teardown coordinates several request/lease finalizers; keep its normal
 # observation budget separate from the short generic child-task cancel bound.
 _WEBSOCKET_SCOPE_CLEANUP_TIMEOUT_SECONDS = 5.0
+# Pre-created rejections that name the requested model rather than the account:
+# the legacy entitlement alias and the exact upstream ``model_not_found`` code.
+# Both take the same bounded one-replacement replay and restore the same
+# retained envelope when replacement selection is exhausted.
+_WEBSOCKET_MODEL_REJECTION_REPLAY_CODES = frozenset({_ACCOUNT_MODEL_UNSUPPORTED_ERROR_CODE, "model_not_found"})
 _CAPABILITY_REQUIRED_NO_AUTHORIZED_ACCOUNTS_MESSAGE = (
     "This request requires Trusted Access for Cyber, but no eligible account is marked as "
     "security-work-authorized. codex-lb did not fall back to an ordinary account."
@@ -1327,9 +1347,13 @@ async def _process_upstream_websocket_transport_end(
     replay_refusal_reasons: list[str] = []
     replay_request_state = None
     message_error_code = getattr(message, "error_code", None)
+    # A peer 1009 suppresses replay and account penalties for this socket.
+    # Only a lone unacknowledged dispatch can take the client payload error.
     payload_too_large_close = is_upstream_message_too_big_close_code(message.close_code)
+    payload_rejection_attributed = (
+        payload_too_large_close and len(reader_owned) == 1 and _websocket_unacknowledged_dispatch(reader_owned[0])
+    )
     if payload_too_large_close:
-        message_error_code = "payload_too_large"
         for state in reader_owned:
             if state.error_code_override == _facade()._SECURITY_WORK_AUTHORIZATION_REQUIRED_CODE:
                 # This fallback describes the previous attempt, before the
@@ -1339,7 +1363,7 @@ async def _process_upstream_websocket_transport_end(
     # already-sent response.create was accepted. Keep it account-neutral and
     # terminal: replay here could duplicate work, billing, or tool side effects.
     account_neutral = is_account_neutral_websocket_error_code(message_error_code)
-    if account_neutral:
+    if account_neutral or payload_too_large_close:
         if any(state.last_downstream_sequence_number is not None for state in reader_owned):
             replay_refusal_reasons.append("sequenced_downstream_frame")
     elif not payload_too_large_close:
@@ -1385,10 +1409,16 @@ async def _process_upstream_websocket_transport_end(
         account_id_value=account_id_value,
         pending_requests=reader_owned,
         pending_lock=anyio.Lock(),
-        error_code=message_error_code or "stream_incomplete",
+        error_code=(
+            "payload_too_large"
+            if payload_rejection_attributed
+            else "stream_incomplete"
+            if payload_too_large_close or message_error_code == UPSTREAM_WEBSOCKET_RECEIVE_LIMIT_CODE
+            else message_error_code or "stream_incomplete"
+        ),
         error_message=(
-            _UPSTREAM_WEBSOCKET_PAYLOAD_TOO_LARGE_MESSAGE
-            if payload_too_large_close
+            _upstream_websocket_payload_too_large_message()
+            if payload_rejection_attributed
             else _upstream_websocket_disconnect_message(message)
         ),
         api_key=api_key,
@@ -1463,7 +1493,6 @@ class _WebSocketMixin:
         synthesized_turn_state: str | None = None,
     ) -> "_WebSocketContinuityState":
         proxy = cast(_WebSocketServiceProtocol, self)
-        _ = proxy
         if not codex_session_affinity:
             return _WebSocketContinuityState()
         api_key_id = api_key.id if api_key is not None else None
@@ -1547,6 +1576,7 @@ class _WebSocketMixin:
         account_lease: AccountLease | None = None
         upstream_requires_security_work_authorized: bool | None = None
         upstream_turn_state: str | None = _sticky_key_from_turn_state_header(headers)
+        client_turn_state_header_present = _turn_state_header_present(headers)
         # Synthesized downstream state arrives through its explicit provenance
         # parameter rather than through ``headers``. Only a genuine client
         # header can therefore become initial upstream state.
@@ -1940,89 +1970,6 @@ class _WebSocketMixin:
                                             request_state.previous_response_owner_account_id,
                                         ),
                                     )
-                                if (
-                                    upstream is not None
-                                    and account is not None
-                                    # A reader that has already finished means the upstream is
-                                    # gone but the cleanup that nulls it runs further below, so
-                                    # without this the turn would take the reuse path (terminal
-                                    # error) when it should reconnect and take the connect path
-                                    # (503, which the client transparently falls back from).
-                                    and upstream_reader is not None
-                                    and not upstream_reader.done()
-                                    # Requests the HTTP route excludes from
-                                    # source routing (a terminal compaction
-                                    # trigger, ``input_file`` references)
-                                    # must stay on subscription accounts even
-                                    # when their model is also source-owned;
-                                    # the owner-routing below dispatches them
-                                    # to the pinned account instead of this
-                                    # guard failing the turn.
-                                    and not request_state.source_route_excluded
-                                    # A model source may emit the same canonical
-                                    # response-id shape as the subscription
-                                    # backend. Only recorded account ownership,
-                                    # resolved above, may bypass this guard.
-                                    and request_state.previous_response_owner_account_id is None
-                                    and await responses_model_is_source_owned(
-                                        request_state.model,
-                                        request_state.api_key or api_key,
-                                        # The raw client model, before enforcement
-                                        # normalized aliases: an alias-only source
-                                        # (``gpt-5-high``) is invisible in the
-                                        # normalized ``request_state.model``.
-                                        raw_model=request_state.raw_source_model,
-                                    )
-                                ):
-                                    # Socket reuse bypasses connect-time selection, so a later
-                                    # response.create that switches to a source-owned model
-                                    # would otherwise be forwarded to the subscription account
-                                    # already attached to the open upstream. Model sources are
-                                    # only reachable from the HTTP request path. Ownership
-                                    # includes disabled sources, which no subscription account
-                                    # can serve either; over HTTP those meet the 503
-                                    # ``model_source_disabled`` denial.
-                                    #
-                                    # Gated on an existing upstream on purpose: a first turn has
-                                    # no socket yet and must fall through to the connect guard,
-                                    # which fails with a service-level 503 so the client falls
-                                    # back to HTTP. Emitting a terminal error here would preempt
-                                    # that fallback and make source models unreachable.
-                                    source_model = request_state.raw_source_model or request_state.model
-                                    source_message = (
-                                        f"Model {source_model!r} is served by an "
-                                        "OpenAI-compatible model source, which is only reachable "
-                                        "over the HTTP transport; retry the request over HTTPS."
-                                    )
-                                    _facade().logger.info(
-                                        "Websocket model source requires http transport "
-                                        "request_id=%s model=%s raw_model=%s stage=response_create",
-                                        request_state.request_log_id or request_state.request_id,
-                                        request_state.model,
-                                        request_state.raw_source_model,
-                                    )
-                                    await proxy._release_websocket_request_state_reservation(request_state)
-                                    # The prepared request already owns a request-log row; without
-                                    # this the row is never finalized, so the same logical failure
-                                    # is only visible in request logs when it happens on the first
-                                    # turn (where the connect path writes it).
-                                    await proxy._write_websocket_connect_failure(
-                                        account_id=account.id,
-                                        api_key=request_state.api_key or api_key,
-                                        request_state=request_state,
-                                        error_code="model_source_requires_http_transport",
-                                        error_message=source_message,
-                                    )
-                                    await proxy._emit_websocket_terminal_error(
-                                        websocket,
-                                        client_send_lock=client_send_lock,
-                                        request_state=request_state,
-                                        error_code="model_source_requires_http_transport",
-                                        error_message=source_message,
-                                        error_type="invalid_request_error",
-                                        downstream_activity=downstream_activity,
-                                    )
-                                    continue
                             except ProxyResponseError as exc:
                                 error = _parse_openai_error(exc.payload)
                                 error_code = _normalize_error_code(
@@ -2189,6 +2136,7 @@ class _WebSocketMixin:
                             if turn_state is not None
                             else None
                         )
+                        request_state.turn_state_owner_account_id = turn_state_owner_account_id
                         previous_response_owner_account_id = request_state.previous_response_owner_account_id
                         if (
                             request_state.previous_response_id is not None
@@ -2207,6 +2155,110 @@ class _WebSocketMixin:
                             ("turn state", turn_state_owner_account_id),
                             ("previous response", previous_response_owner_account_id),
                         )
+                        # An echoed compatibility marker can outlive its alias
+                        # without carrying a previous-response ID. Only client
+                        # input qualifies; a fresh proxy placeholder is not a
+                        # continuation, and independent ownership stays binding.
+                        owner_miss_continuation = request_state.previous_response_id is not None or (
+                            client_turn_state_header is not None
+                            and turn_state == client_turn_state_header
+                            and _is_synthesized_turn_state(turn_state)
+                            and request_state.preferred_account_id is None
+                            and request_state.replay_required_account_id is None
+                            and not _facade()._websocket_request_text_is_account_neutral_fresh_replay(
+                                request_state.request_text
+                            )
+                        )
+                        if (
+                            owner_miss_continuation
+                            and previous_response_owner_account_id is None
+                            and turn_state_owner_account_id is None
+                            and not request_state.source_route_excluded
+                        ):
+                            await self._resolve_cached_websocket_source_ownership(
+                                request_state,
+                                model=request_state.model,
+                                api_key=request_state.api_key or api_key,
+                            )
+                        # A terminal compaction trigger is excluded from model
+                        # source routing, but its continuation is still safe to
+                        # enumerate when exactly one subscription candidate
+                        # remains. An input-file owner is different: the file
+                        # lives on one account, so a missing owner must stay
+                        # fail-closed. Keep this distinction explicit instead
+                        # of treating every HTTP source-route exclusion as a
+                        # hard account pin.
+                        owner_miss_requires_fail_closed = request_state.file_required_preferred_account or (
+                            client_turn_state_header_present
+                            and (turn_state is None or not _is_synthesized_turn_state(turn_state))
+                        )
+                        if (
+                            owner_miss_continuation
+                            and previous_response_owner_account_id is None
+                            and turn_state_owner_account_id is None
+                            and not owner_miss_requires_fail_closed
+                            and (
+                                request_state.source_route_excluded
+                                or request_state.source_model_ownership
+                                is ResponsesModelSourceOwnership.NOT_SOURCE_OWNED
+                            )
+                        ):
+                            # Preserve the compatibility fallback for a
+                            # subscription-model owner miss when exactly one
+                            # possible owner remains. Account-scoped API keys
+                            # narrow the count; unscoped keys count all visible
+                            # accounts. Routing eligibility is not ownership.
+                            # File ownership remains strict;
+                            # terminal compaction is deliberately allowed
+                            # through this cardinality check because it carries
+                            # no account pin.
+                            selection_api_key = request_state.api_key or api_key
+                            selection_account_ids: Collection[str] | None = None
+                            if selection_api_key is not None and selection_api_key.account_assignment_scope_enabled:
+                                selection_account_ids = selection_api_key.assigned_account_ids
+                            try:
+                                selection_candidates = await proxy._load_balancer.list_continuity_owner_candidates(
+                                    account_ids=selection_account_ids,
+                                )
+                            except Exception:
+                                logger.exception(
+                                    "Failed to list WebSocket owner-miss candidates request_id=%s",
+                                    request_state.request_log_id or request_state.request_id,
+                                )
+                                selection_candidates = ()
+                            owner_miss_requires_fail_closed = len(selection_candidates) != 1
+                            if not owner_miss_requires_fail_closed:
+                                # The sole-candidate fallback is only safe if
+                                # the existing socket is rebound to that same
+                                # candidate. Otherwise reuse would bypass the
+                                # refreshed API-key scope and dispatch the
+                                # continuation on an unrelated account.
+                                request_state.preferred_account_id = resolve_required_account_id(
+                                    ("existing bridge or file", request_state.preferred_account_id),
+                                    ("sole owner-miss candidate", selection_candidates[0].id),
+                                )
+                        if (
+                            owner_miss_continuation
+                            and previous_response_owner_account_id is None
+                            and turn_state_owner_account_id is None
+                            and owner_miss_requires_fail_closed
+                        ):
+                            message = PREVIOUS_RESPONSE_OWNER_UNAVAILABLE_MESSAGE
+                            _record_continuity_fail_closed(
+                                surface="websocket_connect",
+                                reason="owner_account_unavailable",
+                                previous_response_id=request_state.previous_response_id,
+                                session_id=request_state.session_id,
+                                upstream_error_code="owner_lookup_miss",
+                            )
+                            raise ProxyResponseError(
+                                502,
+                                openai_error(
+                                    PREVIOUS_RESPONSE_OWNER_UNAVAILABLE_CODE,
+                                    message,
+                                    error_type="server_error",
+                                ),
+                            )
                     except ProxyResponseError as exc:
                         error = _parse_openai_error(exc.payload)
                         error_code = _normalize_error_code(
@@ -2219,7 +2271,7 @@ class _WebSocketMixin:
                         await proxy._release_websocket_request_state_reservation(request_state)
                         await proxy._write_websocket_connect_failure(
                             account_id=None,
-                            api_key=api_key,
+                            api_key=request_state.api_key or api_key,
                             request_state=request_state,
                             error_code=error_code or "upstream_error",
                             error_message=error_message,
@@ -2238,6 +2290,90 @@ class _WebSocketMixin:
                         text_data = None
                         payload = None
                         continue
+
+                if (
+                    request_state is not None
+                    # Replays retain their existing connect/failover handling.
+                    and request_state.request_stage != "reattach"
+                    and upstream is not None
+                    and account is not None
+                    # A finished reader must reconnect through the 503 guard,
+                    # not produce a terminal socket-reuse error.
+                    and upstream_reader is not None
+                    and not upstream_reader.done()
+                    # Requests the HTTP route excludes from
+                    # source routing (a terminal compaction
+                    # trigger, ``input_file`` references)
+                    # must stay on subscription accounts even
+                    # when their model is also source-owned;
+                    # the owner-routing below dispatches them
+                    # to the pinned account instead of this
+                    # guard failing the turn.
+                    and not request_state.source_route_excluded
+                    # A model source may emit the same canonical
+                    # response-id shape as the subscription
+                    # backend. Only recorded account ownership,
+                    # resolved above, may bypass this guard.
+                    and request_state.previous_response_owner_account_id is None
+                    and request_state.turn_state_owner_account_id is None
+                    and (
+                        await self._resolve_cached_websocket_source_ownership(
+                            request_state,
+                            model=request_state.model,
+                            api_key=request_state.api_key or api_key,
+                        )
+                    )
+                    is ResponsesModelSourceOwnership.SOURCE_OWNED
+                ):
+                    # Socket reuse bypasses connect-time selection, so a later
+                    # response.create that switches to a source-owned model
+                    # would otherwise be forwarded to the subscription account
+                    # already attached to the open upstream. Model sources are
+                    # only reachable from the HTTP request path. Ownership
+                    # includes disabled sources, which no subscription account
+                    # can serve either; over HTTP those meet the 503
+                    # ``model_source_disabled`` denial.
+                    #
+                    # Gated on an existing upstream on purpose: a first turn has
+                    # no socket yet and must fall through to the connect guard,
+                    # which fails with a service-level 503 so the client falls
+                    # back to HTTP. Emitting a terminal error here would preempt
+                    # that fallback and make source models unreachable.
+                    source_model = request_state.raw_source_model or request_state.model
+                    source_message = (
+                        f"Model {source_model!r} is served by an "
+                        "OpenAI-compatible model source, which is only reachable "
+                        "over the HTTP transport; retry the request over HTTPS."
+                    )
+                    _facade().logger.info(
+                        "Websocket model source requires http transport "
+                        "request_id=%s model=%s raw_model=%s stage=response_create",
+                        request_state.request_log_id or request_state.request_id,
+                        request_state.model,
+                        request_state.raw_source_model,
+                    )
+                    await proxy._release_websocket_request_state_reservation(request_state)
+                    # The prepared request already owns a request-log row; without
+                    # this the row is never finalized, so the same logical failure
+                    # is only visible in request logs when it happens on the first
+                    # turn (where the connect path writes it).
+                    await proxy._write_websocket_connect_failure(
+                        account_id=account.id,
+                        api_key=request_state.api_key or api_key,
+                        request_state=request_state,
+                        error_code="model_source_requires_http_transport",
+                        error_message=source_message,
+                    )
+                    await proxy._emit_websocket_terminal_error(
+                        websocket,
+                        client_send_lock=client_send_lock,
+                        request_state=request_state,
+                        error_code="model_source_requires_http_transport",
+                        error_message=source_message,
+                        error_type="invalid_request_error",
+                        downstream_activity=downstream_activity,
+                    )
+                    continue
 
                 if request_state is not None and await _websocket_full_resend_conflicts_with_visible_pending(
                     request_state,
@@ -2288,7 +2424,7 @@ class _WebSocketMixin:
                             client_send_lock=client_send_lock,
                             request_state=request_state,
                             account=account,
-                            api_key=api_key,
+                            api_key=request_state.api_key or api_key,
                             response_create_gate=response_create_gate,
                             downstream_activity=downstream_activity,
                             error_code="stream_incomplete",
@@ -2340,7 +2476,7 @@ class _WebSocketMixin:
                             await proxy._release_websocket_request_state_reservation(request_state)
                             await proxy._write_websocket_connect_failure(
                                 account_id=account.id,
-                                api_key=api_key,
+                                api_key=request_state.api_key or api_key,
                                 request_state=request_state,
                                 error_code=error_code or "upstream_error",
                                 error_message=error_message,
@@ -2370,7 +2506,7 @@ class _WebSocketMixin:
                             )
                             await proxy._write_websocket_connect_failure(
                                 account_id=account.id,
-                                api_key=api_key,
+                                api_key=request_state.api_key or api_key,
                                 request_state=request_state,
                                 error_code=CAPABILITY_ROUTING_UNAVAILABLE_CODE,
                                 error_message=CAPABILITY_ROUTING_UNAVAILABLE_MESSAGE,
@@ -2406,7 +2542,7 @@ class _WebSocketMixin:
                                 client_send_lock=client_send_lock,
                                 request_state=request_state,
                                 account=account,
-                                api_key=api_key,
+                                api_key=request_state.api_key or api_key,
                                 response_create_gate=response_create_gate,
                                 downstream_activity=downstream_activity,
                             )
@@ -2542,7 +2678,7 @@ class _WebSocketMixin:
                         await proxy._release_websocket_request_state_reservation(response_create_request_state)
                         await proxy._write_websocket_connect_failure(
                             account_id=account.id if account else None,
-                            api_key=api_key,
+                            api_key=response_create_request_state.api_key or api_key,
                             request_state=response_create_request_state,
                             error_code=error_code or "upstream_error",
                             error_message=error_message,
@@ -2612,7 +2748,7 @@ class _WebSocketMixin:
                                 client_send_lock=client_send_lock,
                                 request_state=request_state,
                                 account=account,
-                                api_key=api_key,
+                                api_key=request_state.api_key or api_key,
                                 response_create_gate=response_create_gate,
                                 downstream_activity=downstream_activity,
                             )
@@ -2692,7 +2828,7 @@ class _WebSocketMixin:
                         routing_strategy=routing_strategy,
                         model=request_state.model,
                         request_state=request_state,
-                        api_key=api_key,
+                        api_key=request_state.api_key or api_key,
                         client_send_lock=client_send_lock,
                         websocket=websocket,
                     )
@@ -3000,6 +3136,24 @@ class _WebSocketMixin:
                     if not await quiesce_current_upstream_reader_after_send_failure():
                         break
                     reader_replay = take_reader_replay_request_state()
+                    peer_size_close = is_upstream_message_too_big_close_code(exc.close_code)
+                    error_code = exc.error_code
+                    error_message = str(exc)
+                    if peer_size_close and reader_replay is None and request_state is not None:
+                        async with pending_lock:
+                            if (
+                                len(pending_requests) == 1
+                                and pending_requests[0] is request_state
+                                and _websocket_unacknowledged_dispatch(request_state)
+                            ):
+                                error_code = "payload_too_large"
+                                error_message = _upstream_websocket_payload_too_large_message()
+                                if (
+                                    request_state.error_code_override
+                                    == _facade()._SECURITY_WORK_AUTHORIZATION_REQUIRED_CODE
+                                ):
+                                    _clear_websocket_request_error_overrides(request_state)
+                    account_neutral = peer_size_close or is_account_neutral_websocket_error_code(exc.error_code)
                     if reader_replay is not None:
                         # Publish ownership outside upstream_control before the
                         # first finalization await. Scope cancellation can then
@@ -3012,14 +3166,14 @@ class _WebSocketMixin:
                                 account_id_value=account.id if account else None,
                                 pending_requests=deque([owned_request_state]),
                                 pending_lock=anyio.Lock(),
-                                error_code=exc.error_code,
-                                error_message=str(exc),
+                                error_code=error_code,
+                                error_message=error_message,
                                 api_key=api_key,
                                 websocket=websocket,
                                 client_send_lock=client_send_lock,
                                 response_create_gate=response_create_gate,
                                 downstream_activity=downstream_activity,
-                                penalize_account=not is_account_neutral_websocket_error_code(exc.error_code),
+                                penalize_account=not account_neutral,
                             ),
                             name="proxy-websocket-finalization-transport-send-failure",
                         )
@@ -3036,14 +3190,14 @@ class _WebSocketMixin:
                         account_id_value=account.id if account else None,
                         pending_requests=pending_requests,
                         pending_lock=pending_lock,
-                        error_code=exc.error_code,
-                        error_message=str(exc),
+                        error_code=error_code,
+                        error_message=error_message,
                         api_key=api_key,
                         websocket=websocket,
                         client_send_lock=client_send_lock,
                         response_create_gate=response_create_gate,
                         downstream_activity=downstream_activity,
-                        penalize_account=not is_account_neutral_websocket_error_code(exc.error_code),
+                        penalize_account=not account_neutral,
                         suppress_sequenced_downstream_errors=sequenced_downstream_replay_refused,
                     )
                     if sequenced_downstream_replay_refused:
@@ -3411,25 +3565,37 @@ class _WebSocketMixin:
         previous_response_trimmed_input_fingerprint: str | None = None
         client_full_resend_payload: ResponsesRequest | None = None
         client_full_resend_input_items: list[JsonValue] | None = None
+        previous_response_input_items: list[JsonValue] | None = None
         client_full_resend_retry_safe = False
         client_previous_response_id = responses_payload.previous_response_id
         if responses_payload.previous_response_id is not None and isinstance(responses_payload.input, list):
             previous_response_input_items = cast(list[JsonValue], responses_payload.input)
-            client_full_resend_input_items = previous_response_input_items
+            client_full_resend_input_items = _sanitize_websocket_previous_response_input_items(
+                previous_response_input_items
+            )
             client_full_resend_retry_safe = _websocket_client_previous_response_full_resend_is_retry_safe(
                 previous_response_id=responses_payload.previous_response_id,
                 input_value=responses_payload.input,
                 continuity_state=continuity_state,
             )
             trimmed_input_items = _trim_websocket_previous_response_input_items(previous_response_input_items)
-            if len(trimmed_input_items) != len(previous_response_input_items):
+            if trimmed_input_items != previous_response_input_items:
                 previous_response_trimmed_input_count = len(previous_response_input_items)
                 previous_response_trimmed_input_fingerprint = _facade()._fingerprint_input_items(
                     previous_response_input_items
                 )
                 responses_payload = responses_payload.model_copy(update={"input": trimmed_input_items})
         full_resend_client_metadata = client_metadata
-        if client_full_resend_retry_safe and client_full_resend_input_items is not None:
+        if (
+            client_full_resend_retry_safe
+            and client_full_resend_input_items is not None
+            and previous_response_input_items is not None
+        ):
+            if previous_response_trimmed_input_fingerprint is None:
+                previous_response_trimmed_input_count = len(previous_response_input_items)
+                previous_response_trimmed_input_fingerprint = _facade()._fingerprint_input_items(
+                    previous_response_input_items
+                )
             if trusted_incremental_responses_lite and client_metadata is not None:
                 # The transparent fresh replay clears ``previous_response_id``
                 # and this input carries no ``additional_tools`` prefix, so the
@@ -3479,7 +3645,9 @@ class _WebSocketMixin:
             original_input_items = cast(list[JsonValue], responses_payload.input)
             original_input_item_count = len(original_input_items)
             original_input_fingerprint = _facade()._fingerprint_input_items(original_input_items)
-            original_full_resend_payload = responses_payload
+            original_full_resend_payload = responses_payload.model_copy(
+                update={"input": _sanitize_websocket_previous_response_input_items(original_input_items)}
+            )
             responses_payload = responses_payload.model_copy(
                 update={
                     "previous_response_id": session_anchor.previous_response_id,
@@ -3595,6 +3763,11 @@ class _WebSocketMixin:
                     cast(list[JsonValue], original_full_resend_input)
                 )
             )
+            request_state.fresh_upstream_request_preserves_client_history = (
+                request_state.fresh_upstream_request_is_retry_safe
+                and original_input_item_count is not None
+                and original_input_fingerprint is not None
+            )
             if not request_state.fresh_upstream_request_is_retry_safe:
                 request_state.fresh_upstream_request_text = None
             request_state.fresh_upstream_request_responses_lite_model = (
@@ -3612,16 +3785,22 @@ class _WebSocketMixin:
         if previous_response_trimmed_input_count is not None:
             request_state.input_item_count = previous_response_trimmed_input_count
             request_state.input_full_fingerprint = previous_response_trimmed_input_fingerprint
-            _facade().logger.info(
-                "websocket_previous_response_input_trimmed request_id=%s original_items=%s trimmed_to=%s "
-                "previous_response_id=%s",
-                request_state.request_id,
-                previous_response_trimmed_input_count,
+            trimmed_to = (
                 len(cast(list[JsonValue], responses_payload.input))
                 if isinstance(responses_payload.input, list)
-                else None,
-                responses_payload.previous_response_id,
+                else None
             )
+            if trimmed_to != previous_response_trimmed_input_count:
+                # Stripping replayed tool-search ids keeps the item count; only a
+                # real prefix trim is worth an operator-visible log line.
+                _facade().logger.info(
+                    "websocket_previous_response_input_trimmed request_id=%s original_items=%s trimmed_to=%s "
+                    "previous_response_id=%s",
+                    request_state.request_id,
+                    previous_response_trimmed_input_count,
+                    trimmed_to,
+                    responses_payload.previous_response_id,
+                )
         if client_full_resend_payload is not None and not request_state.proxy_injected_previous_response_id:
             request_state.fresh_upstream_request_text = _facade()._response_create_text_with_size_guard(
                 client_full_resend_payload,
@@ -3631,6 +3810,11 @@ class _WebSocketMixin:
                 transport=_REQUEST_TRANSPORT_WEBSOCKET,
             )
             request_state.fresh_upstream_request_is_retry_safe = request_state.fresh_upstream_request_text is not None
+            request_state.fresh_upstream_request_preserves_client_history = (
+                request_state.fresh_upstream_request_is_retry_safe
+                and request_state.input_item_count > 0
+                and request_state.input_full_fingerprint is not None
+            )
             # A marker-only trusted incremental frame yields a fresh body with
             # the reserved marker stripped, so the replay must not be treated
             # as a Lite request when it is accepted upstream.
@@ -3657,7 +3841,7 @@ class _WebSocketMixin:
             openai_cache_affinity=openai_cache_affinity,
             openai_cache_affinity_max_age_seconds=openai_cache_affinity_max_age_seconds,
             sticky_threads_enabled=sticky_threads_enabled,
-            api_key=api_key,
+            api_key=refreshed_api_key,
             synthesized_turn_state=synthesized_turn_state,
         )
         affinity_observation = AffinityObservation.from_policy(
@@ -3748,6 +3932,22 @@ class _WebSocketMixin:
             return None, selection.error_code, selection.error_message
         return selected_account, None, None
 
+    async def _resolve_cached_websocket_source_ownership(
+        self,
+        request_state: _WebSocketRequestState,
+        *,
+        model: str | None,
+        api_key: ApiKeyData | None,
+    ) -> ResponsesModelSourceOwnership:
+        """Resolve model-source ownership once for one ``response.create``."""
+        if request_state.source_model_ownership is None:
+            request_state.source_model_ownership = await resolve_responses_model_source_ownership(
+                model,
+                api_key,
+                raw_model=request_state.raw_source_model,
+            )
+        return request_state.source_model_ownership
+
     async def _connect_proxy_websocket(
         self,
         headers: dict[str, str],
@@ -3768,6 +3968,11 @@ class _WebSocketMixin:
     ) -> tuple[Account | None, UpstreamWebSocket | None]:
         proxy = cast(_WebSocketServiceProtocol, self)
         _ = proxy
+        # ``request_state.api_key`` is refreshed for every response.create on a
+        # long-lived socket.  Keep all connect-time selection and failure
+        # accounting on that per-request policy rather than the handshake key,
+        # whose assignment scope may now be stale.
+        api_key = request_state.api_key or api_key
 
         async def _record_or_defer_confirmed_route_backoff(account: Account) -> None:
             if request_state.api_key_reservation is not None:
@@ -3817,21 +4022,22 @@ class _WebSocketMixin:
         # refresh mid-session cannot make this disagree with the equivalent
         # check on the prepared-request path.
         #
-        # Structural HTTP exclusions and a recorded previous-response account
-        # owner skip the guard. Response-id syntax is provider-opaque, so a
+        # Structural HTTP exclusions and recorded previous-response or turn-state
+        # owners skip the guard. Response-id syntax is provider-opaque, so a
         # configured source with no recorded subscription owner still falls
         # back to the HTTP source path.
         if (
             not request_state.source_route_excluded
             and request_state.previous_response_owner_account_id is None
-            and await responses_model_is_source_owned(
-                model,
-                request_state.api_key or api_key,
-                # ``model`` is the session loop's post-enforcement
-                # ``request_state.model``; the raw client alias captured at
-                # preparation is what an alias-only source is registered under.
-                raw_model=request_state.raw_source_model,
+            and request_state.turn_state_owner_account_id is None
+            and (
+                await self._resolve_cached_websocket_source_ownership(
+                    request_state,
+                    model=model,
+                    api_key=request_state.api_key or api_key,
+                )
             )
+            is ResponsesModelSourceOwnership.SOURCE_OWNED
         ):
             source_model = request_state.raw_source_model or model
             message = (
@@ -3878,16 +4084,7 @@ class _WebSocketMixin:
                 or forced_refresh_account_id
                 or request_state.preferred_account_id
             )
-            turn_state_owner_required = (
-                request_state.affinity_policy.codex_session_source == "turn_state"
-                and request_state.preferred_account_id is not None
-            )
-            require_preferred_account = (
-                (request_state.previous_response_id is not None and request_state.preferred_account_id is not None)
-                or request_state.replay_required_account_id is not None
-                or request_state.file_required_preferred_account
-                or turn_state_owner_required
-            )
+            require_preferred_account = _websocket_request_requires_preferred_account(request_state)
             try:
                 account = await proxy._select_websocket_connect_account(
                     deadline,
@@ -3934,6 +4131,10 @@ class _WebSocketMixin:
                 if last_failover_exc is not None and not require_preferred_account:
                     break
                 return None, None
+            # Selection can bind a non-neutral fresh body to this account.
+            require_preferred_account = _websocket_request_requires_preferred_account(request_state)
+            if request_state.completed_forced_refresh_account_id != account.id:
+                request_state.completed_forced_refresh_account_id = None
             if forced_refresh_account_id is not None and account.id != forced_refresh_account_id:
                 request_state.force_refresh_account_id = None
                 if request_state.preferred_account_id == forced_refresh_account_id:
@@ -3944,7 +4145,7 @@ class _WebSocketMixin:
                 and account.id != request_state.precreated_replay_account_id
             )
             if selected_account_model_replacement:
-                # Preserve the rejected account's 400 only when selection
+                # Preserve the rejected account's original envelope only when selection
                 # cannot find a replacement. Once this replacement attempt
                 # starts, a connection/open failure belongs to the replacement.
                 _clear_websocket_precreated_replay_fallback(request_state)
@@ -4242,13 +4443,13 @@ class _WebSocketMixin:
             and account.id != preferred_account_id
         ):
             await proxy._load_balancer.release_account_lease(selection.lease)
-            message = "Previous response owner account is unavailable; retry later."
+            message = PREVIOUS_RESPONSE_OWNER_UNAVAILABLE_MESSAGE
             _record_continuity_fail_closed(
                 surface="websocket_connect",
                 reason="owner_account_unavailable",
                 previous_response_id=request_state.previous_response_id,
                 session_id=request_state.session_id,
-                upstream_error_code="previous_response_owner_unavailable",
+                upstream_error_code=PREVIOUS_RESPONSE_OWNER_UNAVAILABLE_CODE,
             )
             await proxy._emit_websocket_connect_failure(
                 websocket,
@@ -4258,11 +4459,11 @@ class _WebSocketMixin:
                 request_state=request_state,
                 status_code=502,
                 payload=openai_error(
-                    "previous_response_owner_unavailable",
+                    PREVIOUS_RESPONSE_OWNER_UNAVAILABLE_CODE,
                     message,
                     error_type="server_error",
                 ),
-                error_code="previous_response_owner_unavailable",
+                error_code=PREVIOUS_RESPONSE_OWNER_UNAVAILABLE_CODE,
                 error_message=message,
                 downstream_activity=downstream_activity,
             )
@@ -4270,14 +4471,22 @@ class _WebSocketMixin:
         if account:
             request_state.websocket_stream_lease = selection.lease
             return account
+        security_retry_pool_exhausted = bool(
+            require_security_work_authorized
+            and not require_preferred_account
+            and request_state.error_code_override == _facade()._SECURITY_WORK_AUTHORIZATION_REQUIRED_CODE
+            and selection.error_code == SECURITY_WORK_AUTHORIZED_ACCOUNTS_EXHAUSTED
+        )
         durable_capability_pool_missing = bool(
             require_security_work_authorized
             and request_state.durable_capability_lineage_required
             and not require_preferred_account
             and not _facade()._is_local_account_cap_code(selection.error_code)
+            and selection.error_code != SECURITY_WORK_AUTHORIZED_ACCOUNTS_EXHAUSTED
         )
         if (
             defer_no_account_error
+            and not security_retry_pool_exhausted
             and not durable_capability_pool_missing
             and not _facade()._is_local_account_cap_code(selection.error_code)
         ):
@@ -4295,8 +4504,9 @@ class _WebSocketMixin:
             return None
         error_code = selection.error_code or "no_accounts"
         error_message = selection.error_message or "No active accounts available"
-        if durable_capability_pool_missing or (
-            require_security_work_authorized and error_code == _facade()._NO_SECURITY_WORK_AUTHORIZED_ACCOUNTS_CODE
+        if security_retry_pool_exhausted or (
+            durable_capability_pool_missing
+            or (require_security_work_authorized and error_code == _facade()._NO_SECURITY_WORK_AUTHORIZED_ACCOUNTS_CODE)
         ):
             await proxy._emit_websocket_security_work_missing_pool(
                 websocket,
@@ -4306,7 +4516,9 @@ class _WebSocketMixin:
                 request_state=request_state,
                 downstream_activity=downstream_activity,
             )
-            return None
+            # Selection already sent the terminal error. Do not also emit the
+            # last connection failure from the caller's failover loop.
+            raise _WebSocketConnectFailureEmitted
         if require_preferred_account and preferred_account_id is not None:
             if _facade()._is_local_account_cap_code(error_code):
                 status_code, error_payload = selection_failure_response(selection)
@@ -4323,7 +4535,7 @@ class _WebSocketMixin:
                     downstream_activity=downstream_activity,
                 )
                 return None
-            message = "Previous response owner account is unavailable; retry later."
+            message = PREVIOUS_RESPONSE_OWNER_UNAVAILABLE_MESSAGE
             _record_continuity_fail_closed(
                 surface="websocket_connect",
                 reason="owner_account_unavailable",
@@ -4339,11 +4551,11 @@ class _WebSocketMixin:
                 request_state=request_state,
                 status_code=502,
                 payload=openai_error(
-                    "previous_response_owner_unavailable",
+                    PREVIOUS_RESPONSE_OWNER_UNAVAILABLE_CODE,
                     message,
                     error_type="server_error",
                 ),
-                error_code="previous_response_owner_unavailable",
+                error_code=PREVIOUS_RESPONSE_OWNER_UNAVAILABLE_CODE,
                 error_message=message,
                 downstream_activity=downstream_activity,
             )
@@ -4520,6 +4732,7 @@ class _WebSocketMixin:
             )
             if force_refresh and request_state.force_refresh_account_id == account.id:
                 request_state.force_refresh_account_id = None
+                request_state.completed_forced_refresh_account_id = account.id
 
             remaining_budget = proxy._remaining_budget_seconds(deadline)
             if remaining_budget <= 0:
@@ -4869,6 +5082,12 @@ class _WebSocketMixin:
                 failure_class=failure_class,
                 downstream_visible=False,
                 candidates_remaining=candidates_remaining,
+                # A required continuity or file owner cannot be excluded for a
+                # different account after rejecting the model: ``failover_next``
+                # would only re-select into the owner requirement and replace
+                # the owner's own envelope (a 404 ``model_not_found`` included)
+                # with owner unavailability. Capacity failures keep their
+                # existing owner-unavailable translation.
                 owner_bound=require_preferred_account or request_state.replay_required_account_id is not None,
             )
         else:
@@ -4911,6 +5130,7 @@ class _WebSocketMixin:
         *,
         timeout_seconds: float,
         request_state: "_WebSocketRequestState | None" = None,
+        max_message_bytes: int | None = None,
     ) -> UpstreamWebSocket:
         proxy = cast(_WebSocketServiceProtocol, self)
         clock = clock_for(proxy)
@@ -4928,11 +5148,13 @@ class _WebSocketMixin:
             connect_progress = _WebSocketConnectProgress()
             try:
                 with scheduler_for(proxy).fail_after(remaining_seconds):
-                    upstream = await proxy._open_upstream_websocket(
+                    upstream = await _supported_kwargs_call(
+                        proxy._open_upstream_websocket,
                         account,
                         headers,
                         request_state=request_state,
                         connect_progress=connect_progress,
+                        optional_kwargs={"max_message_bytes": max_message_bytes},
                     )
                 recovery.log_recovered()
                 return upstream
@@ -4987,6 +5209,7 @@ class _WebSocketMixin:
         *,
         request_state: "_WebSocketRequestState | None" = None,
         connect_progress: _WebSocketConnectProgress | None = None,
+        max_message_bytes: int | None = None,
     ) -> UpstreamWebSocket:
         proxy = cast(_WebSocketServiceProtocol, self)
         _ = proxy
@@ -5030,6 +5253,7 @@ class _WebSocketMixin:
                         if request_state is not None and request_state.model is not None
                         else None
                     ),
+                    "max_message_bytes": max_message_bytes,
                 },
             )
             if request_state is not None:
@@ -6074,6 +6298,7 @@ class _WebSocketMixin:
             event_type=event_type,
             payload=payload,
             has_other_pending_requests=has_other_pending_requests,
+            current_account_id=account.id,
         )
         auth_error_code = _websocket_precreated_auth_error_code(
             request_state,
@@ -6119,6 +6344,7 @@ class _WebSocketMixin:
                 event_type=event_type,
                 payload=payload,
                 has_other_pending_requests=has_other_pending_requests,
+                current_account_id=account.id,
             )
         # An accepted lifecycle is classified only by the output-free capacity
         # rule and never takes the pre-created anchored branches below: its
@@ -6188,10 +6414,22 @@ class _WebSocketMixin:
                 # it, so the fresh body is re-sent to the same account on a
                 # fresh socket instead of excluding the account it must use.
                 request_state.request_text = safe_request_text
-        if retry_error_code == _ACCOUNT_MODEL_UNSUPPORTED_ERROR_CODE:
+        if retry_error_code in _WEBSOCKET_MODEL_REJECTION_REPLAY_CODES:
             retry_text = None
-            if not request_state.file_required_preferred_account:
+            if not request_state.file_required_preferred_account and (
+                retry_error_code != "model_not_found" or current_resilience_toggles().deterministic_failover_enabled
+            ):
                 retry_text = _prepare_websocket_request_state_for_account_switch(request_state)
+            if retry_text is not None and not _websocket_accepted_replay_can_switch_account(request_state):
+                # Decide ownership only after the body prep: a proxy-injected
+                # anchor is released together with the pin it created, so a
+                # continuation turn whose retained full resend is
+                # account-neutral may still move. The owner left standing here
+                # is one the connect hard-requires (turn state), and re-sending
+                # the same model to the same owner can only be rejected again:
+                # surface the original envelope instead of excluding the owner
+                # and failing the reconnect closed as owner-unavailable.
+                retry_text = None
             if retry_text is not None:
                 request_state.precreated_replay_reason = _ACCOUNT_MODEL_UNSUPPORTED_ERROR_CODE
                 request_state.precreated_replay_account_id = account.id
@@ -6218,6 +6456,7 @@ class _WebSocketMixin:
                 )
                 request_state.request_text = retry_text
                 request_state.replay_count += 1
+                request_state.model_rejection_replay_count += 1
                 request_state.awaiting_response_created = True
                 request_state.response_id = None
                 request_state.response_event_count = 0
@@ -6620,6 +6859,7 @@ class _WebSocketMixin:
     ) -> None:
         proxy = cast(_WebSocketServiceProtocol, self)
         _ = proxy
+        effective_api_key = request_state.api_key or api_key
         status = "success"
         error_code = None
         error_message = None
@@ -6760,7 +7000,7 @@ class _WebSocketMixin:
             upstream_control.retire_after_drain = True
         lifecycle = request_state.deferred_account_backoff_lifecycle
         settlement_committed = await proxy._settle_stream_api_key_usage(
-            api_key,
+            effective_api_key,
             request_state.api_key_reservation,
             settlement,
             response_id,
@@ -6812,7 +7052,7 @@ class _WebSocketMixin:
                 await proxy._write_request_log(
                     affinity_observation=request_state.affinity_observation,
                     account_id=account_id_value,
-                    api_key=api_key,
+                    api_key=effective_api_key,
                     request_id=request_log_response_id,
                     archive_request_id=request_state.archive_request_id,
                     model=request_state.model or "",
@@ -6957,7 +7197,7 @@ class _WebSocketMixin:
             for remembered_response_id in _websocket_continuity_response_ids(request_state, response_id):
                 proxy._remember_websocket_previous_response_owner(
                     previous_response_id=remembered_response_id,
-                    api_key_id=api_key.id if api_key is not None else None,
+                    api_key_id=effective_api_key.id if effective_api_key is not None else None,
                     account_id=account_id_value,
                     session_id=request_state.session_id,
                 )
@@ -7279,6 +7519,13 @@ class _WebSocketMixin:
                 error_param=request_error_param,
             )
             if request_error_code == "payload_too_large":
+                # A terminal ``payload_too_large`` (the pre-send budget gates
+                # or an upstream close 1009 classification) is a client
+                # error, not a server failure: surface it as HTTP 400 with
+                # the OpenAI invalid-request shape when the response is
+                # still uncommitted, and as that same envelope inside the
+                # SSE ``response.failed`` event when events already
+                # streamed. Explicit request-state overrides win.
                 if request_state.error_http_status_override is None:
                     request_state.error_http_status_override = 400
                 if request_state.error_type_override is None:

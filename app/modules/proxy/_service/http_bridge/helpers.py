@@ -10,6 +10,7 @@ import logging
 import math
 import sys
 import time
+import weakref
 from collections.abc import Awaitable, Callable, Coroutine, Iterable, Sequence
 from dataclasses import dataclass, replace
 from hashlib import sha256
@@ -152,6 +153,7 @@ from app.modules.proxy._service.support import (
     _WEBSOCKET_FULL_REPLAY_WAIT_POLL_SECONDS,  # noqa: F401
     _call_with_supported_optional_kwargs,
     _disarm_pending_response_create_attempts,
+    _http_bridge_operation_owner_epoch,
     _http_bridge_session_supports_service_tier,
     _HTTPBridgeResponseCreateAttempt,
     _HTTPBridgeRetryCircuitAttemptSelection,
@@ -2122,6 +2124,95 @@ def _http_bridge_capacity_after_planned_closes(
     return _http_bridge_capacity_generation_count(service) - len(sessions_to_close_before_create)
 
 
+def _is_http_bridge_session_lru_evictable_locked(
+    service: Any,
+    candidate_key: "_HTTPBridgeSessionKey",
+    candidate_session: "_HTTPBridgeSession",
+    *,
+    model_transition_parent_key: "_HTTPBridgeSessionKey | None",
+) -> bool:
+    if candidate_key == model_transition_parent_key:
+        return False
+    if getattr(candidate_session, "unanchored_reservation_id", None) is not None:
+        return False
+    pending_count = service._http_bridge_pending_count_nowait(
+        candidate_session,
+        context="capacity_evict_scan",
+    )
+    return pending_count is not None and not pending_count
+
+
+def _has_http_bridge_replacement_capacity_locked(
+    service: Any,
+    *,
+    max_sessions: int,
+    model_transition_parent_key: "_HTTPBridgeSessionKey | None" = None,
+) -> bool:
+    if max_sessions <= 0:
+        return False
+    evictable_count = sum(
+        1
+        for candidate_key, candidate_session in service._http_bridge_sessions.items()
+        if _is_http_bridge_session_lru_evictable_locked(
+            service,
+            candidate_key,
+            candidate_session,
+            model_transition_parent_key=model_transition_parent_key,
+        )
+    )
+    return _http_bridge_capacity_generation_count(service) - evictable_count < max_sessions
+
+
+async def _await_http_bridge_replacement_handoffs(
+    session: "_HTTPBridgeSession | None",
+    *,
+    timeout: float | None = None,
+    scheduler: Scheduler = REAL_SCHEDULER,
+) -> None:
+    if session is None:
+        return
+    if timeout is not None and timeout <= 0.0:
+        return
+
+    async def _wait_all() -> None:
+        session_id = getattr(session, "durable_session_id", None)
+        while True:
+            pending_events: list[asyncio.Event] = []
+            seen_events: set[int] = set()
+
+            def _collect(events: Any) -> None:
+                if not events:
+                    return
+                for ev in list(events):
+                    if not ev.is_set() and id(ev) not in seen_events:
+                        seen_events.add(id(ev))
+                        pending_events.append(ev)
+
+            seen_sessions: set[int] = set()
+            curr: Any = session
+            while curr is not None and id(curr) not in seen_sessions:
+                seen_sessions.add(id(curr))
+                curr_sid = getattr(curr, "durable_session_id", None)
+                if session_id is not None and curr_sid is not None and curr_sid != session_id:
+                    break
+                _collect(getattr(curr, "pending_replacement_handoff_events", None))
+                lineage = getattr(curr, "durable_operation_lineage", None)
+                if lineage is not None and (session_id is None or getattr(lineage, "session_id", None) == session_id):
+                    _collect(getattr(lineage, "pending_handoff_events", None))
+                curr = getattr(curr, "durable_operation_successor", None)
+            if not pending_events:
+                return
+            await asyncio.gather(*(event.wait() for event in pending_events))
+
+    if timeout is None:
+        await _wait_all()
+        return
+    try:
+        await scheduler.wait_for(_wait_all(), timeout=timeout)
+    except TimeoutError:
+        return
+
+
 def _plan_http_bridge_lru_capacity_closes(
     service: Any,
     *,
@@ -2135,15 +2226,12 @@ def _plan_http_bridge_lru_capacity_closes(
     ):
         evictable_sessions: list[tuple[_HTTPBridgeSessionKey, _HTTPBridgeSession]] = []
         for candidate_key, candidate_session in service._http_bridge_sessions.items():
-            if candidate_key == model_transition_parent_key:
-                continue
-            if getattr(candidate_session, "unanchored_reservation_id", None) is not None:
-                continue
-            pending_count = service._http_bridge_pending_count_nowait(
+            if not _is_http_bridge_session_lru_evictable_locked(
+                service,
+                candidate_key,
                 candidate_session,
-                context="capacity_evict_scan",
-            )
-            if pending_count is None or pending_count:
+                model_transition_parent_key=model_transition_parent_key,
+            ):
                 continue
             evictable_sessions.append((candidate_key, candidate_session))
         if not evictable_sessions:
@@ -3094,6 +3182,57 @@ async def _close_http_bridge_session_resources(
             api_key=None,
             response_create_gate=response_create_gate,
         )
+    successor = session.durable_operation_successor
+    promoted_epoch = _http_bridge_operation_owner_epoch(session)
+    if isinstance(promoted_epoch, int) and (
+        session.durable_operation_promoted_epoch is None or promoted_epoch > session.durable_operation_promoted_epoch
+    ):
+        session.durable_operation_promoted_epoch = promoted_epoch
+    durable_session_id = getattr(session, "durable_session_id", None)
+    lineage = getattr(session, "durable_operation_lineage", None)
+    if (
+        lineage is not None
+        and durable_session_id is not None
+        and getattr(lineage, "session_id", None) == durable_session_id
+        and isinstance(promoted_epoch, int)
+        and promoted_epoch > getattr(lineage, "promoted_epoch", 0)
+    ):
+        lineage.promoted_epoch = promoted_epoch
+    predecessor_ref = session.durable_operation_predecessor_ref
+    predecessor = predecessor_ref() if predecessor_ref is not None else None
+    if predecessor is not None and predecessor.durable_operation_successor is session:
+        if successor is not None and not successor.closed:
+            predecessor.durable_operation_successor = successor
+            successor.durable_operation_predecessor_ref = weakref.ref(predecessor)
+        else:
+            predecessor.durable_operation_successor = None
+        if isinstance(promoted_epoch, int) and (
+            predecessor.durable_operation_promoted_epoch is None
+            or promoted_epoch > predecessor.durable_operation_promoted_epoch
+        ):
+            predecessor.durable_operation_promoted_epoch = promoted_epoch
+    elif successor is not None and not successor.closed:
+        successor.durable_operation_predecessor_ref = None
+    session.durable_operation_predecessor_ref = None
+    session.durable_operation_successor = None
+    if durable_session_id is not None and isinstance(promoted_epoch, int):
+        has_live_sibling = any(
+            other is not session and getattr(other, "durable_session_id", None) == durable_session_id
+            for collection in (
+                getattr(service, "_http_bridge_sessions", None) or {},
+                getattr(service, "_http_bridge_detached_sessions", None) or (),
+            )
+            for other in (collection.values() if isinstance(collection, Mapping) else collection)
+        )
+        if not has_live_sibling:
+            batcher = getattr(service, "_http_bridge_operation_event_batcher", None)
+            forget = getattr(batcher, "forget_session_owner_epoch", None)
+            if callable(forget):
+                await forget(
+                    session_id=durable_session_id,
+                    instance_id=_service_get_settings().http_responses_session_bridge_instance_id,
+                    max_owner_epoch=promoted_epoch,
+                )
     _log_http_bridge_event(
         "close",
         session.key,

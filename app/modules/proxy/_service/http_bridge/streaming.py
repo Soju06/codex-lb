@@ -220,6 +220,7 @@ from app.modules.proxy._service.support import (
     _WEBSOCKET_FULL_REPLAY_WAIT_POLL_SECONDS,  # noqa: F401
     _account_capacity_wait_payload,
     _account_selection_recovery_sleep_seconds_from_message,
+    _call_with_supported_optional_kwargs,
     _DeferredAccountBackoffLifecycle,
     _DeferredAccountBackoffTracker,
     _event_type_from_payload,
@@ -3320,7 +3321,8 @@ class _HTTPBridgeStreamingMixin:
 
         while True:
             try:
-                session_or_forward = await self._get_or_create_http_bridge_session(
+                session_or_forward = await _call_with_supported_optional_kwargs(
+                    self._get_or_create_http_bridge_session,
                     bridge_session_key,
                     headers=dict(session_creation_headers),
                     affinity=affinity,
@@ -3375,6 +3377,14 @@ class _HTTPBridgeStreamingMixin:
                     exclude_account_ids=fresh_replay_excluded_account_ids or None,
                     deferred_account_backoff_lifecycle=request_state.deferred_account_backoff_lifecycle,
                     defer_account_health_writes=request_state.api_key_reservation is not None,
+                    optional_kwargs={
+                        "replace_busy_codex_session": bool(
+                            payload.previous_response_id is None
+                            and effective_payload.previous_response_id is None
+                            and not effective_payload.conversation
+                            and payload_looks_like_full_resend
+                        ),
+                    },
                 )
             except ProxyResponseError as exc:
                 # Session creation failed before the turn was submitted
@@ -3475,6 +3485,32 @@ class _HTTPBridgeStreamingMixin:
                 switch_to_account_neutral_replay()
                 continue
             break
+
+        suppress_durable_anchor_rehydration = False
+        if isinstance(session_or_forward, _HTTPBridgeSession):
+            if getattr(session_or_forward, "skip_durable_anchor_rehydration_once", False):
+                session_or_forward.skip_durable_anchor_rehydration_once = False
+                suppress_durable_anchor_rehydration = True
+            elif (
+                session_or_forward.last_completed_response_id is not None
+                and durable_lookup is not None
+                and durable_lookup.latest_response_id != session_or_forward.last_completed_response_id
+                and (
+                    payload.previous_response_id is None
+                    or payload.previous_response_id == session_or_forward.last_completed_response_id
+                )
+                and (
+                    session_or_forward.durable_session_id is None
+                    or session_or_forward.durable_session_id == durable_lookup.session_id
+                )
+            ):
+                # A live reused bridge session updates its in-memory anchor
+                # synchronously on response.completed, whereas durable SQLite
+                # persistence runs asynchronously. Never let a lagging durable
+                # lookup roll the live session's anchor backwards, without
+                # discarding replay-safety evidence or overriding an explicit
+                # client previous_response_id.
+                suppress_durable_anchor_rehydration = True
 
         async def reject_abandoned_delta(
             session: _HTTPBridgeSession | None,
@@ -4134,6 +4170,7 @@ class _HTTPBridgeStreamingMixin:
                 # injection below re-add the exact anchor the quarantine skipped
                 # and trim the prefix, rebuilding the wedged reattach.
                 not fresh_reattach_anchor_suppressed_quarantined
+                and not suppress_durable_anchor_rehydration
                 and not durable_full_resend_has_safe_fresh_context
                 and not (
                     durable_full_resend_proof is not None
@@ -4291,6 +4328,7 @@ class _HTTPBridgeStreamingMixin:
         incoming_input = effective_payload.input
         if (
             proxy_injected_previous_response_id
+            and not suppress_durable_anchor_rehydration
             and durable_full_resend_anchor_count is not None
             and durable_full_resend_anchor_fingerprint is not None
         ):

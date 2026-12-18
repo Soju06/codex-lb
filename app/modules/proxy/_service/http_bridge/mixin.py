@@ -71,7 +71,6 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _HTTP_BRIDGE_BACKGROUND_CLOSE_TIMEOUT_SECONDS,
     _active_http_bridge_instance_ring,
     _alias_fallback_key,
-    _claim_durable_http_bridge_session_for_marker,
     _detach_http_bridge_session_retiring_locked,
     _durable_bridge_lookup_active_owner,
     _durable_bridge_lookup_allows_local_reuse,
@@ -79,7 +78,6 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _forwarded_http_bridge_session_key,
     _http_bridge_admission_cancellation_error,
     _http_bridge_alias_target_is_stale,
-    _http_bridge_allow_durable_takeover,
     _http_bridge_can_local_recover_without_ring,
     _http_bridge_can_recover_during_drain,
     _http_bridge_can_single_instance_owner_takeover_without_anchor,
@@ -87,7 +85,6 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _http_bridge_canonical_inflight_key_locked,
     _http_bridge_capacity_after_planned_closes,
     _http_bridge_capacity_wait_future_locked,
-    _http_bridge_claim_allows_takeover,
     _http_bridge_compatible,
     _http_bridge_continuity_lost_error_envelope,
     _http_bridge_endpoint_matches_current_instance,
@@ -173,7 +170,11 @@ from app.modules.proxy._service.http_bridge.service_stubs import (
     _websocket_connect_deadline,
     _websocket_safe_headers_with_turn_state,
 )
-from app.modules.proxy._service.http_bridge.session_registry import _HTTPBridgeSessionRegistryMixin
+from app.modules.proxy._service.http_bridge.session_registry import (
+    _claim_and_link_durable_http_bridge_session_for_marker,
+    _HTTPBridgeSessionRegistryMixin,
+    _maybe_retire_busy_codex_bridge_session,
+)
 from app.modules.proxy._service.http_bridge.streaming import _HTTPBridgeStreamingMixin
 from app.modules.proxy._service.http_bridge.upstream_events import _HTTPBridgeUpstreamEventsMixin
 from app.modules.proxy._service.support import (
@@ -315,6 +316,7 @@ class _HTTPBridgeMixin(
         exclude_account_ids: Collection[str] | None = None,
         deferred_account_backoff_lifecycle: _DeferredAccountBackoffLifecycle | None = None,
         defer_account_health_writes: bool = False,
+        replace_busy_codex_session: bool = False,
     ) -> "_HTTPBridgeSession": ...
     @overload
     async def _get_or_create_http_bridge_session(
@@ -349,6 +351,7 @@ class _HTTPBridgeMixin(
         exclude_account_ids: Collection[str] | None = None,
         deferred_account_backoff_lifecycle: _DeferredAccountBackoffLifecycle | None = None,
         defer_account_health_writes: bool = False,
+        replace_busy_codex_session: bool = False,
     ) -> "_HTTPBridgeSession | _HTTPBridgeOwnerForward": ...
     async def _get_or_create_http_bridge_session(
         self,
@@ -382,6 +385,7 @@ class _HTTPBridgeMixin(
         exclude_account_ids: Collection[str] | None = None,
         deferred_account_backoff_lifecycle: _DeferredAccountBackoffLifecycle | None = None,
         defer_account_health_writes: bool = False,
+        replace_busy_codex_session: bool = False,
     ) -> "_HTTPBridgeSession | _HTTPBridgeOwnerForward":
         settings = _service_get_settings()
         request_scope_id = ensure_request_scope_id()
@@ -445,6 +449,7 @@ class _HTTPBridgeMixin(
             else None
         )
         old_account_id: str | None = None
+        replaced_busy_predecessor: _HTTPBridgeSession | None = None
         force_durable_takeover_after_detach = used_session_header_fallback = False
         locally_owned_fork_key: _HTTPBridgeSessionKey | None = None
         model_transition_parent_key: _HTTPBridgeSessionKey | None = None
@@ -705,6 +710,22 @@ class _HTTPBridgeMixin(
                         require_preferred_account,
                         request_service_tier,
                     )
+                if _maybe_retire_busy_codex_bridge_session(
+                    self,
+                    key,
+                    existing,
+                    reusable,
+                    replace_busy_codex_session,
+                    previous_response_id,
+                    request_model,
+                    max_sessions=max_sessions,
+                    model_transition_parent_key=model_transition_parent_key,
+                ):
+                    assert existing is not None
+                    reusable = False
+                    replaced_busy_predecessor = existing
+                    preferred_account_id = preferred_account_id or existing.account.id
+                    require_preferred_account = True
                 if reusable:
                     assert existing is not None
                     current_instance = settings.http_responses_session_bridge_instance_id
@@ -1528,27 +1549,16 @@ class _HTTPBridgeMixin(
                             create_kwargs.pop(optional_kwarg, None)
                 created_session = await create_session(key, **create_kwargs)
                 await _raise_if_http_bridge_creation_superseded(self, key, inflight_future=inflight_future)
-                claim_kwargs: dict[str, Any] = {
-                    # A drain rebind decided against a routing lookup that may be
-                    # stale: let the durable claim itself refuse a live foreign
-                    # lease. Expired, released and same-owner rows still claim.
-                    "allow_takeover": not drain_recovery_rebind
-                    and _http_bridge_claim_allows_takeover(
-                        durable_lookup,
-                        force=force_durable_takeover,
-                    ),
-                    "force_owner_epoch_advance": (force_durable_takeover or same_replica_durable_predecessor),
-                }
-                restart_takeover = durable_lookup is not None and _http_bridge_allow_durable_takeover(durable_lookup)
-                if restart_takeover:
-                    # restart_takeover means recovering a row whose previous
-                    # owner is genuinely gone. Every claim now advances the
-                    # epoch, so epoch > 1 alone would also count ordinary
-                    # local successor claims (no pre-claim lookup, or a
-                    # forced replace of a live local session).
-                    claim_kwargs["record_restart_takeover"] = True
-                await _claim_durable_http_bridge_session_for_marker(
-                    self, key, inflight_future, created_session, **claim_kwargs
+                await _claim_and_link_durable_http_bridge_session_for_marker(
+                    self,
+                    key,
+                    inflight_future,
+                    created_session,
+                    durable_lookup=durable_lookup,
+                    drain_recovery_rebind=drain_recovery_rebind,
+                    force_durable_takeover=force_durable_takeover,
+                    same_replica_durable_predecessor=same_replica_durable_predecessor,
+                    replaced_busy_predecessor=replaced_busy_predecessor,
                 )
                 async with self._http_bridge_lock:
                     current_future = self._http_bridge_inflight_sessions.get(key)

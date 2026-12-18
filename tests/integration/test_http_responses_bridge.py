@@ -8468,6 +8468,7 @@ async def test_bridge_owner_rejection_preserves_401_after_refresh_failure(
     assert [call.args[0].account_id for call in release.await_args_list if call.args[0] is not None] == [owner]
     if permanent:
         mark.assert_awaited_once()
+        assert mark.await_args is not None
         assert mark.await_args.args[0].id == owner
         assert mark.await_args.args[1] == code
     else:

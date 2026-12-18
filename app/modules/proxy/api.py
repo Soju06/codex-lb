@@ -4889,34 +4889,79 @@ async def _select_responses_model_source_with_continuity(
     raw_model: str | None = None,
     require_streaming: bool = False,
 ) -> tuple[tuple[ModelSource, str] | None, bool]:
-    """Select a source unless recorded subscription continuity owns the anchor.
+    """Select a source when the request has no subscription continuity constraint.
 
     Returns ``(selection, continuity_suppressed)``. ``continuity_suppressed``
-    is ``True`` when a recorded subscription owner for the turn state or
-    ``previous_response_id`` pinned the turn to a subscription account instead
-    of an enabled model source. Callers use it to tell that case apart from a
-    genuine lookup miss: only a genuine miss may consult the disabled-source
-    denial, because a continuity-suppressed turn already has a subscription
-    anchor that must keep being served.
+    is ``True`` when a recorded subscription owner, retired/unresolved
+    turn-state anchor, or ``previous_response_id`` pins the turn to the
+    subscription transport instead of an enabled model source. Callers use it
+    to tell that case apart from a genuine lookup miss: only a genuine miss may
+    consult the disabled-source denial, because a continuity-suppressed turn
+    is owned by the subscription transport, which resolves its continuity.
     """
+    turn_state = proxy_affinity_module._sticky_key_from_turn_state_header(request.headers)
     source_selection = await _select_responses_model_source(
         payload.model,
         api_key,
         raw_model=raw_model,
         require_streaming=require_streaming,
     )
-    if source_selection is None and payload.previous_response_id is None:
-        return None, False
+    requires_opaque_anchored_turn_state_check = (
+        payload.previous_response_id is not None
+        and turn_state is not None
+        and not proxy_affinity_module._is_synthesized_turn_state(turn_state)
+    )
+    if source_selection is None and not requires_opaque_anchored_turn_state_check:
+        if _source_probe_is_guaranteed_miss(api_key, payload.model, raw_model=raw_model):
+            return None, False
+        disabled = await _select_responses_model_source(
+            payload.model,
+            api_key,
+            raw_model=raw_model,
+            require_streaming=require_streaming,
+            only_disabled=True,
+        )
+        if disabled is None:
+            return None, False
 
-    turn_state = proxy_affinity_module._sticky_key_from_turn_state_header(request.headers)
     if turn_state is not None:
+        owner, durable_lookup = await context.service._lookup_turn_state_owner(
+            turn_state=turn_state,
+            api_key=api_key,
+            include_latest=True,
+        )
+        continuity_abandoned = (
+            durable_lookup is not None and getattr(durable_lookup, "continuity_abandoned", False) is True
+        )
+        if owner is not None and not continuity_abandoned:
+            payload._codex_lb_turn_state_owner_account_id = owner
+            payload._codex_lb_turn_state_owner_lookup_completed = True
+            return None, True
+        if continuity_abandoned:
+            payload._codex_lb_turn_state_owner_lookup_completed = True
+            return None, True
+        if durable_lookup is not None or not proxy_affinity_module._is_synthesized_turn_state(turn_state):
+            # The bridge applies the full continuity policy, including retired
+            # owners, request aliases and fresh reattaches. An opaque unresolved
+            # token or an unretired ownerless durable record must not enter
+            # source routing or bypass the direct-path guard.
+            if durable_lookup is not None and not continuity_abandoned:
+                payload._codex_lb_turn_state_owner_required = True
+            elif requires_opaque_anchored_turn_state_check:
+                turn_state_owner_account_id = await context.service._resolve_compact_turn_state_owner(
+                    turn_state=turn_state,
+                    api_key=api_key,
+                    fail_on_missing=True,
+                )
+                payload._codex_lb_turn_state_owner_account_id = turn_state_owner_account_id
+                payload._codex_lb_turn_state_owner_lookup_completed = True
+            return None, True
+        # Preserve the _resolve_compact_turn_state_owner hook for callers/tests
+        # that resolve a synthesized turn-state owner via that seam.
         turn_state_owner_account_id = await context.service._resolve_compact_turn_state_owner(
             turn_state=turn_state,
             api_key=api_key,
-            # Synthetic markers are compatibility placeholders when their
-            # bridge alias is unavailable; non-synthetic client values remain
-            # hard continuity constraints.
-            fail_on_missing=not proxy_affinity_module._is_synthesized_turn_state(turn_state),
+            fail_on_missing=False,
         )
         payload._codex_lb_turn_state_owner_account_id = turn_state_owner_account_id
         payload._codex_lb_turn_state_owner_lookup_completed = True
@@ -5108,6 +5153,7 @@ async def _disabled_model_source_denial(
                 turn_state=turn_state,
                 api_key=api_key,
                 fail_on_missing=not proxy_affinity_module._is_synthesized_turn_state(turn_state),
+                allow_retired_owner_recovery=True,
             )
             if turn_state_owner_account_id is not None:
                 return None

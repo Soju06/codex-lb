@@ -2880,8 +2880,8 @@ async def test_v1_responses_preserves_turn_state_owner_proof(async_client, monke
 
     monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
 
-    async def fake_turn_state_owner(self, *, turn_state, api_key, fail_on_missing):
-        del self, turn_state, api_key, fail_on_missing
+    async def fake_turn_state_owner(self, *, turn_state, api_key, fail_on_missing, allow_retired_owner_recovery=False):
+        del self, turn_state, api_key, fail_on_missing, allow_retired_owner_recovery
         return owner_account_id
 
     monkeypatch.setattr(proxy_module.ProxyService, "_resolve_compact_turn_state_owner", fake_turn_state_owner)

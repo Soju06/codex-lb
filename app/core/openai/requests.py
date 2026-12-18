@@ -712,6 +712,7 @@ class ResponsesRequest(BaseModel):
     _codex_lb_provider_reasoning_effort_materialized: bool = PrivateAttr(default=False)
     _codex_lb_turn_state_owner_account_id: str | None = PrivateAttr(default=None)
     _codex_lb_turn_state_owner_lookup_completed: bool = PrivateAttr(default=False)
+    _codex_lb_turn_state_owner_required: bool = PrivateAttr(default=False)
     _codex_lb_hoisted_instruction_positions: tuple[int, ...] = PrivateAttr(default=())
     _codex_lb_raw_tool_output_ids: dict[int, JsonValue] = PrivateAttr(default_factory=dict)
     _codex_lb_raw_tool_output_input_ref: list[JsonValue] | None = PrivateAttr(default=None)

@@ -33,7 +33,6 @@ from app.core.balancer import (
     handle_rate_limit,
     permanent_failure_code_blocks_routing,
     plausible_rate_limit_reset_at,
-    reauth_reason_blocks_routing,
 )
 from app.core.balancer import select_account as select_account
 from app.core.balancer.types import UpstreamError
@@ -104,8 +103,7 @@ from app.modules.proxy._load_balancer.opportunistic_admission import (
 )
 from app.modules.proxy._load_balancer.quarantine import (
     apply_local_routing_quarantine,
-    eligible_routing_block_upgrade_target,
-    sync_account_snapshot,
+    retry_routing_block_upgrade,
 )
 from app.modules.proxy._load_balancer.quota_selection import (
     StandardQuotaWindows,
@@ -1888,26 +1886,16 @@ class LoadBalancer:
                     # refresh already wrote a non-blocking REAUTH_REQUIRED row.
                     # Re-read and retry the routing-block upgrade only if the
                     # rejected credential generation is still current.
-                    latest = await eligible_routing_block_upgrade_target(
+                    downgraded, already_routing_blocked = await retry_routing_block_upgrade(
                         repos.accounts,
                         self._encryptor,
                         account,
+                        error_code,
+                        state.status,
+                        state_for=self._state_for,
+                        persist_state_if_current=self._persist_state_if_current,
+                        sync_runtime_state=self._sync_runtime_state,
                     )
-                    if latest is not None:
-                        if reauth_reason_blocks_routing(latest.deactivation_reason) and latest.status == state.status:
-                            already_routing_blocked = True
-                        else:
-                            retry_state = self._state_for(latest)
-                            handle_permanent_failure(retry_state, error_code)
-                            downgraded = await self._persist_state_if_current(
-                                repos.accounts,
-                                latest,
-                                retry_state,
-                                expected_refresh_token_encrypted=latest.refresh_token_encrypted,
-                            )
-                            if downgraded:
-                                sync_account_snapshot(account, latest)
-                                self._sync_runtime_state(account, retry_state)
             if (downgraded or already_routing_blocked) and state.blocks_routing:
                 mark_account_routing_unavailable(account.id)
             self._selection_inputs_cache.invalidate()

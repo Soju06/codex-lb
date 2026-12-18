@@ -1,9 +1,9 @@
 from __future__ import annotations
 
-from collections.abc import Collection
+from collections.abc import Awaitable, Callable, Collection
 from typing import Any, cast
 
-from app.core.balancer import PERMANENT_FAILURE_CODES, reauth_reason_blocks_routing
+from app.core.balancer import PERMANENT_FAILURE_CODES, handle_permanent_failure, reauth_reason_blocks_routing
 from app.db.models import Account, AccountStatus
 from app.modules.proxy.account_cache import (
     is_account_locally_routing_unavailable,
@@ -171,3 +171,34 @@ async def quarantine_permanent_failure(load_balancer: Any, account: Account, err
             load_balancer._selection_inputs_cache.invalidate()
             await propagate_account_routing_change()
         return quarantined
+
+
+async def retry_routing_block_upgrade(
+    accounts_repo: Any,
+    encryptor: Any,
+    account: Account,
+    error_code: str,
+    state_status: AccountStatus,
+    *,
+    state_for: Callable[[Account], Any],
+    persist_state_if_current: Callable[..., Awaitable[bool]],
+    sync_runtime_state: Callable[[Account, Any], Any],
+) -> tuple[bool, bool]:
+    """Re-read and retry a routing-block upgrade if a concurrent refresh wrote a non-blocking downgrade."""
+    latest = await eligible_routing_block_upgrade_target(accounts_repo, encryptor, account)
+    if latest is None:
+        return False, False
+    if reauth_reason_blocks_routing(latest.deactivation_reason) and latest.status == state_status:
+        return False, True
+    retry_state = state_for(latest)
+    handle_permanent_failure(retry_state, error_code)
+    downgraded = await persist_state_if_current(
+        accounts_repo,
+        latest,
+        retry_state,
+        expected_refresh_token_encrypted=latest.refresh_token_encrypted,
+    )
+    if downgraded:
+        sync_account_snapshot(account, latest)
+        sync_runtime_state(account, retry_state)
+    return downgraded, False

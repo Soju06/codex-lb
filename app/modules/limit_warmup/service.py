@@ -4,6 +4,7 @@ import asyncio
 import logging
 import time
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import AsyncContextManager, Callable, Protocol
@@ -38,6 +39,7 @@ _MAX_CONCURRENT_WARMUP_SENDS = 4
 _ROLLING_WINDOW_SECONDS = 300 * 60
 _SHORT_WINDOW_MAX_MINUTES = 24 * 60
 _STAGGER_SLOT_GRACE_SECONDS = 60
+_SLIDING_RESET_TOLERANCE_SECONDS = 30
 _IDLE_PRIMARY_WINDOW = "primary_idle"
 # Minimum reset_at forward jump (in seconds) to confirm a real quota window reset.
 # Upstream timestamp jitter under 60 seconds must not trigger a warm-up.
@@ -377,7 +379,14 @@ class LimitWarmupService:
         staggered_accounts = [
             account
             for account in stagger_source
-            if _account_is_safe_candidate(account) and account.limit_warmup_enabled
+            if _account_is_safe_candidate(account)
+            and account.limit_warmup_enabled
+            and is_short_window_primary_sample(
+                account.id,
+                primary=after_primary,
+                secondary=after_secondary,
+            )
+            is not False
         ]
         now = utcnow()
 
@@ -437,6 +446,7 @@ class LimitWarmupService:
                         accounts=staggered_accounts,
                         now=now,
                         after_primary=after_primary,
+                        latest_attempt=latest_attempt,
                         refresh_started_at=refresh_started_at,
                         usage_refresh_interval_seconds=usage_refresh_interval_seconds,
                         idle_threshold_percent=settings.limit_warmup_idle_threshold_percent,
@@ -893,6 +903,58 @@ def _build_initial_free_quota_candidate(
     )
 
 
+def is_short_window_primary_sample(
+    account_id: str,
+    *,
+    primary: Mapping[str, UsageHistory],
+    secondary: Mapping[str, UsageHistory],
+) -> bool | None:
+    """Return whether observed usage proves short-window stagger eligibility, or None if unknown."""
+    primary_entry = primary.get(account_id)
+    if primary_entry is not None:
+        return primary_entry.window_minutes is None or primary_entry.window_minutes <= _SHORT_WINDOW_MAX_MINUTES
+    if account_id in secondary:
+        return False
+    return None
+
+
+def _is_sliding_reset_at(
+    entry: UsageHistory,
+    *,
+    now: datetime,
+    window_seconds: int,
+    grace_seconds: int,
+) -> bool:
+    """Detect an unstarted rolling window whose reset_at slides forward with observation time."""
+    if entry.reset_at is None:
+        return False
+    observed_at = entry.response_received_at or entry.recorded_at
+    if observed_at is None:
+        return False
+    observed_epoch = naive_utc_to_epoch(observed_at)
+    now_epoch = naive_utc_to_epoch(now)
+    if entry.reset_at_is_absolute is not False and now_epoch - observed_epoch > max(
+        _SLIDING_RESET_TOLERANCE_SECONDS, grace_seconds
+    ):
+        return False
+    return abs((entry.reset_at - observed_epoch) - window_seconds) <= _SLIDING_RESET_TOLERANCE_SECONDS
+
+
+def _sliding_cycle_already_attempted(
+    latest_attempt: AccountLimitWarmup | None,
+    *,
+    now: datetime,
+    cycle_end: int,
+    window_seconds: int,
+) -> bool:
+    if latest_attempt is None or latest_attempt.window != _IDLE_PRIMARY_WINDOW:
+        return False
+    cycle_start = cycle_end - window_seconds
+    attempted_epoch = naive_utc_to_epoch(latest_attempt.attempted_at)
+    now_epoch = naive_utc_to_epoch(now)
+    return cycle_start <= attempted_epoch < cycle_end and latest_attempt.reset_at > now_epoch
+
+
 def _build_staggered_idle_candidate(
     *,
     account: Account,
@@ -902,6 +964,7 @@ def _build_staggered_idle_candidate(
     refresh_started_at: datetime | None,
     usage_refresh_interval_seconds: int,
     idle_threshold_percent: float = 1.0,
+    latest_attempt: AccountLimitWarmup | None = None,
 ) -> _WarmupCandidate | None:
     after = after_primary.get(account.id)
     if after is None:
@@ -916,6 +979,13 @@ def _build_staggered_idle_candidate(
         return None
 
     window_seconds = _rolling_window_seconds(after)
+    grace_seconds = max(_STAGGER_SLOT_GRACE_SECONDS, usage_refresh_interval_seconds)
+    sliding = _is_sliding_reset_at(
+        after,
+        now=now,
+        window_seconds=window_seconds,
+        grace_seconds=grace_seconds,
+    )
     due = _staggered_idle_due(
         account.id,
         [candidate.id for candidate in accounts],
@@ -924,12 +994,20 @@ def _build_staggered_idle_candidate(
         interval_started_at=refresh_started_at,
         usage_refresh_interval_seconds=usage_refresh_interval_seconds,
         window_seconds=window_seconds,
+        sliding=sliding,
     )
     if due is None:
         return None
     if not _usage_entry_refreshed_for_cycle(
         after,
         refresh_started_at=refresh_started_at,
+        cycle_end=due.cycle_end,
+        window_seconds=window_seconds,
+    ):
+        return None
+    if sliding and _sliding_cycle_already_attempted(
+        latest_attempt,
+        now=now,
         cycle_end=due.cycle_end,
         window_seconds=window_seconds,
     ):
@@ -961,6 +1039,7 @@ def _staggered_idle_due(
     interval_started_at: datetime | None = None,
     usage_refresh_interval_seconds: int = _STAGGER_SLOT_GRACE_SECONDS,
     window_seconds: int = _ROLLING_WINDOW_SECONDS,
+    sliding: bool = False,
 ) -> _StaggeredIdleDue | None:
     if not account_ids:
         return None
@@ -971,9 +1050,14 @@ def _staggered_idle_due(
         return None
 
     now_epoch = naive_utc_to_epoch(now)
-    cycle_start = reset_at - window_seconds
-    if now_epoch < cycle_start or now_epoch >= reset_at:
-        return None
+    if sliding:
+        cycle_start = (now_epoch // window_seconds) * window_seconds
+        cycle_end = cycle_start + window_seconds
+    else:
+        cycle_start = reset_at - window_seconds
+        cycle_end = reset_at
+        if now_epoch < cycle_start or now_epoch >= reset_at:
+            return None
     elapsed = now_epoch - cycle_start
     slot_offset = int(account_index * window_seconds / len(ordered_account_ids))
     grace_seconds = max(_STAGGER_SLOT_GRACE_SECONDS, usage_refresh_interval_seconds)
@@ -985,7 +1069,7 @@ def _staggered_idle_due(
     if slot_offset + grace_seconds <= interval_start_elapsed:
         return None
     return _StaggeredIdleDue(
-        cycle_end=cycle_start + window_seconds,
+        cycle_end=cycle_end,
         slot_offset_seconds=slot_offset,
     )
 

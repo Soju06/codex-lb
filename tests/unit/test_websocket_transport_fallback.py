@@ -44,6 +44,7 @@ from app.core.clients.codex import CodexTransportError
 from app.core.clients.proxy import ProxyResponseError, is_confirmed_pre_dispatch_transport_error
 from app.core.clients.proxy_websocket import (
     UPSTREAM_WEBSOCKET_TRANSPORT_FAILURE_DETAIL,
+    UpstreamWebSocket,
     connect_responses_websocket,
 )
 from app.core.config.settings import Settings as AppSettings
@@ -52,7 +53,8 @@ from app.core.errors import openai_error
 from app.core.upstream_proxy import ResolvedProxyEndpoint, ResolvedUpstreamRoute
 from app.db.models import Account, HttpBridgeSessionState
 from app.modules.proxy import service as proxy_service
-from app.modules.proxy._service.websocket.mixin import _WebSocketMixin
+from app.modules.proxy._service.support import _WebSocketRequestState
+from app.modules.proxy._service.websocket.mixin import _WebSocketConnectProgress, _WebSocketMixin
 
 pytestmark = pytest.mark.unit
 
@@ -243,17 +245,19 @@ async def test_budget_exhaustion_during_websocket_open_arms_marker() -> None:
     class _StalledOpenHarness(ws_mixin._WebSocketMixin):
         async def _open_upstream_websocket(
             self,
-            account: Any,
-            headers: Any,
+            account: Account,
+            headers: dict[str, str],
             *,
-            request_state: Any = None,
+            request_state: _WebSocketRequestState | None = None,
             use_native_egress: bool = True,
-            connect_progress: Any = None,
-        ) -> Any:
-            del account, headers, request_state, use_native_egress
+            connect_progress: _WebSocketConnectProgress | None = None,
+            max_message_bytes: int | None = None,
+        ) -> UpstreamWebSocket:
+            del account, headers, request_state, use_native_egress, max_message_bytes
             if connect_progress is not None:
                 connect_progress.direct_upstream_connect_started = True
             await asyncio.sleep(5.0)
+            raise AssertionError("WebSocket open should time out")
 
     harness = _StalledOpenHarness()
 
@@ -277,14 +281,15 @@ async def test_process_network_recovery_exhaustion_during_open_arms_marker(
     class _ConnectFailingOpenHarness(ws_mixin._WebSocketMixin):
         async def _open_upstream_websocket(
             self,
-            account: Any,
-            headers: Any,
+            account: Account,
+            headers: dict[str, str],
             *,
-            request_state: Any = None,
+            request_state: _WebSocketRequestState | None = None,
             use_native_egress: bool = True,
-            connect_progress: Any = None,
-        ) -> Any:
-            del account, headers, request_state, use_native_egress
+            connect_progress: _WebSocketConnectProgress | None = None,
+            max_message_bytes: int | None = None,
+        ) -> UpstreamWebSocket:
+            del account, headers, request_state, use_native_egress, max_message_bytes
             raise _transport_error(502, "upstream_unavailable", "Request to upstream timed out")
 
     monkeypatch.setattr(ws_mixin, "_wait_for_process_network_recovery", AsyncMock(return_value="exhausted"))
@@ -310,14 +315,15 @@ async def test_exhausted_route_resolution_failure_does_not_arm_marker(
     class _RouteFailingOpenHarness(ws_mixin._WebSocketMixin):
         async def _open_upstream_websocket(
             self,
-            account: Any,
-            headers: Any,
+            account: Account,
+            headers: dict[str, str],
             *,
-            request_state: Any = None,
+            request_state: _WebSocketRequestState | None = None,
             use_native_egress: bool = True,
-            connect_progress: Any = None,
-        ) -> Any:
-            del account, headers, request_state, use_native_egress
+            connect_progress: _WebSocketConnectProgress | None = None,
+            max_message_bytes: int | None = None,
+        ) -> UpstreamWebSocket:
+            del account, headers, request_state, use_native_egress, max_message_bytes
             raise _proxy_error(
                 502,
                 "upstream_proxy_unavailable",
@@ -524,12 +530,13 @@ async def test_http_bridge_bypassed_while_transport_failure_marker_armed(
 @pytest.mark.asyncio
 async def test_http_bridge_falls_back_to_http_on_pre_submit_transient_failure(
     monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     service = _bridge_service(monkeypatch, dashboard_transport="default")
     retry_calls: list[dict[str, Any]] = []
 
     async def failing_bridge(*_args: object, **_kwargs: object):
-        raise _pre_submit_error()
+        raise _pre_submit_error() from ConnectionResetError(10054, "SECRET_TOKEN_IMAGE")
         yield ""
 
     async def record_stream_with_retry(*_args: object, **kwargs: object):
@@ -544,6 +551,12 @@ async def test_http_bridge_falls_back_to_http_on_pre_submit_transient_failure(
     assert chunks == ['data: {"type":"response.completed"}\n\n']
     assert len(retry_calls) == 1
     assert retry_calls[0]["upstream_stream_transport_override"] == "http"
+
+    assert "http_bridge_connect_fallback" in caplog.text
+    assert "ConnectionResetError" in caplog.text
+    assert "10054" in caplog.text
+    assert "SECRET_TOKEN_IMAGE" not in caplog.text
+    assert all(record.exc_info is None for record in caplog.records)
 
 
 @pytest.mark.asyncio

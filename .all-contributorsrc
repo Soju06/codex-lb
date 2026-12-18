@@ -2094,6 +2094,26 @@
       "contributions": [
         "code"
       ]
+    },
+    {
+      "login": "Lyedok",
+      "name": "Alexander Nefedov",
+      "avatar_url": "https://avatars.githubusercontent.com/u/37242252?v=4",
+      "profile": "https://github.com/Lyedok",
+      "contributions": [
+        "code",
+        "test"
+      ]
+    },
+    {
+      "login": "0x932b",
+      "name": "Cheng-Hsi Chao",
+      "avatar_url": "https://avatars.githubusercontent.com/u/5295608?v=4",
+      "profile": "https://github.com/0x932b",
+      "contributions": [
+        "code",
+        "test"
+      ]
     }
   ],
   "contributorsPerLine": 7,

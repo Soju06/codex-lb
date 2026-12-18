@@ -684,13 +684,33 @@ class _RetryableStreamError(Exception):
         error: UpstreamError,
         *,
         exclude_account: bool = False,
+        error_type: str | None = None,
+        error_param: OpenAIErrorParam | JsonValue = None,
         is_local: bool = False,
     ) -> None:
         super().__init__(code)
         self.code = code
         self.error = error
         self.exclude_account = exclude_account
+        self.error_type = error_type
+        self.error_param = error_param
         self.is_local = is_local
+
+    @classmethod
+    def retryable(
+        cls,
+        code: str,
+        error: UpstreamError,
+        raw_error_type: str | None,
+        raw_error_param: OpenAIErrorParam | JsonValue,
+    ) -> _RetryableStreamError:
+        return cls(
+            code,
+            error,
+            exclude_account=True,
+            error_type=raw_error_type,
+            error_param=raw_error_param,
+        )
 
 
 class _WebSocketConnectFailureEmitted(Exception):
@@ -907,6 +927,7 @@ class _StreamSettlement:
     downstream_visible: bool = False
     downstream_text_visible: bool = False
     response_id: str | None = None
+    model_rejection_retry_allowed: bool = False
     usage_settlement_transferred: bool = False
     # Monotonic instant the upstream terminal frame (``response.completed`` /
     # ``response.failed`` / ``response.incomplete`` / ``error``) was parsed by
@@ -1144,6 +1165,17 @@ class _WebSocketRequestState:
     # HTTP bridge injected its own ``previous_response_id`` (issue #2090).
     api_key_reservation_anchor_budget: ApiKeyRequestUsageBudget | None = None
     request_text: str | None = None
+    # Whole-frame response.create budget override for admitted inline-image
+    # bridge requests (allow-bounded-inline-images-on-bridge): the 64 MiB
+    # complete-frame cap. When set, every response.create size guard this
+    # request passes through — prepare, installation-id stamping, URL
+    # inlining, and the exact final send after operation/cache-identity
+    # stamping — measures the complete serialized frame against this bound
+    # instead of the global cap, and historical slimming must not run:
+    # oversize fails with the explicit 400 ``payload_too_large`` anti-retry
+    # error before upstream dispatch. ``None`` (default) keeps the stock
+    # global budget and slimming behavior everywhere.
+    response_create_max_bytes_override: int | None = None
     replay_count: int = 0
     # Counts only the one extra replay permitted after the initial recovery
     # replay when the replacement upstream socket also closes cleanly before
@@ -1155,13 +1187,22 @@ class _WebSocketRequestState:
     pending_reader_terminal_settlement: bool = False
     auth_replay_count: int = 0
     auth_replay_counts_by_account: dict[str, int] = field(default_factory=dict)
+    model_rejection_replay_count: int = 0
     force_refresh_account_id: str | None = None
+    # Set only after a forced refresh completes; cleared by auth replay or an
+    # account switch so an unrelated account cannot inherit the model retry.
+    completed_forced_refresh_account_id: str | None = None
     excluded_account_ids: set[str] = field(default_factory=set)
     # A narrowly classified pre-acceptance account/model rejection may move
     # once to another account. Keep the original upstream error until that
     # replacement connection is established so an empty replacement pool does
     # not turn the upstream 400 into a proxy-generated 5xx/no-accounts error.
     precreated_replay_reason: str | None = None
+    precreated_replay_reason_attempt: int | None = None
+    # Explicit capacity rejection proves non-execution only for this send attempt.
+    capacity_rejected_response_create_attempt: int | None = None
+    # Explicit pre-created quota rejection proves non-execution only for this send attempt.
+    quota_rejected_response_create_attempt: int | None = None
     precreated_replay_account_id: str | None = None
     skip_request_log: bool = False
     previous_response_id: str | None = None
@@ -1439,6 +1480,19 @@ class _WebSocketRequestState:
     capacity_startup_ready_event: asyncio.Event | None = None
 
 
+def _websocket_unacknowledged_dispatch(request_state: _WebSocketRequestState, *, send_attempted: bool = False) -> bool:
+    return (
+        (send_attempted or request_state.response_create_sent_at is not None)
+        and request_state.response_id is None
+        and request_state.replay_downstream_response_id is None
+        and request_state.latency_response_created_ms is None
+        and request_state.response_event_count == 0
+        and not request_state.downstream_visible
+        and not request_state.upstream_model_output_seen
+        and request_state.last_downstream_sequence_number is None
+    )
+
+
 def _revoke_http_bridge_event_queue(request_state: _WebSocketRequestState) -> None:
     """Stop live-event producers while retaining queued bytes for delivery.
 
@@ -1546,13 +1600,10 @@ class _HTTPBridgeSession:
     # through this task so invalidation and shutdown can distinguish a rejected
     # session from one whose socket and leases actually have a close owner.
     resource_close_task: asyncio.Task[None] | None = None
-    # ``closed`` rejects new admissions but is written by many unrelated
-    # retirement paths; it never proves that a sender owns pending settlement.
-    # Only the submitter may claim this, while holding ``lifecycle_lock``, when
-    # its own send reports a liveness timeout. The reader remains the default
-    # settlement owner for every other close, including an already-closed
-    # session whose still-running transport later loses heartbeat liveness.
-    liveness_settlement_owner: Literal["send"] | None = None
+    # Set beside a terminal send failure under lifecycle_lock. The reader
+    # must leave the pending deque to the sender after it publishes this claim.
+    # The event is set only after settlement; the replacement socket clears it.
+    send_settlement_claimed: asyncio.Event | None = None
     # Set when the session proved silent/wedged (reattached stream with
     # response events but no ``response.created``, or repeated eventless
     # timeouts). A quarantined session must never be selected for reuse or
@@ -1595,6 +1646,16 @@ class _HTTPBridgeSession:
     # operation terminal settlement, never for lease renewal/release.
     durable_operation_successor: "_HTTPBridgeSession | None" = None
 
+    def require_send_settled(self) -> None:
+        claim = self.send_settlement_claimed
+        if claim is not None and not claim.is_set():
+            # Some reconnect callers hold lifecycle_lock, which the sender
+            # may need to finish. Never wait for settlement under that lock.
+            raise ProxyResponseError(
+                502,
+                openai_error("upstream_unavailable", "HTTP bridge upstream send settlement is still in progress"),
+            )
+
     def replace_connection(
         self,
         account: Account,
@@ -1603,21 +1664,12 @@ class _HTTPBridgeSession:
         access_token_expires_at: float | None,
     ) -> None:
         """Replace account-bound transport state as one in-memory operation."""
+        self.require_send_settled()
         self.account = account
         self.headers = headers
         self.upstream = upstream
+        self.send_settlement_claimed = None
         self.access_token_expires_at = access_token_expires_at
-
-    def claim_liveness_settlement(self) -> bool:
-        """Claim whole-deque settlement for a liveness-failed submitter.
-
-        The caller must hold ``lifecycle_lock`` across the failing send and
-        this synchronous claim so the reader cannot settle the same deque.
-        """
-
-        if self.liveness_settlement_owner is None:
-            self.liveness_settlement_owner = "send"
-        return self.liveness_settlement_owner == "send"
 
 
 def _http_bridge_operation_owner_epoch(session: Any) -> int | None:

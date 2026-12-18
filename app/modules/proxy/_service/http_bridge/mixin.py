@@ -1834,7 +1834,8 @@ class _HTTPBridgeMixin(
                         if require_preferred_account and selected_is_preferred:
                             await self._load_balancer.release_account_lease(selected_account_lease)
                             selected_account_lease = None
-                            raise
+                            # Preserve the owner's 401 rather than exposing the internal refresh failure.
+                            raise exc from refresh_exc
                         excluded_account_ids.add(account.id)
                         proxy_connect_failover.preferred_account_id = None
                         await self._load_balancer.release_account_lease(selected_account_lease)

@@ -8433,6 +8433,64 @@ async def test_v1_responses_http_bridge_refresh_failure_returns_proxy_error(asyn
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/v1/responses", "/backend-api/codex/responses"])
+@pytest.mark.parametrize("full_resend", [True, False])
+@pytest.mark.parametrize("permanent", [True, False], ids=["permanent", "transient"])
+async def test_bridge_owner_rejection_preserves_401_after_refresh_failure(
+    async_client, app_instance, monkeypatch, path, full_resend, permanent
+):
+    _install_bridge_settings(monkeypatch, enabled=True)
+    owner = await _import_account(async_client, "acc_refresh_owner", "refresh-owner@example.com")
+    upstream = _ClosingBridgeUpstreamWebSocket("resp_owner")
+    attempts: list[str] = []
+    code = "refresh_token_expired" if permanent else "invalid_response"
+
+    async def refresh(self, account, *, force=False, **kwargs):
+        assert account.id == owner
+        if force:
+            attempts.append(account.id)
+            raise proxy_module.RefreshError(code, "private refresh detail", permanent)
+        return account
+
+    async def connect(headers, access_token, account_id_header, **kwargs):
+        if upstream.sent_text:
+            raise ProxyResponseError(
+                401, openai_error("invalid_api_key", "Rejected", error_type="authentication_error")
+            )
+        return upstream
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", refresh)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", connect)
+    first = [{"role": "user", "content": [{"type": "input_text", "text": "first"}]}]
+    body = {"model": "gpt-5.1", "instructions": "Reply OK.", "stream": True, "prompt_cache_key": "refresh-owner"}
+    events = await _collect_sse_events(async_client, path, json_body={**body, "input": first})
+    prior = events[-1]["response"]
+    await _import_account(async_client, "acc_refresh_other", "refresh-other@example.com")
+    balancer = get_proxy_service_for_app(app_instance)._load_balancer
+    release = AsyncMock(wraps=balancer.release_account_lease)
+    mark = AsyncMock(wraps=balancer.mark_permanent_failure)
+    monkeypatch.setattr(balancer, "release_account_lease", release)
+    monkeypatch.setattr(balancer, "mark_permanent_failure", mark)
+    items = [*first, prior["output"][0]] if full_resend else []
+    items.append({"role": "user", "content": [{"type": "input_text", "text": "next"}]})
+    response = await async_client.post(path, json={**body, "input": items, "previous_response_id": prior["id"]})
+
+    assert attempts == [owner]
+    assert [call.args[0].account_id for call in release.await_args_list if call.args[0] is not None] == [owner]
+    if permanent:
+        mark.assert_awaited_once()
+        assert mark.await_args is not None
+        assert mark.await_args.args[0].id == owner
+        assert mark.await_args.args[1] == code
+    else:
+        mark.assert_not_awaited()
+    assert response.status_code == 401
+    assert response.json()["error"]["code"] == "invalid_api_key"
+    assert "private refresh detail" not in response.text
+    assert "x-codex-turn-state" not in response.headers
+
+
+@pytest.mark.asyncio
 async def test_v1_responses_http_bridge_transient_refresh_failure_returns_upstream_error(async_client, monkeypatch):
     _install_bridge_settings(monkeypatch, enabled=True)
     account_id = await _import_account(

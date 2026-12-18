@@ -13,6 +13,7 @@ import aiohttp
 
 from app.core import shutdown as shutdown_state
 from app.core.auth.refresh import RefreshError
+from app.core.balancer import effective_forced_refresh_permanent_code
 from app.core.clients.files import create_file as core_create_file  # noqa: F401
 from app.core.clients.files import finalize_file as core_finalize_file  # noqa: F401
 from app.core.clients.proxy import CodexControlResponse as CodexControlResponse
@@ -234,6 +235,7 @@ from app.modules.proxy.continuity import (
     without_http_bridge_session_affinity_headers,
 )
 from app.modules.proxy.durable_bridge_coordinator import DurableBridgeLookup
+from app.modules.proxy.helpers import openai_error_code_from_payload
 from app.modules.proxy.load_balancer import CONTINUITY_OWNER_UNAVAILABLE, AccountLease
 from app.modules.proxy.selection_errors import USAGE_LIMIT_REACHED, selection_failure_response
 
@@ -1828,7 +1830,11 @@ class _HTTPBridgeMixin(
                         continue
                     except RefreshError as refresh_exc:
                         if refresh_exc.is_permanent:
-                            await self._load_balancer.mark_permanent_failure(account, refresh_exc.code)
+                            effective_code = effective_forced_refresh_permanent_code(
+                                refresh_exc.code,
+                                upstream_error_code=openai_error_code_from_payload(exc.payload),
+                            )
+                            await self._load_balancer.mark_permanent_failure(account, effective_code)
                         if require_preferred_account and selected_is_preferred:
                             await self._load_balancer.release_account_lease(selected_account_lease)
                             selected_account_lease = None
@@ -2290,7 +2296,11 @@ class _HTTPBridgeMixin(
                     continue
                 except RefreshError as refresh_exc:
                     if refresh_exc.is_permanent:
-                        await self._load_balancer.mark_permanent_failure(account, refresh_exc.code)
+                        effective_code = effective_forced_refresh_permanent_code(
+                            refresh_exc.code,
+                            upstream_error_code=openai_error_code_from_payload(exc.payload),
+                        )
+                        await self._load_balancer.mark_permanent_failure(account, effective_code)
                     await abandon_selected_account_retry(account)
                     continue
             except RefreshError as exc:

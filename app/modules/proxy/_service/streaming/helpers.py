@@ -8,7 +8,11 @@ from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Literal, Mapping, TypedDict, cast
 
-from app.core.balancer import PERMANENT_FAILURE_CODES, reauth_reason_blocks_routing
+from app.core.balancer import (
+    PERMANENT_FAILURE_CODES,
+    permanent_failure_code_blocks_routing,
+    reauth_reason_blocks_routing,
+)
 from app.core.balancer.types import ClassifiedFailure, UpstreamError
 from app.core.clients import proxy_websocket as core_proxy_websocket
 from app.core.clients.files import create_file as core_create_file  # noqa: F401
@@ -1279,6 +1283,7 @@ def _credential_rotated(encryptor: Any, previous: bytes | None, current: bytes |
 
 
 async def _clear_revoked_routing_block_if_repaired(proxy: Any, account: Account) -> None:
+    from app.modules.proxy._load_balancer.quarantine import read_latest_account
     from app.modules.proxy.account_cache import (
         clear_account_routing_unavailable,
         mark_account_routing_unavailable,
@@ -1288,9 +1293,7 @@ async def _clear_revoked_routing_block_if_repaired(proxy: Any, account: Account)
     if repo_factory is None:
         return
     async with repo_factory() as repos:
-        accounts_repo = repos.accounts
-        get_fresh = getattr(accounts_repo, "get_by_id_fresh", None) or accounts_repo.get_by_id
-        latest = await get_fresh(account.id)
+        latest = await read_latest_account(repos.accounts, account.id)
     if latest is None or getattr(latest, "delete_requested_at", None) is not None:
         return
     if latest.status in (AccountStatus.PAUSED, AccountStatus.DEACTIVATED) or reauth_reason_blocks_routing(
@@ -1400,7 +1403,7 @@ async def _handle_stream_error(
         await proxy._load_balancer.mark_quota_exceeded(account, error)
     elif code in PERMANENT_FAILURE_CODES:
         downgraded = await proxy._load_balancer.mark_permanent_failure(account, code)
-        if code == "token_revoked" and not downgraded:
+        if permanent_failure_code_blocks_routing(code) and not downgraded:
             await _clear_revoked_routing_block_if_repaired(proxy, account)
     else:
         await proxy._load_balancer.record_error(account)

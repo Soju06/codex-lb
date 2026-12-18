@@ -475,6 +475,14 @@ def _parse_openai_error(payload: Mapping[str, object]) -> OpenAIError | None:
     return parsed
 
 
+def openai_error_code_from_payload(payload: Mapping[str, object]) -> str | None:
+    """Return the normalized OpenAI error code from a proxy error payload."""
+    error = _parse_openai_error(payload)
+    if error is None:
+        return None
+    return _normalize_error_code(error.code, error.type)
+
+
 def _openai_error_param(error: OpenAIError | None) -> OpenAIErrorParam:
     return error.param_state if error is not None else OpenAIErrorParam.absent()
 

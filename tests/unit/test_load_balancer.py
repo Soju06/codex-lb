@@ -19,9 +19,11 @@ from app.core.balancer import (
     ROUTING_POLICY_PRESERVE,
     AccountState,
     RoutingCost,
+    effective_forced_refresh_permanent_code,
     handle_permanent_failure,
     handle_quota_exceeded,
     handle_rate_limit,
+    permanent_failure_code_blocks_routing,
     plausible_rate_limit_reset_at,
     select_account,
 )
@@ -1906,6 +1908,67 @@ def test_select_account_keeps_reauth_account_with_only_revoked_refresh_token():
 
     assert result.account is not None
     assert result.account.account_id == "refresh-revoked"
+
+
+def test_handle_permanent_failure_blocks_routing_for_token_expired_despite_future_expiry():
+    now = 1_700_000_000.0
+    expired_early = AccountState(
+        "expired-early",
+        AccountStatus.ACTIVE,
+        used_percent=5.0,
+        access_token_expires_at=now + 86_400.0,
+    )
+    handle_permanent_failure(expired_early, "token_expired")
+    assert expired_early.status == AccountStatus.REAUTH_REQUIRED
+    assert expired_early.deactivation_reason == "Authentication token expired - re-login required"
+    assert expired_early.blocks_routing is True
+
+    refresh_only = AccountState(
+        "refresh-only",
+        AccountStatus.REAUTH_REQUIRED,
+        used_percent=50.0,
+        deactivation_reason="Refresh token expired - re-login required",
+        access_token_expires_at=now + 86_400.0,
+    )
+    healthy = AccountState("healthy", AccountStatus.ACTIVE, used_percent=80.0)
+
+    only_expired = select_account([expired_early], now=now)
+    assert only_expired.account is None
+    assert only_expired.error_message == "All accounts require re-authentication"
+
+    picked_healthy = select_account([expired_early, healthy], now=now)
+    assert picked_healthy.account is not None
+    assert picked_healthy.account.account_id == "healthy"
+
+    picked_refresh_only = select_account([expired_early, refresh_only], now=now)
+    assert picked_refresh_only.account is not None
+    assert picked_refresh_only.account.account_id == "refresh-only"
+
+
+def test_effective_forced_refresh_permanent_code_preserves_upstream_token_rejection():
+    assert permanent_failure_code_blocks_routing("token_expired") is True
+    assert permanent_failure_code_blocks_routing("refresh_token_expired") is False
+    assert (
+        effective_forced_refresh_permanent_code(
+            "refresh_token_invalidated",
+            upstream_error_code="token_expired",
+        )
+        == "token_expired"
+    )
+    assert (
+        effective_forced_refresh_permanent_code(
+            "refresh_token_invalidated",
+            upstream_error_code="invalid_api_key",
+        )
+        == "refresh_token_invalidated"
+    )
+    assert (
+        effective_forced_refresh_permanent_code(
+            "account_deactivated",
+            upstream_error_code="token_expired",
+        )
+        == "account_deactivated"
+    )
 
 
 def test_handle_permanent_failure_sets_reason_for_account_deactivated():

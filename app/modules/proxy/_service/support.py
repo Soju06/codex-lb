@@ -734,6 +734,22 @@ class _WebSocketTransientRefreshFailover(Exception):
         self.account_id = account_id
 
 
+class _WebSocketPermanentRefreshFailover(Exception):
+    """Signals the WebSocket connect loop to fail over after a permanent refresh error.
+
+    Raised when a permanent ``RefreshError`` occurs on a movable request (not
+    hard-pinned to a required account). The loop releases the failed account's
+    stream lease, excludes it from remaining attempts, and continues with other
+    routable accounts, surfacing a 401 ``invalid_api_key`` if no replacement
+    account succeeds.
+    """
+
+    def __init__(self, account_id: str, message: str | None) -> None:
+        super().__init__(account_id)
+        self.account_id = account_id
+        self.message = message
+
+
 # ---- Refresh-claim contention failover helpers -----------------------------
 #
 # A transient cross-replica refresh contention (``is_transient_refresh_contention``:

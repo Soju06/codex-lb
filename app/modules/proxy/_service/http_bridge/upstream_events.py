@@ -373,7 +373,11 @@ async def _update_http_bridge_operation_state(
         if not marked:
             remaining_budget = _remaining_http_bridge_handoff_wait_seconds(service, request_state)
             if remaining_budget is None or remaining_budget > 0.0:
-                await _await_http_bridge_replacement_handoffs(session, timeout=remaining_budget)
+                await _await_http_bridge_replacement_handoffs(
+                    session,
+                    timeout=remaining_budget,
+                    scheduler=scheduler_for(service),
+                )
                 refreshed_epoch = _http_bridge_operation_owner_epoch(session)
                 if isinstance(refreshed_epoch, int) and refreshed_epoch > owner_epoch:
                     owner_epoch = refreshed_epoch
@@ -752,7 +756,11 @@ async def _persist_http_bridge_operation_event(
 
                 async def retry_terminal_append_capturing_error() -> tuple[Any | None, int, Exception | None]:
                     try:
-                        await _await_http_bridge_replacement_handoffs(session, timeout=remaining_handoff_budget)
+                        await _await_http_bridge_replacement_handoffs(
+                            session,
+                            timeout=remaining_handoff_budget,
+                            scheduler=scheduler,
+                        )
                         refreshed_epoch = _http_bridge_operation_owner_epoch(session)
                         if isinstance(refreshed_epoch, int) and refreshed_epoch > owner_epoch:
                             return (

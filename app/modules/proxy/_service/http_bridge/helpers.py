@@ -2167,6 +2167,7 @@ async def _await_http_bridge_replacement_handoffs(
     session: "_HTTPBridgeSession | None",
     *,
     timeout: float | None = None,
+    scheduler: Scheduler = REAL_SCHEDULER,
 ) -> None:
     if session is None:
         return
@@ -2207,7 +2208,7 @@ async def _await_http_bridge_replacement_handoffs(
         await _wait_all()
         return
     try:
-        await asyncio.wait_for(_wait_all(), timeout=timeout)
+        await scheduler.wait_for(_wait_all(), timeout=timeout)
     except TimeoutError:
         return
 

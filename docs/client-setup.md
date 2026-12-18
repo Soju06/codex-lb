@@ -4,6 +4,8 @@ Point any OpenAI-compatible client at codex-lb. If [API key auth](api-keys.md) i
 
 Model availability is discovered from the upstream Codex model catalog and can vary by account plan, workspace, rollout, and upstream deprecation state. Prefer the live `GET /v1/models` or `GET /backend-api/codex/models` response over a copied static table when configuring clients or API-key model allowlists.
 
+Codex non-streaming `gpt-image-2` requests use the native Images endpoints without a text host. Streaming, legacy models and `/v1/images/*` use the Responses adapter. There is no cross-API retry.
+
 Images use a separate compatibility route: `gpt-image-*` models may be absent
 from that catalog even when `POST /v1/images/generations` and
 `POST /v1/images/edits` are available. Do not use catalog absence alone to

@@ -2094,6 +2094,16 @@
       "contributions": [
         "code"
       ]
+    },
+    {
+      "login": "Lyedok",
+      "name": "Alexander Nefedov",
+      "avatar_url": "https://avatars.githubusercontent.com/u/37242252?v=4",
+      "profile": "https://github.com/Lyedok",
+      "contributions": [
+        "code",
+        "test"
+      ]
     }
   ],
   "contributorsPerLine": 7,

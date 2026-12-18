@@ -348,7 +348,7 @@ def apply_api_key_enforcement(
     """
     context_identity = context_dispatch_identity_for_request(payload) if isinstance(payload, ResponsesRequest) else None
     try:
-        payload.input = expand_history_input(
+        expanded_input = expand_history_input(
             payload.input,
             (payload.model_extra or {}).get("client_metadata"),
             api_key,
@@ -361,6 +361,17 @@ def apply_api_key_enforcement(
         )
         error.status_code = exc.status_code
         raise error from None
+    if (
+        isinstance(payload, ResponsesRequest)
+        and isinstance(payload.input, list)
+        and isinstance(expanded_input, list)
+        and payload.input is payload._codex_lb_raw_tool_output_input_ref
+        and len(expanded_input) == len(payload.input)
+    ):
+        # History expansion rewrites nested tool-output content in place per index
+        # without shifting top-level items, so preserve replay-safety tracking.
+        payload._codex_lb_raw_tool_output_input_ref = expanded_input
+    payload.input = expanded_input
     update_efforts = _client_configuration_update_efforts(payload.input)
     update_effort = update_efforts[-1] if update_efforts else None
     request_reasoning_effort = payload._codex_lb_request_reasoning_effort or _client_reasoning_effort(payload)

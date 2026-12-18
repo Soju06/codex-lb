@@ -6,7 +6,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.modules.proxy.http_bridge_event_batcher import HttpBridgeOperationEventBatcher
+from app.modules.proxy.http_bridge_event_batcher import (
+    HttpBridgeOperationEventBatcher,
+    TerminalOperationEventAppendResult,
+)
 
 
 class _FakeDurableBridge:
@@ -1012,5 +1015,54 @@ async def test_advance_session_owner_epoch_updates_pending_and_future_enqueues()
                 break
             await asyncio.sleep(0)
         assert durable.finalized == ["op-1"]
+    finally:
+        await batcher.close()
+
+
+@pytest.mark.asyncio
+async def test_terminal_append_uses_write_epoch_for_spool_finalization() -> None:
+    class _FinalizeRecordingDurableBridge(_FakeDurableBridge):
+        def __init__(self) -> None:
+            super().__init__()
+            self.finalize_kwargs: list[dict[str, object]] = []
+
+        async def finalize_operation_event_spool(self, **kwargs) -> bool:
+            self.finalize_kwargs.append(dict(kwargs))
+            return await super().finalize_operation_event_spool(**kwargs)
+
+    durable = _FinalizeRecordingDurableBridge()
+    batcher = HttpBridgeOperationEventBatcher(
+        durable,
+        max_bytes=1024,
+        batch_size=8,
+        flush_interval_seconds=60.0,
+        max_pending_events=32,
+    )
+    try:
+        await _enqueue(batcher, "pre-advance")
+        await batcher.advance_session_owner_epoch(
+            session_id="session-1",
+            instance_id="instance-1",
+            previous_owner_epoch=1,
+            new_owner_epoch=2,
+        )
+        terminal = await batcher.append_terminal_event(
+            operation_id="op-1",
+            session_id="session-1",
+            instance_id="instance-1",
+            owner_epoch=1,
+            event_text="terminal",
+            max_bytes=1024,
+            state="completed",
+            response_id="resp-1",
+        )
+        assert terminal == TerminalOperationEventAppendResult(persisted=True, settlement_required=False)
+        assert terminal.owner_epoch == 2
+        for _ in range(10):
+            if durable.finalize_kwargs:
+                break
+            await asyncio.sleep(0)
+        assert len(durable.finalize_kwargs) == 1
+        assert durable.finalize_kwargs[0]["owner_epoch"] == 2
     finally:
         await batcher.close()

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from app.core.config.settings import get_settings
@@ -27,6 +27,7 @@ class _PendingOperationEvent:
 class TerminalOperationEventAppendResult:
     persisted: bool
     settlement_required: bool = False
+    owner_epoch: int | None = field(default=None, compare=False)
 
     def __bool__(self) -> bool:
         return self.persisted
@@ -397,7 +398,9 @@ class HttpBridgeOperationEventBatcher:
                     operation_id=operation_id,
                     session_id=session_id,
                     instance_id=instance_id,
-                    owner_epoch=effective_epoch,
+                    owner_epoch=(
+                        append_result.owner_epoch if append_result.owner_epoch is not None else effective_epoch
+                    ),
                     expected_state=state,
                 )
             return append_result
@@ -445,12 +448,13 @@ class HttpBridgeOperationEventBatcher:
                 return TerminalOperationEventAppendResult(persisted=False, settlement_required=True)
             if dropped:
                 return TerminalOperationEventAppendResult(persisted=False, settlement_required=True)
+            write_epoch = context.owner_epoch
             if self._spool_format == HTTP_BRIDGE_SPOOL_FORMAT_CHUNKS_V2:
                 persisted = await self._durable_bridge.append_terminal_operation_chunk(
                     operation_id=operation_id,
                     session_id=context.session_id,
                     instance_id=context.instance_id,
-                    owner_epoch=context.owner_epoch,
+                    owner_epoch=write_epoch,
                     event_text=event_text,
                     max_bytes=max_bytes,
                     state=state,
@@ -463,7 +467,7 @@ class HttpBridgeOperationEventBatcher:
                     operation_id=operation_id,
                     session_id=context.session_id,
                     instance_id=context.instance_id,
-                    owner_epoch=context.owner_epoch,
+                    owner_epoch=write_epoch,
                     event_text=event_text,
                     max_bytes=max_bytes,
                     state=state,
@@ -475,6 +479,7 @@ class HttpBridgeOperationEventBatcher:
             return TerminalOperationEventAppendResult(
                 persisted=terminal_persisted,
                 settlement_required=not terminal_persisted,
+                owner_epoch=write_epoch,
             )
         except asyncio.CancelledError:
             raise

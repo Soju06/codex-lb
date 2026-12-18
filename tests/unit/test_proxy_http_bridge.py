@@ -62551,3 +62551,264 @@ async def test_http_bridge_turn_state_owner_keeps_precreated_model_rejection_wit
     error_obj = response_obj["error"]
     assert isinstance(error_obj, dict)
     assert error_obj["code"] == "model_not_found"
+
+
+@pytest.mark.asyncio
+async def test_chained_replacement_epoch_survives_middle_session_close() -> None:
+    from app.modules.proxy._service.http_bridge.helpers import _close_http_bridge_session_resources
+    from app.modules.proxy._service.http_bridge.session_registry import _link_retired_busy_codex_bridge_predecessor
+    from app.modules.proxy._service.support import _http_bridge_operation_owner_epoch
+
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    session_a = _make_bridge_session(key_value="chain-epoch")
+    session_b = _make_bridge_session(key_value="chain-epoch")
+    session_c = _make_bridge_session(key_value="chain-epoch")
+    for epoch, sess in enumerate((session_a, session_b, session_c), start=1):
+        sess.durable_session_id = "dur-chain-1"
+        sess.durable_owner_epoch = epoch
+
+    await _link_retired_busy_codex_bridge_predecessor(service, session_a, session_b)
+    await _link_retired_busy_codex_bridge_predecessor(service, session_b, session_c)
+    assert _http_bridge_operation_owner_epoch(session_a) == 3
+
+    await _close_http_bridge_session_resources(service, session_b, release_durable_session=False)
+    assert session_a.durable_operation_successor is session_c
+    assert _http_bridge_operation_owner_epoch(session_a) == 3
+
+    await _close_http_bridge_session_resources(service, session_c, release_durable_session=False)
+    assert session_a.durable_operation_successor is None
+    assert _http_bridge_operation_owner_epoch(session_a) == 3
+
+
+@pytest.mark.asyncio
+async def test_replace_busy_codex_session_skips_retire_at_max_sessions_capacity(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    service._ring_membership = None
+    key = proxy_service._HTTPBridgeSessionKey("thread_header", "busy-max-1", None)
+    existing = _make_bridge_session(key_value="busy-max-1")
+    existing.key = key
+    existing.codex_session = True
+    existing.request_model = "gpt-5.4"
+    existing.downstream_turn_state = "http_turn_busy_cap"
+    existing.downstream_turn_state_aliases.add("http_turn_busy_cap")
+    existing.pending_requests.append(
+        proxy_service._WebSocketRequestState(
+            request_id="req_busy_cap",
+            model="gpt-5.4",
+            service_tier=None,
+            reasoning_effort=None,
+            api_key_reservation=None,
+            started_at=1.0,
+            event_queue=asyncio.Queue(),
+        )
+    )
+    existing.queued_request_count = 1
+    service._http_bridge_sessions[key] = existing
+    alias_key = proxy_service._http_bridge_turn_state_alias_key("http_turn_busy_cap", None)
+    service._http_bridge_turn_state_index[alias_key] = key
+    service._refresh_durable_http_bridge_session = AsyncMock()
+    create = AsyncMock()
+    monkeypatch.setattr(service, "_prune_http_bridge_sessions_locked", Mock(return_value=[]))
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: _make_app_settings())
+    monkeypatch.setattr(service, "_create_http_bridge_session", create)
+
+    resolved = await service._get_or_create_http_bridge_session(
+        key,
+        headers={"x-codex-turn-state": "http_turn_busy_cap"},
+        affinity=proxy_service._AffinityPolicy(key="busy-max-1", kind=proxy_service.StickySessionKind.CODEX_SESSION),
+        api_key=None,
+        request_model="gpt-5.4",
+        idle_ttl_seconds=120.0,
+        max_sessions=1,
+        replace_busy_codex_session=True,
+    )
+    assert resolved is existing
+    assert existing.upstream_control.retire_after_drain is False
+    assert existing.upstream_control.reconnect_requested is False
+    create.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_lagging_durable_lookup_awaits_replacement_handoff_for_operation_updates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.modules.proxy._service.http_bridge.session_registry import _link_retired_busy_codex_bridge_predecessor
+    from app.modules.proxy._service.http_bridge.upstream_events import (
+        _persist_http_bridge_operation_event,
+        _update_http_bridge_operation_state,
+    )
+    from app.modules.proxy.http_bridge_event_batcher import TerminalOperationEventAppendResult
+
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    predecessor = _make_bridge_session(key_value="handoff-race")
+    successor = _make_bridge_session(key_value="handoff-race")
+    predecessor.durable_session_id = "dur-race-1"
+    predecessor.durable_owner_epoch = 1
+    successor.durable_session_id = "dur-race-1"
+    successor.durable_owner_epoch = 2
+
+    handoff_event = asyncio.Event()
+    predecessor.pending_replacement_handoff_events.add(handoff_event)
+
+    update_epochs: list[int] = []
+    append_epochs: list[int] = []
+    settle_epochs: list[int] = []
+
+    async def update_operation(**kwargs: Any) -> bool:
+        epoch = int(kwargs["owner_epoch"])
+        update_epochs.append(epoch)
+        return epoch >= 2
+
+    async def append_terminal_event(**kwargs: Any) -> TerminalOperationEventAppendResult:
+        epoch = int(kwargs["owner_epoch"])
+        append_epochs.append(epoch)
+        return TerminalOperationEventAppendResult(
+            persisted=False,
+            settlement_required=(epoch >= 2),
+            owner_epoch=epoch,
+        )
+
+    async def settle_terminal_event(**kwargs: Any) -> bool:
+        epoch = int(kwargs["owner_epoch"])
+        settle_epochs.append(epoch)
+        return True
+
+    service._durable_bridge = cast(Any, SimpleNamespace(update_operation=update_operation))
+    service._http_bridge_operation_event_batcher = cast(
+        Any,
+        SimpleNamespace(
+            append_terminal_event=append_terminal_event,
+            settle_terminal_event=settle_terminal_event,
+        ),
+    )
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: _make_app_settings())
+
+    req_state = proxy_service._WebSocketRequestState(
+        request_id="req_race_1",
+        model="gpt-5.4",
+        service_tier=None,
+        reasoning_effort=None,
+        api_key_reservation=None,
+        started_at=1.0,
+        event_queue=asyncio.Queue(),
+        operation_id="op-race-1",
+    )
+
+    update_task = asyncio.create_task(
+        _update_http_bridge_operation_state(
+            service,
+            predecessor,
+            req_state,
+            state="completed",
+            response_id="resp-race-1",
+        )
+    )
+    await asyncio.sleep(0)
+    await _link_retired_busy_codex_bridge_predecessor(service, predecessor, successor)
+    handoff_event.set()
+    predecessor.pending_replacement_handoff_events.discard(handoff_event)
+    await update_task
+    assert update_epochs == [1, 2]
+    assert req_state.operation_persisted_response_id == "resp-race-1"
+
+    predecessor.durable_operation_successor = None
+    predecessor.durable_operation_promoted_epoch = None
+    handoff_event_2 = asyncio.Event()
+    predecessor.pending_replacement_handoff_events.add(handoff_event_2)
+    req_state_2 = proxy_service._WebSocketRequestState(
+        request_id="req_race_2",
+        model="gpt-5.4",
+        service_tier=None,
+        reasoning_effort=None,
+        api_key_reservation=None,
+        started_at=1.0,
+        event_queue=asyncio.Queue(),
+        operation_id="op-race-2",
+        response_id="resp-race-2",
+    )
+    spool_task = asyncio.create_task(
+        _persist_http_bridge_operation_event(
+            service,
+            predecessor,
+            req_state_2,
+            "data: {}\n\n",
+            terminal=True,
+            terminal_state="completed",
+        )
+    )
+    await asyncio.sleep(0)
+    await _link_retired_busy_codex_bridge_predecessor(service, predecessor, successor)
+    handoff_event_2.set()
+    predecessor.pending_replacement_handoff_events.discard(handoff_event_2)
+    await spool_task
+    assert append_epochs == [1, 2]
+    assert settle_epochs == [2]
+
+
+@pytest.mark.asyncio
+async def test_predecessor_close_never_releases_successor_lease_in_recovery_retry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from app.modules.proxy._service.http_bridge import upstream_events
+
+    released_calls: list[dict[str, Any]] = []
+
+    async def mark_replayed(**kwargs: Any) -> bool:
+        del kwargs
+        return True
+
+    async def release_live_session(**kwargs: Any) -> None:
+        released_calls.append(dict(kwargs))
+
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    service._durable_bridge = cast(
+        Any,
+        SimpleNamespace(
+            mark_recovery_attempt_replayed=mark_replayed,
+            release_live_session=release_live_session,
+        ),
+    )
+    monkeypatch.setattr(upstream_events, "_HTTP_BRIDGE_RECOVERY_SETTLEMENT_RETRY_DELAYS", (0.0,))
+    monkeypatch.setattr(upstream_events, "_wait_for_http_bridge_recovery_settlement_retry", AsyncMock())
+
+    closed_predecessor = _make_bridge_session(key_value="rec-lease")
+    closed_predecessor.durable_session_id = "dur-rec-1"
+    closed_predecessor.durable_owner_epoch = 1
+    closed_predecessor.durable_operation_promoted_epoch = 2
+    closed_predecessor.closed = True
+
+    await upstream_events._retry_http_bridge_recovery_settlement(
+        service,
+        closed_predecessor,
+        session_id="dur-rec-1",
+        api_key_id=None,
+        instance_id="inst-1",
+        owner_epoch=2,
+        origin_session_owner_epoch=1,
+        request_fingerprint="fp-1",
+        response_id="resp-1",
+        release_origin_lease=False,
+    )
+    assert released_calls == []
+
+    unpromoted_closed = _make_bridge_session(key_value="rec-lease-unpromoted")
+    unpromoted_closed.durable_session_id = "dur-rec-2"
+    unpromoted_closed.durable_owner_epoch = 1
+    unpromoted_closed.closed = True
+
+    await upstream_events._retry_http_bridge_recovery_settlement(
+        service,
+        unpromoted_closed,
+        session_id="dur-rec-2",
+        api_key_id=None,
+        instance_id="inst-1",
+        owner_epoch=1,
+        origin_session_owner_epoch=1,
+        request_fingerprint="fp-2",
+        response_id="resp-2",
+        release_origin_lease=False,
+    )
+    assert len(released_calls) == 1
+    assert released_calls[0]["owner_epoch"] == 1

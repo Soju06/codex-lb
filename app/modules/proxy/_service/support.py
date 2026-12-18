@@ -5,6 +5,7 @@ import inspect
 import logging
 import re
 import time
+import weakref
 from collections import deque
 from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from contextvars import ContextVar, Token
@@ -1645,6 +1646,9 @@ class _HTTPBridgeSession:
     # durable_session_id when retiring an active busy session. Used only for
     # operation terminal settlement, never for lease renewal/release.
     durable_operation_successor: "_HTTPBridgeSession | None" = None
+    durable_operation_promoted_epoch: int | None = None
+    durable_operation_predecessor_ref: weakref.ReferenceType["_HTTPBridgeSession"] | None = None
+    pending_replacement_handoff_events: set[asyncio.Event] = field(default_factory=set)
 
     def require_send_settled(self) -> None:
         claim = self.send_settlement_claimed
@@ -1678,6 +1682,9 @@ def _http_bridge_operation_owner_epoch(session: Any) -> int | None:
     owner_epoch = getattr(session, "durable_owner_epoch", None)
     if session_id is None or owner_epoch is None:
         return owner_epoch
+    promoted = getattr(session, "durable_operation_promoted_epoch", None)
+    if isinstance(promoted, int) and promoted > owner_epoch:
+        owner_epoch = promoted
     seen: set[int] = set()
     curr: Any = session
     while True:
@@ -1692,6 +1699,16 @@ def _http_bridge_operation_owner_epoch(session: Any) -> int | None:
             and successor_epoch > owner_epoch
         ):
             owner_epoch = successor_epoch
+        curr_promoted = getattr(curr, "durable_operation_promoted_epoch", None)
+        if isinstance(curr_promoted, int) and curr_promoted > owner_epoch:
+            owner_epoch = curr_promoted
+        succ_promoted = getattr(successor, "durable_operation_promoted_epoch", None)
+        if (
+            getattr(successor, "durable_session_id", None) == session_id
+            and isinstance(succ_promoted, int)
+            and succ_promoted > owner_epoch
+        ):
+            owner_epoch = succ_promoted
         curr = successor
     return owner_epoch
 

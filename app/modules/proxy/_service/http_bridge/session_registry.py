@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import weakref
 from collections.abc import Callable, Mapping
 from datetime import timedelta
 from typing import Any
@@ -25,10 +26,13 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _abort_http_bridge_inflight_creation_by_future_locked,
     _abort_http_bridge_inflight_creation_locked,
     _await_task_deferring_cancellation,
+    _claim_durable_http_bridge_session_for_marker,
     _fail_http_bridge_inflight_marker_for_waiters,
     _forget_http_bridge_denied_anchor_fence_owner,
+    _has_http_bridge_replacement_capacity_locked,
     _http_bridge_allow_durable_takeover,
     _http_bridge_capacity_after_planned_closes,
+    _http_bridge_claim_allows_takeover,
     _http_bridge_durable_lease_ttl_seconds,
     _http_bridge_live_previous_response_alias_owner,
     _http_bridge_live_turn_state_alias_owner,
@@ -55,7 +59,11 @@ from app.modules.proxy._service.http_bridge.service_stubs import (
     _service_get_settings,
 )
 from app.modules.proxy._service.observability import _hash_identifier
-from app.modules.proxy._service.support import _HTTPBridgeSession, _HTTPBridgeSessionKey
+from app.modules.proxy._service.support import (
+    _http_bridge_operation_owner_epoch,
+    _HTTPBridgeSession,
+    _HTTPBridgeSessionKey,
+)
 from app.modules.proxy.affinity import _AffinityPolicy, _extract_model_class
 from app.modules.proxy.continuity import (
     HTTP_BRIDGE_ACCOUNT_NEUTRAL_REPLAY_REBINDABLE_KINDS,
@@ -946,6 +954,9 @@ def _maybe_retire_busy_codex_bridge_session(
     replace_busy_codex_session: bool,
     previous_response_id: str | None,
     request_model: str | None,
+    *,
+    max_sessions: int | None = None,
+    model_transition_parent_key: _HTTPBridgeSessionKey | None = None,
 ) -> bool:
     if (
         not reusable
@@ -957,6 +968,14 @@ def _maybe_retire_busy_codex_bridge_session(
         or not existing.pending_requests
         or existing.queued_request_count > len(existing.pending_requests)
         or existing.admission_waiter_count > 0
+        or (
+            max_sessions is not None
+            and not _has_http_bridge_replacement_capacity_locked(
+                service,
+                max_sessions=max_sessions,
+                model_transition_parent_key=model_transition_parent_key,
+            )
+        )
     ):
         return False
     existing.upstream_control.reconnect_requested = True
@@ -995,6 +1014,13 @@ async def _link_retired_busy_codex_bridge_predecessor(
     ):
         return
     predecessor.durable_operation_successor = successor
+    successor.durable_operation_predecessor_ref = weakref.ref(predecessor)
+    promoted_epoch = _http_bridge_operation_owner_epoch(successor)
+    if isinstance(promoted_epoch, int) and (
+        predecessor.durable_operation_promoted_epoch is None
+        or promoted_epoch > predecessor.durable_operation_promoted_epoch
+    ):
+        predecessor.durable_operation_promoted_epoch = promoted_epoch
     advance = getattr(
         getattr(service, "_http_bridge_operation_event_batcher", None),
         "advance_session_owner_epoch",
@@ -1007,3 +1033,40 @@ async def _link_retired_busy_codex_bridge_predecessor(
             previous_owner_epoch=predecessor.durable_owner_epoch,
             new_owner_epoch=successor.durable_owner_epoch,
         )
+
+
+async def _claim_and_link_durable_http_bridge_session_for_marker(
+    service: Any,
+    key: _HTTPBridgeSessionKey,
+    inflight_future: asyncio.Future[_HTTPBridgeSession] | None,
+    created_session: _HTTPBridgeSession,
+    *,
+    durable_lookup: DurableBridgeLookup | None,
+    drain_recovery_rebind: bool,
+    force_durable_takeover: bool,
+    same_replica_durable_predecessor: bool,
+    replaced_busy_predecessor: _HTTPBridgeSession | None,
+) -> None:
+    claim_kwargs: dict[str, Any] = {
+        "allow_takeover": not drain_recovery_rebind
+        and _http_bridge_claim_allows_takeover(
+            durable_lookup,
+            force=force_durable_takeover,
+        ),
+        "force_owner_epoch_advance": (force_durable_takeover or same_replica_durable_predecessor),
+    }
+    if durable_lookup is not None and _http_bridge_allow_durable_takeover(durable_lookup):
+        claim_kwargs["record_restart_takeover"] = True
+    handoff_event: asyncio.Event | None = None
+    if replaced_busy_predecessor is not None:
+        handoff_event = asyncio.Event()
+        replaced_busy_predecessor.pending_replacement_handoff_events.add(handoff_event)
+    try:
+        await _claim_durable_http_bridge_session_for_marker(
+            service, key, inflight_future, created_session, **claim_kwargs
+        )
+        await _link_retired_busy_codex_bridge_predecessor(service, replaced_busy_predecessor, created_session)
+    finally:
+        if replaced_busy_predecessor is not None and handoff_event is not None:
+            handoff_event.set()
+            replaced_busy_predecessor.pending_replacement_handoff_events.discard(handoff_event)

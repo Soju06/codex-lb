@@ -73,6 +73,7 @@ from app.modules.proxy._service.http_bridge.accepted_replay import (
 )
 from app.modules.proxy._service.http_bridge.helpers import (
     _HTTP_BRIDGE_MISSING_RESPONSE_CREATED_TIMEOUT_DETAIL,
+    _await_http_bridge_replacement_handoffs,
     _await_task_deferring_cancellation,
     _forget_http_bridge_denied_anchor_fence,
     _http_bridge_abandonment_may_settle_circuit,
@@ -362,6 +363,19 @@ async def _update_http_bridge_operation_state(
             state=state,
             response_id=response_id,
         )
+        if not marked:
+            await _await_http_bridge_replacement_handoffs(session)
+            refreshed_epoch = _http_bridge_operation_owner_epoch(session)
+            if isinstance(refreshed_epoch, int) and refreshed_epoch > owner_epoch:
+                owner_epoch = refreshed_epoch
+                marked = await update_operation(
+                    operation_id=operation_id,
+                    session_id=session_id,
+                    instance_id=_service_get_settings().http_responses_session_bridge_instance_id,
+                    owner_epoch=owner_epoch,
+                    state=state,
+                    response_id=response_id,
+                )
         if marked and response_id is not None:
             request_state.operation_persisted_response_id = response_id
             _signal_http_bridge_idle_replay_progress(request_state)
@@ -716,6 +730,28 @@ async def _persist_http_bridge_operation_event(
                 raise append_error
             persisted = bool(append_result)
             if not persisted:
+                await _await_http_bridge_replacement_handoffs(session)
+                refreshed_epoch = _http_bridge_operation_owner_epoch(session)
+                if isinstance(refreshed_epoch, int) and refreshed_epoch > owner_epoch:
+                    owner_epoch = refreshed_epoch
+                    append_result = await append_terminal_batch(
+                        operation_id=operation_id,
+                        session_id=session_id,
+                        instance_id=instance_id,
+                        owner_epoch=owner_epoch,
+                        event_text=event_block,
+                        max_bytes=int(
+                            getattr(
+                                _service_get_settings(),
+                                "http_responses_session_bridge_operation_event_spool_max_bytes",
+                                2 * 1024 * 1024,
+                            )
+                        ),
+                        state=terminal_state,
+                        response_id=response_id,
+                    )
+                    persisted = bool(append_result)
+            if not persisted:
                 logger.info("HTTP bridge terminal event spool became incomplete operation_id=%s", operation_id)
             settlement_required = bool(getattr(append_result, "settlement_required", False))
             if settlement_required:
@@ -732,11 +768,18 @@ async def _persist_http_bridge_operation_event(
 
                 async def settle_terminal_append_failure() -> None:
                     if callable(settle_terminal_batch):
+                        await _await_http_bridge_replacement_handoffs(session)
+                        epoch_candidates = (
+                            owner_epoch,
+                            getattr(append_result, "owner_epoch", None),
+                            _http_bridge_operation_owner_epoch(session),
+                        )
+                        settle_owner_epoch = max(epoch for epoch in epoch_candidates if isinstance(epoch, int))
                         await settle_terminal_batch(
                             operation_id=operation_id,
                             session_id=session_id,
                             instance_id=instance_id,
-                            owner_epoch=owner_epoch,
+                            owner_epoch=settle_owner_epoch,
                             state=terminal_state,
                             expected_response_id=expected_response_id,
                             alternate_expected_response_id=alternate_expected_response_id,
@@ -857,6 +900,7 @@ async def _retry_http_bridge_recovery_settlement(
     api_key_id: str | None,
     instance_id: str,
     owner_epoch: int,
+    origin_session_owner_epoch: int | None = None,
     request_fingerprint: str,
     response_id: str | None,
     release_origin_lease: bool,
@@ -874,6 +918,7 @@ async def _retry_http_bridge_recovery_settlement(
         try:
             effective_epoch = owner_epoch
             if session is not None and getattr(session, "durable_session_id", None) == session_id:
+                await _await_http_bridge_replacement_handoffs(session)
                 successor_epoch = _http_bridge_operation_owner_epoch(session)
                 if isinstance(successor_epoch, int) and successor_epoch > effective_epoch:
                     effective_epoch = successor_epoch
@@ -885,11 +930,10 @@ async def _retry_http_bridge_recovery_settlement(
                 request_fingerprint=request_fingerprint,
                 response_id=response_id,
             )
-            if (
-                marked
-                and effective_epoch == owner_epoch
-                and (release_origin_lease or getattr(session, "closed", False))
-            ):
+            can_release_session_lease = getattr(session, "closed", False) and (
+                origin_session_owner_epoch is None or effective_epoch == origin_session_owner_epoch
+            )
+            if marked and effective_epoch == owner_epoch and (release_origin_lease or can_release_session_lease):
                 try:
                     await service._durable_bridge.release_live_session(
                         session_id=session_id,
@@ -4698,6 +4742,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                             api_key_id=session.key.api_key_id,
                             instance_id=_service_get_settings().http_responses_session_bridge_instance_id,
                             owner_epoch=recovery_attempt_owner_epoch,
+                            origin_session_owner_epoch=getattr(session, "durable_owner_epoch", None),
                             request_fingerprint=matched_request_state.recovery_attempt_fingerprint,
                             response_id=response_id,
                             release_origin_lease=(
@@ -4716,6 +4761,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                             api_key_id=session.key.api_key_id,
                             instance_id=_service_get_settings().http_responses_session_bridge_instance_id,
                             owner_epoch=recovery_attempt_owner_epoch,
+                            origin_session_owner_epoch=getattr(session, "durable_owner_epoch", None),
                             request_fingerprint=matched_request_state.recovery_attempt_fingerprint,
                             response_id=response_id,
                             release_origin_lease=(

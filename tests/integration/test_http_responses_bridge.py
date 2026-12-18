@@ -25024,8 +25024,8 @@ async def test_native_codex_proxy_injected_stale_anchor_recovers_with_same_owner
         assert _completed_response_id_from_sse(second.text) == "resp_proxy_anchor_recovered_1"
         replay_frame = json.loads(replay_upstream.sent_text[0])
         assert "previous_response_id" not in replay_frame
-        expected_effective_history = [item for item in full_history if item.get("role") != "developer"]
-        assert len(replay_frame["input"]) == len(expected_effective_history)
+        assert len(replay_frame["input"]) == len(full_history)
+        assert replay_frame["input"][1] == full_history[1]
         if not poison_quarantined:
             trimmed_frame = json.loads(rejecting_upstream.sent_text[0])
             assert trimmed_frame.get("previous_response_id") == "resp_proxy_injected_dead_1"

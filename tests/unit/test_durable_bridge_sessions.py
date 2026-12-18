@@ -4183,3 +4183,49 @@ async def test_durable_bridge_latest_turn_state_fallback_resolves_closed_row_and
         )
         is None
     )
+
+
+@pytest.mark.asyncio
+async def test_durable_bridge_latest_turn_state_fallback_fails_closed_on_ambiguous_active_owners(
+    coordinator: DurableBridgeSessionCoordinator,
+) -> None:
+    await coordinator.claim_live_session(
+        session_key_kind="thread_header",
+        session_key_value="thread-ambiguous-a",
+        api_key_id="key-1",
+        instance_id="instance-a",
+        owner_process_epoch="test-process",
+        lease_ttl_seconds=120.0,
+        account_id="acc-ambiguous-a",
+        model="gpt-5.4",
+        service_tier=None,
+        latest_turn_state="http_turn_ambiguous_active",
+        latest_response_id=None,
+        allow_takeover=True,
+    )
+    await coordinator.claim_live_session(
+        session_key_kind="thread_header",
+        session_key_value="thread-ambiguous-b",
+        api_key_id="key-1",
+        instance_id="instance-b",
+        owner_process_epoch="test-process",
+        lease_ttl_seconds=120.0,
+        account_id="acc-ambiguous-b",
+        model="gpt-5.4",
+        service_tier=None,
+        latest_turn_state="http_turn_ambiguous_active",
+        latest_response_id=None,
+        allow_takeover=True,
+    )
+
+    with pytest.raises(ProxyResponseError) as exc_info:
+        await coordinator.lookup_request_targets(
+            session_key_kind="turn_state_header",
+            session_key_value="http_turn_ambiguous_active",
+            api_key_id="key-1",
+            turn_state="http_turn_ambiguous_active",
+            session_header=None,
+            previous_response_id=None,
+        )
+
+    assert exc_info.value.status_code == 502

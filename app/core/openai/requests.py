@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from collections.abc import Iterable, Mapping
@@ -224,7 +225,8 @@ def extract_input_file_ids(input_value: JsonValue) -> set[str]:
         collect_part(item)
         for part in _json_parts(item.get("content")):
             collect_part(part)
-        if item.get("type") in _COMPACT_TOOL_CALL_OUTPUT_ITEM_TYPES:
+        item_type = item.get("type")
+        if isinstance(item_type, str) and item_type in _COMPACT_TOOL_CALL_OUTPUT_ITEM_TYPES:
             for part in _json_parts(item.get("output")):
                 collect_part(part)
     return file_ids
@@ -391,7 +393,18 @@ def _normalize_responses_input_instructions_with_positions(
             changed = True
             continue
         role = item_mapping.get("role")
-        if role not in ("system", "developer"):
+        if role == "developer":
+            # Upstream accepts developer messages in ``input`` and carries
+            # ``input`` forward across ``previous_response_id`` chains, whereas
+            # top-level ``instructions`` are per-request and dropped on the
+            # next chained turn (issue #2563). Keep developer messages in
+            # ``input``; default missing ``instructions`` to "" so the request
+            # still validates.
+            input_items.append(item)
+            if not isinstance(data.get("instructions"), str):
+                changed = True
+            continue
+        if role != "system":
             input_items.append(item)
             continue
         instruction_text, preserved_content = _split_responses_instruction_item_content(item_mapping)
@@ -704,11 +717,13 @@ class ResponsesTextControls(BaseModel):
 class ResponsesRequest(BaseModel):
     model_config = ConfigDict(extra="allow")
     _codex_lb_client_reasoning_effort: str | None = PrivateAttr(default=None)
+    _codex_lb_context_ciphertexts: set[str] = PrivateAttr(default_factory=set)
     _codex_lb_request_reasoning_effort: str | None = PrivateAttr(default=None)
     _codex_lb_configuration_update_effort: str | None = PrivateAttr(default=None)
     _codex_lb_provider_reasoning_effort_materialized: bool = PrivateAttr(default=False)
     _codex_lb_turn_state_owner_account_id: str | None = PrivateAttr(default=None)
     _codex_lb_turn_state_owner_lookup_completed: bool = PrivateAttr(default=False)
+    _codex_lb_turn_state_owner_required: bool = PrivateAttr(default=False)
     _codex_lb_hoisted_instruction_positions: tuple[int, ...] = PrivateAttr(default=())
     _codex_lb_raw_tool_output_ids: dict[int, JsonValue] = PrivateAttr(default_factory=dict)
     _codex_lb_raw_tool_output_input_ref: list[JsonValue] | None = PrivateAttr(default=None)
@@ -898,12 +913,44 @@ class ResponsesRequest(BaseModel):
             and self.input is self._codex_lb_raw_tool_output_input_ref
         ):
             payload["input"] = self.replay_safety_input()
-        return payload
+        return project_verified_context_outputs(payload, self._codex_lb_context_ciphertexts)
+
+
+def project_verified_context_outputs(payload: JsonObject, trusted_ciphertexts: set[str]) -> JsonObject:
+    # Only authenticated context-tool outputs issued by this proxy are
+    # transferable. Native reasoning and all unknown ciphertext stay fenced.
+    input_value = payload.get("input")
+    if trusted_ciphertexts and isinstance(input_value, list):
+        projected_items: list[JsonValue] | None = None
+        for item_index, item in enumerate(input_value):
+            if not isinstance(item, dict) or item.get("type") != "function_call_output":
+                continue
+            output = item.get("output")
+            if not isinstance(output, list):
+                continue
+            projected_output: list[JsonValue] | None = None
+            for index, part in enumerate(output):
+                if not isinstance(part, dict) or set(part) != {"type", "encrypted_content"}:
+                    continue
+                ciphertext = part.get("encrypted_content")
+                if part.get("type") == "encrypted_content" and isinstance(ciphertext, str):
+                    if hashlib.sha256(ciphertext.encode()).hexdigest() in trusted_ciphertexts:
+                        if projected_output is None:
+                            projected_output = list(output)
+                        projected_output[index] = {"type": "input_text", "text": "Verified context tool output"}
+            if projected_output is not None:
+                if projected_items is None:
+                    projected_items = list(input_value)
+                projected_items[item_index] = {**item, "output": projected_output}
+        if projected_items is not None:
+            payload = {**payload, "input": projected_items}
+    return payload
 
 
 class ResponsesCompactRequest(BaseModel):
     model_config = ConfigDict(extra="allow")
     _codex_lb_client_reasoning_effort: str | None = PrivateAttr(default=None)
+    _codex_lb_context_ciphertexts: set[str] = PrivateAttr(default_factory=set)
     _codex_lb_request_reasoning_effort: str | None = PrivateAttr(default=None)
     _codex_lb_configuration_update_effort: str | None = PrivateAttr(default=None)
 
@@ -1039,6 +1086,45 @@ _COMPACT_OMITTED_INLINE_IMAGE_TEXT = (
 )
 
 
+def normalize_configuration_update_wire_reasoning_efforts(
+    input_value: JsonValue | None,
+) -> list[JsonValue] | None:
+    """Return a copy of ``input_value`` with ``configuration_update`` ``persistent`` efforts mapped to ``disabled``.
+
+    Returns ``None`` when no item required normalization so callers avoid
+    unnecessary copies and leave existing ``"disabled"`` entries untouched.
+    """
+    if not is_json_list(input_value):
+        return None
+    normalized_items: list[JsonValue] | None = None
+    for index, item in enumerate(input_value):
+        if not is_json_mapping(item) or item.get("type") != "configuration_update":
+            continue
+        item_reasoning = item.get("reasoning")
+        if not is_json_mapping(item_reasoning):
+            continue
+        item_effort = item_reasoning.get("effort")
+        if not isinstance(item_effort, str) or item_effort.strip().lower() != "persistent":
+            continue
+        if normalized_items is None:
+            normalized_items = list(input_value)
+        copied_reasoning = dict(item_reasoning)
+        copied_reasoning["effort"] = "disabled"
+        copied_item = dict(item)
+        copied_item["reasoning"] = copied_reasoning
+        normalized_items[index] = copied_item
+    return normalized_items
+
+
+def normalize_configuration_update_wire_reasoning_efforts_in_payload(
+    payload: MutableJsonObject,
+) -> None:
+    """Normalize ``configuration_update`` ``persistent`` efforts to ``disabled`` on an outbound payload copy."""
+    normalized_input = normalize_configuration_update_wire_reasoning_efforts(payload.get("input"))
+    if normalized_input is not None:
+        payload["input"] = normalized_input
+
+
 def _strip_unsupported_fields(
     payload: MutableJsonObject,
     *,
@@ -1048,6 +1134,7 @@ def _strip_unsupported_fields(
     _normalize_service_tier_aliases(payload)
     _strip_subscription_prompt_cache_controls(payload)
     _sanitize_interleaved_reasoning_input(payload)
+    normalize_configuration_update_wire_reasoning_efforts_in_payload(payload)
     _strip_poisoned_local_compact_fallback_items(payload)
     if strip_replayed_tool_call_namespaces:
         strip_replayed_tool_call_namespaces_from_payload(payload)
@@ -2033,8 +2120,8 @@ def normalize_reasoning_aliases(payload: MutableJsonObject) -> None:
         reasoning_map = {}
 
     existing_effort = reasoning_map.get("effort")
-    if isinstance(existing_effort, str) and not existing_effort.strip():
-        reasoning_map.pop("effort")
+    if existing_effort is None or (isinstance(existing_effort, str) and not existing_effort.strip()):
+        reasoning_map.pop("effort", None)
 
     alias_effort = next(
         (
@@ -2073,7 +2160,7 @@ def _normalize_thinking_alias(
             return {"effort": "medium"}
     if isinstance(thinking, str):
         normalized = thinking.strip().lower()
-        if normalized in {"minimal", "low", "medium", "high", "xhigh", "max", "ultra"}:
+        if normalized in {"minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"}:
             return {"effort": normalized}
         if normalized in {"enabled", "true", "on"}:
             return {"effort": "medium"}

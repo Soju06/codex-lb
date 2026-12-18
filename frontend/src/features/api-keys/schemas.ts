@@ -37,7 +37,7 @@ export const TRAFFIC_CLASSES = ["foreground", "opportunistic"] as const;
 export type TrafficClass = (typeof TRAFFIC_CLASSES)[number];
 export const TRANSPORT_POLICY_OVERRIDES = ["smart", "always_http", "always_websocket"] as const;
 export type TransportPolicyOverride = (typeof TRANSPORT_POLICY_OVERRIDES)[number];
-export const REASONING_EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra"] as const;
+export const REASONING_EFFORTS = ["minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"] as const;
 export type ReasoningEffortType = (typeof REASONING_EFFORTS)[number];
 export const ENFORCED_REASONING_EFFORTS = ["none", ...REASONING_EFFORTS] as const;
 
@@ -47,6 +47,7 @@ export const ApiKeySchema = z.object({
   keyPrefix: z.string(),
   allowedModels: z.array(z.string()).nullable(),
   applyToCodexModel: z.boolean().default(false),
+  autoEnableAstraNotes: z.boolean().default(false),
   enforcedModel: z.string().nullable().default(null),
   allowedReasoningEfforts: z.array(z.enum(REASONING_EFFORTS)).nullable().default(null),
   trafficClass: z
@@ -86,6 +87,7 @@ export const ApiKeyCreateRequestSchema = z.object({
   name: z.string().min(1).max(128),
   allowedModels: z.array(z.string()).optional(),
   applyToCodexModel: z.boolean().optional(),
+  autoEnableAstraNotes: z.boolean().optional(),
   trafficClass: z.enum(TRAFFIC_CLASSES).optional(),
   transportPolicyOverride: z.enum(TRANSPORT_POLICY_OVERRIDES).nullable().optional(),
   enforcedModel: z.string().min(1).nullable().optional(),
@@ -111,6 +113,7 @@ export const ApiKeyUpdateRequestSchema = z.object({
   name: z.string().min(1).max(128).optional(),
   allowedModels: z.array(z.string()).nullable().optional(),
   applyToCodexModel: z.boolean().optional(),
+  autoEnableAstraNotes: z.boolean().optional(),
   trafficClass: z.enum(TRAFFIC_CLASSES).optional(),
   transportPolicyOverride: z.enum(TRANSPORT_POLICY_OVERRIDES).nullable().optional(),
   enforcedModel: z.string().min(1).nullable().optional(),

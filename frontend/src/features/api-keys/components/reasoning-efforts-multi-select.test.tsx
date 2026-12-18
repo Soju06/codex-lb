@@ -24,4 +24,22 @@ describe("ReasoningEffortsMultiSelect", () => {
 
     expect(onChange).toHaveBeenCalledWith(["low", "xhigh"]);
   });
+
+  it("includes persistent in canonical order", async () => {
+    const user = userEvent.setup();
+    const onChange = vi.fn();
+
+    renderWithProviders(
+      <ReasoningEffortsMultiSelect value={["xhigh"]} onChange={onChange} />,
+    );
+
+    await user.click(
+      screen.getByRole("button", {
+        name: "Allowed efforts: 1 effort selected",
+      }),
+    );
+    await user.click(screen.getByRole("menuitemcheckbox", { name: "Persistent" }));
+
+    expect(onChange).toHaveBeenCalledWith(["xhigh", "persistent"]);
+  });
 });

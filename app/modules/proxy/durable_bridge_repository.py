@@ -36,11 +36,13 @@ from app.db.models import (
 )
 from app.db.session import sqlite_writer_section
 from app.modules.proxy.account_eligibility import HARD_OWNER_UNAVAILABLE_STATUSES
+from app.modules.proxy.affinity import _is_synthesized_turn_state
 from app.modules.proxy.continuity import (
     HTTP_BRIDGE_ACCOUNT_NEUTRAL_REPLAY_KEY_PREFIX,
     HTTP_BRIDGE_ACCOUNT_NEUTRAL_REPLAY_KIND,
     HTTP_BRIDGE_ACCOUNT_NEUTRAL_REPLAY_REBINDABLE_KINDS,
     is_http_bridge_account_neutral_replay,
+    resolve_required_account_id,
 )
 from app.modules.proxy.durable_bridge_transcript_codec import (
     DURABLE_BRIDGE_TRANSCRIPT_MAX_EVENTS,
@@ -1015,18 +1017,41 @@ class DurableBridgeRepository:
             .where(
                 HttpBridgeSessionRecord.latest_turn_state == turn_state,
                 HttpBridgeSessionRecord.api_key_scope == api_key_scope,
-                HttpBridgeSessionRecord.state.in_((HttpBridgeSessionState.ACTIVE, HttpBridgeSessionState.DRAINING)),
+                or_(
+                    HttpBridgeSessionRecord.state.in_((HttpBridgeSessionState.ACTIVE, HttpBridgeSessionState.DRAINING)),
+                    and_(
+                        HttpBridgeSessionRecord.state == HttpBridgeSessionState.CLOSED,
+                        HttpBridgeSessionRecord.account_id.is_not(None),
+                        HttpBridgeSessionRecord.continuity_abandoned_at.is_(None),
+                    ),
+                ),
             )
             .order_by(
-                case((HttpBridgeSessionRecord.state == HttpBridgeSessionState.ACTIVE, 0), else_=1),
+                case(
+                    (HttpBridgeSessionRecord.state == HttpBridgeSessionState.ACTIVE, 0),
+                    (HttpBridgeSessionRecord.state == HttpBridgeSessionState.DRAINING, 1),
+                    else_=2,
+                ),
                 HttpBridgeSessionRecord.last_seen_at.desc(),
                 HttpBridgeSessionRecord.updated_at.desc(),
             )
-            .limit(1)
         )
         result = await self._session.execute(statement)
-        row = result.scalar_one_or_none()
-        return _to_snapshot(row)
+        rows = result.scalars().all()
+        live_rows = [
+            row
+            for row in rows
+            if not _bridge_continuity_is_abandoned(row.continuity_abandoned_at, row.continuity_abandonment_scope)
+        ]
+        active_live_rows = [
+            row for row in live_rows if row.state in (HttpBridgeSessionState.ACTIVE, HttpBridgeSessionState.DRAINING)
+        ]
+        ranked_live_rows = active_live_rows or live_rows
+        eligible_owners = {row.account_id for row in ranked_live_rows if row.account_id is not None}
+        resolve_required_account_id(*(("durable latest turn state", owner) for owner in eligible_owners))
+        # A retired row carries recovery evidence only if no live row matches.
+        candidates = ranked_live_rows or rows
+        return _to_snapshot(candidates[0] if candidates else None)
 
     async def find_session_by_latest_response_id(
         self,
@@ -1394,7 +1419,15 @@ class DurableBridgeRepository:
                 HttpBridgeSessionRecord.owner_instance_id == instance_id,
                 HttpBridgeSessionRecord.owner_epoch == owner_epoch,
             ]
+            existing_account_id: str | None = None
             if clear_continuity:
+                existing_row = (
+                    await self._session.execute(select(HttpBridgeSessionRecord.account_id).where(*conditions))
+                ).first()
+                if existing_row is None:
+                    await self._session.commit()
+                    return False
+                existing_account_id = existing_row[0]
                 values.update(
                     latest_turn_state=None,
                     latest_response_id=None,
@@ -1413,10 +1446,15 @@ class DurableBridgeRepository:
                     else:
                         conditions.append(HttpBridgeSessionRecord.latest_turn_state == expected_latest_turn_state)
             result = await self._session.execute(update(HttpBridgeSessionRecord).where(*conditions).values(**values))
-            if clear_continuity and bool(getattr(result, "rowcount", 0)):
-                await self._clear_aliases_for_session(session_id)
+            updated = bool(getattr(result, "rowcount", 0))
+            if clear_continuity and updated:
+                same_account = existing_account_id is not None and existing_account_id == account_id
+                await self._clear_aliases_for_session(
+                    session_id,
+                    preserve_synthesized_turn_states=same_account,
+                )
             await self._session.commit()
-        return bool(getattr(result, "rowcount", 0))
+        return updated
 
     async def release_session(
         self,
@@ -2343,6 +2381,76 @@ class DurableBridgeRepository:
                 # refund exactly that claim while retaining UNKNOWN.
                 operation.recovery_dispatch_count -= 1
                 operation.updated_at = utcnow()
+            await self._session.commit()
+        return True
+
+    async def mark_operation_rejected(
+        self,
+        *,
+        operation_id: str,
+        session_id: str,
+        instance_id: str,
+        owner_epoch: int,
+        recovery_checkpoint: tuple[str, str] | None = None,
+    ) -> bool:
+        """Fence a dispatched-but-proven-rejected SUBMITTED operation as FAILED.
+
+        A deterministic peer rejection (for example a websocket close 1009
+        raised before the frame was parsed) proves the operation never
+        executed upstream, so the row can take the explicit-failure terminal
+        immediately instead of lingering as submitted: ``record_operation``
+        rebinds a later identical attempt off a failed row, while a
+        submitted row would fence that attempt behind a 503
+        ``upstream_operation_status_unknown``. Lock the row before changing
+        it and leave an acknowledged or terminal operation untouched; those
+        states carry stronger evidence than the transport rejection.
+
+        If this send created an UNKNOWN checkpoint, remove that exact request's
+        checkpoint in the same transaction. A claimed replay remains consumed.
+        """
+        async with sqlite_writer_section():
+            owner_exists = await self._session.scalar(
+                select(HttpBridgeSessionRecord.id)
+                .where(
+                    HttpBridgeSessionRecord.id == session_id,
+                    HttpBridgeSessionRecord.owner_instance_id == instance_id,
+                    HttpBridgeSessionRecord.owner_epoch == owner_epoch,
+                )
+                .with_for_update()
+            )
+            operation = await self._session.scalar(
+                select(HttpBridgeOperationRecord)
+                .where(
+                    HttpBridgeOperationRecord.operation_id == operation_id,
+                    HttpBridgeOperationRecord.session_id == session_id,
+                    HttpBridgeOperationRecord.state == "submitted",
+                    HttpBridgeOperationRecord.response_id.is_(None),
+                    HttpBridgeOperationRecord.event_bytes == 0,
+                )
+                .with_for_update()
+            )
+            if owner_exists is None or operation is None:
+                await self._session.rollback()
+                return False
+            if await self._operation_has_spool_material(operation_id):
+                await self._session.rollback()
+                return False
+            if recovery_checkpoint is not None:
+                fingerprint, request_id = recovery_checkpoint
+                checkpoint = await self._session.execute(
+                    delete(HttpBridgeRecoveryAttemptRecord).where(
+                        HttpBridgeRecoveryAttemptRecord.session_id == session_id,
+                        HttpBridgeRecoveryAttemptRecord.request_fingerprint == fingerprint,
+                        HttpBridgeRecoveryAttemptRecord.request_id == request_id,
+                        HttpBridgeRecoveryAttemptRecord.state == HttpBridgeRecoveryAttemptState.UNKNOWN,
+                        HttpBridgeRecoveryAttemptRecord.response_id.is_(None),
+                    )
+                )
+                if not getattr(checkpoint, "rowcount", 0):
+                    await self._session.rollback()
+                    return False
+            operation.state = "failed"
+            operation.updated_at = utcnow()
             await self._session.commit()
         return True
 
@@ -4377,10 +4485,38 @@ class DurableBridgeRepository:
         result = await self._session.execute(statement)
         return result.scalar_one_or_none() is not None
 
-    async def _clear_aliases_for_session(self, session_id: str) -> None:
+    async def _clear_aliases_for_session(
+        self,
+        session_id: str,
+        *,
+        preserve_synthesized_turn_states: bool = False,
+    ) -> None:
+        if not preserve_synthesized_turn_states:
+            await self._session.execute(
+                delete(HttpBridgeSessionAlias).where(HttpBridgeSessionAlias.session_id == session_id)
+            )
+            return
         await self._session.execute(
-            delete(HttpBridgeSessionAlias).where(HttpBridgeSessionAlias.session_id == session_id)
+            delete(HttpBridgeSessionAlias).where(
+                HttpBridgeSessionAlias.session_id == session_id,
+                HttpBridgeSessionAlias.alias_kind != "turn_state",
+            )
         )
+        turn_state_rows = (
+            await self._session.execute(
+                select(HttpBridgeSessionAlias.id, HttpBridgeSessionAlias.alias_value).where(
+                    HttpBridgeSessionAlias.session_id == session_id,
+                    HttpBridgeSessionAlias.alias_kind == "turn_state",
+                )
+            )
+        ).all()
+        non_synthesized_ids = [
+            row_id for row_id, alias_value in turn_state_rows if not _is_synthesized_turn_state(alias_value)
+        ]
+        if non_synthesized_ids:
+            await self._session.execute(
+                delete(HttpBridgeSessionAlias).where(HttpBridgeSessionAlias.id.in_(non_synthesized_ids))
+            )
 
 
 async def missing_durable_bridge_tables(session: AsyncSession) -> tuple[str, ...]:

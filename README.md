@@ -414,6 +414,10 @@ Thanks goes to these wonderful people ([emoji key](https://allcontributors.org/e
       <td align="center" valign="top" width="14.28%"><a href="https://github.com/Lyedok"><img src="https://avatars.githubusercontent.com/u/37242252?v=4?s=100" width="100px;" alt="Alexander Nefedov"/><br /><sub><b>Alexander Nefedov</b></sub></a><br /><a href="https://github.com/Soju06/codex-lb/commits?author=Lyedok" title="Code">💻</a> <a href="https://github.com/Soju06/codex-lb/commits?author=Lyedok" title="Tests">⚠️</a></td>
     </tr>
     <tr>
+      <td align="center" valign="top" width="14.28%"><a href="https://github.com/0x932b"><img src="https://avatars.githubusercontent.com/u/5295608?v=4?s=100" width="100px;" alt="Cheng-Hsi Chao"/><br /><sub><b>Cheng-Hsi Chao</b></sub></a><br /><a href="https://github.com/Soju06/codex-lb/commits?author=0x932b" title="Code">💻</a> <a href="https://github.com/Soju06/codex-lb/commits?author=0x932b" title="Tests">⚠️</a></td>
+    </tr>
+    <tr>
+      <td align="center" valign="top" width="14.28%"><a href="https://github.com/leosanxyz"><img src="https://avatars.githubusercontent.com/u/28820995?v=4?s=100" width="100px;" alt="Leo Sanchez"/><br /><sub><b>Leo Sanchez</b></sub></a><br /><a href="https://github.com/Soju06/codex-lb/commits?author=leosanxyz" title="Code">💻</a> <a href="https://github.com/Soju06/codex-lb/commits?author=leosanxyz" title="Tests">⚠️</a> <a href="https://github.com/Soju06/codex-lb/commits?author=leosanxyz" title="Documentation">📖</a></td>
       <td align="center" valign="top" width="14.28%"><a href="https://github.com/gimgiwer"><img src="https://avatars.githubusercontent.com/u/80977714?v=4?s=100" width="100px;" alt="gimgiwer"/><br /><sub><b>gimgiwer</b></sub></a><br /><a href="https://github.com/Soju06/codex-lb/commits?author=gimgiwer" title="Code">💻</a> <a href="https://github.com/Soju06/codex-lb/commits?author=gimgiwer" title="Tests">⚠️</a></td>
     </tr>
   </tbody>

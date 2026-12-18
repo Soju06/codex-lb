@@ -173,6 +173,7 @@ class _FakeApiKeysRepository(ApiKeysRepositoryProtocol):
         name: str | _Unset = _UNSET,
         allowed_models: str | None | _Unset = _UNSET,
         apply_to_codex_model: bool | _Unset = _UNSET,
+        auto_enable_astra_notes: bool | _Unset = _UNSET,
         enforced_model: str | None | _Unset = _UNSET,
         enforced_reasoning_effort: str | None | _Unset = _UNSET,
         allowed_reasoning_efforts: str | None | _Unset = _UNSET,
@@ -197,6 +198,7 @@ class _FakeApiKeysRepository(ApiKeysRepositoryProtocol):
             "name": name,
             "allowed_models": allowed_models,
             "apply_to_codex_model": apply_to_codex_model,
+            "auto_enable_astra_notes": auto_enable_astra_notes,
             "enforced_model": enforced_model,
             "enforced_reasoning_effort": enforced_reasoning_effort,
             "allowed_reasoning_efforts": allowed_reasoning_efforts,
@@ -790,6 +792,30 @@ async def test_create_key_normalizes_allowed_reasoning_efforts() -> None:
     assert stored is not None
     assert stored.allowed_reasoning_efforts == '["low", "high", "xhigh"]'
     assert (await service.validate_key(created.key)).id == created.id
+
+
+@pytest.mark.asyncio
+async def test_create_key_accepts_and_orders_persistent_reasoning_effort() -> None:
+    repo = _FakeApiKeysRepository()
+    service = ApiKeysService(repo)
+
+    allowlist_key = await service.create_key(
+        ApiKeyCreateData(
+            name="persistent-allowlist",
+            allowed_models=None,
+            allowed_reasoning_efforts=["PERSISTENT", "low", "ultra"],
+        )
+    )
+    enforced_key = await service.create_key(
+        ApiKeyCreateData(
+            name="persistent-enforced",
+            allowed_models=None,
+            enforced_reasoning_effort="PERSISTENT",
+        )
+    )
+
+    assert allowlist_key.allowed_reasoning_efforts == ["low", "ultra", "persistent"]
+    assert enforced_key.enforced_reasoning_effort == "persistent"
 
 
 @pytest.mark.asyncio

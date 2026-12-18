@@ -525,10 +525,14 @@ describe("AccountList", () => {
 
     const scrollRegion = screen.getByTestId("account-list-scroll-region");
 
-    expect(scrollRegion).toHaveClass("overflow-y-auto");
+    expect(scrollRegion).toHaveClass("flex-1", "min-h-0", "overflow-y-auto");
     expect(scrollRegion.parentElement).toHaveClass("max-h-[calc(100dvh-14rem)]");
     expect(scrollRegion).not.toHaveClass("max-h-[calc(100dvh-23rem)]");
     expect(scrollRegion).not.toHaveClass("lg:max-h-none");
+    expect(scrollRegion).not.toHaveClass("[scrollbar-width:none]");
+    expect(scrollRegion).not.toHaveClass("[&::-webkit-scrollbar]:hidden");
+    expect(scrollRegion).not.toHaveClass("scrollbar-none");
+    expect(scrollRegion).not.toHaveClass("no-scrollbar");
   });
 
   it("filters re-auth required accounts by status", async () => {

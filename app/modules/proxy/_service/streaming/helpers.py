@@ -8,8 +8,13 @@ from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Literal, Mapping, TypedDict, cast
 
-from app.core.balancer import PERMANENT_FAILURE_CODES, reauth_reason_blocks_routing
+from app.core.balancer import (
+    PERMANENT_FAILURE_CODES,
+    permanent_failure_code_blocks_routing,
+    reauth_reason_blocks_routing,
+)
 from app.core.balancer.types import ClassifiedFailure, UpstreamError
+from app.core.clients import proxy_websocket as core_proxy_websocket
 from app.core.clients.files import create_file as core_create_file  # noqa: F401
 from app.core.clients.files import finalize_file as core_finalize_file  # noqa: F401
 from app.core.clients.http import lease_http_session as lease_http_session  # noqa: F401
@@ -37,7 +42,6 @@ from app.core.clients.proxy import compact_responses as core_compact_responses  
 from app.core.clients.proxy import transcribe_audio as core_transcribe_audio  # noqa: F401
 from app.core.clients.proxy_websocket import (
     UpstreamWebSocket,
-    is_upstream_message_too_big_close_code,
 )
 from app.core.clock import Clock
 from app.core.errors import (
@@ -679,12 +683,30 @@ def _should_retry_transient_stream_error(
     return any(marker in normalized_message for marker in _facade()._UPSTREAM_UNAVAILABLE_TRANSIENT_MESSAGE_MARKERS)
 
 
+# Close-code 1009 (message too big) is terminal payload evidence about the
+# request, not transport/account evidence: it must surface as the
+# non-retryable client error ``payload_too_large`` (see the
+# allow-bounded-inline-images-on-bridge openspec change) rather than
+# ``stream_incomplete``. The constant and predicate live in
+# ``app.core.clients.proxy_websocket`` so relay helpers can share them
+# without a circular import; the classification is close-code-exact:
+# 1006/None (generic disconnect) and 1000 (clean) keep their semantics.
+UPSTREAM_WEBSOCKET_MESSAGE_TOO_BIG_CLOSE_CODE = core_proxy_websocket.UPSTREAM_WEBSOCKET_MESSAGE_TOO_BIG_CLOSE_CODE
+
+
+def _is_upstream_payload_too_large_close(close_code: int | None) -> bool:
+    """Whether an upstream websocket close code proves a too-large message."""
+    return core_proxy_websocket.is_upstream_message_too_big_close_code(close_code)
+
+
 def _classify_upstream_close(
     close_code: int | None,
     *,
     response_events_seen: int,
 ) -> Literal["clean", "transient", "payload_too_large"]:
-    if is_upstream_message_too_big_close_code(close_code):
+    if _is_upstream_payload_too_large_close(close_code):
+        # Message-too-big is deterministic payload evidence; replaying the
+        # identical frame on another socket or account can only repeat it.
         return "payload_too_large"
     if close_code == 1000 and response_events_seen == 0:
         # A clean websocket close before response.created does not prove that
@@ -1261,6 +1283,7 @@ def _credential_rotated(encryptor: Any, previous: bytes | None, current: bytes |
 
 
 async def _clear_revoked_routing_block_if_repaired(proxy: Any, account: Account) -> None:
+    from app.modules.proxy._load_balancer.quarantine import read_latest_account
     from app.modules.proxy.account_cache import (
         account_routing_clear_generation,
         clear_account_routing_unavailable,
@@ -1272,9 +1295,7 @@ async def _clear_revoked_routing_block_if_repaired(proxy: Any, account: Account)
         return
     clear_gen = account_routing_clear_generation(account.id)
     async with repo_factory() as repos:
-        accounts_repo = repos.accounts
-        get_fresh = getattr(accounts_repo, "get_by_id_fresh", None) or accounts_repo.get_by_id
-        latest = await get_fresh(account.id)
+        latest = await read_latest_account(repos.accounts, account.id)
         if latest is None:
             return
         # Snapshot ORM attributes before the session closes and detaches `latest`.
@@ -1419,7 +1440,7 @@ async def _handle_stream_error(
         await proxy._load_balancer.mark_quota_exceeded(account, error)
     elif code in PERMANENT_FAILURE_CODES:
         downgraded = await proxy._load_balancer.mark_permanent_failure(account, code)
-        if code == "token_revoked" and not downgraded:
+        if permanent_failure_code_blocks_routing(code) and not downgraded:
             await _clear_revoked_routing_block_if_repaired(proxy, account)
     else:
         await proxy._load_balancer.record_error(account)

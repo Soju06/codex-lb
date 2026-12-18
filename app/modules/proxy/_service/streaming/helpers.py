@@ -1285,15 +1285,17 @@ def _credential_rotated(encryptor: Any, previous: bytes | None, current: bytes |
 async def _clear_revoked_routing_block_if_repaired(proxy: Any, account: Account) -> None:
     from app.modules.proxy._load_balancer.quarantine import read_latest_account
     from app.modules.proxy.account_cache import (
-        account_routing_clear_generation,
-        clear_account_routing_unavailable,
+        account_routing_block_generation,
+        account_routing_repair_generation,
+        clear_account_routing_unavailable_if_unblocked,
         mark_account_routing_unavailable_if_unrepaired,
     )
 
     repo_factory = getattr(proxy._load_balancer, "_repo_factory", None)
     if repo_factory is None:
         return
-    clear_gen = account_routing_clear_generation(account.id)
+    repair_gen = account_routing_repair_generation(account.id)
+    block_gen = account_routing_block_generation(account.id)
     async with repo_factory() as repos:
         latest = await read_latest_account(repos.accounts, account.id)
         if latest is None:
@@ -1312,7 +1314,11 @@ async def _clear_revoked_routing_block_if_repaired(proxy: Any, account: Account)
     if latest_status in (AccountStatus.PAUSED, AccountStatus.DEACTIVATED) or reauth_reason_blocks_routing(
         latest_reason
     ):
-        mark_account_routing_unavailable_if_unrepaired(account.id, clear_gen)
+        mark_account_routing_unavailable_if_unrepaired(
+            account.id,
+            repair_gen,
+            notify_on_mismatch=True,
+        )
         return
     encryptor = getattr(proxy, "_encryptor", None) or getattr(proxy._load_balancer, "_encryptor", None)
     repaired_credentials = _credential_rotated(
@@ -1328,33 +1334,41 @@ async def _clear_revoked_routing_block_if_repaired(proxy: Any, account: Account)
         # Forced refresh can mark a row `refresh_token_invalidated` before the 401
         # stream rejection settles; upgrade unchanged rows to `token_revoked` so
         # subsequent selections stop routing to the dead access token.
-        updated = True
-        async with repo_factory() as repos:
-            update_if_current = getattr(repos.accounts, "update_status_if_current", None)
-            if update_if_current is not None:
-                updated = await update_if_current(
+        cas_repair_gen = account_routing_repair_generation(account.id)
+        updated = False
+        try:
+            async with repo_factory() as repos:
+                update_if_current = getattr(repos.accounts, "update_status_if_current", None)
+                if update_if_current is not None:
+                    updated = await update_if_current(
+                        account.id,
+                        AccountStatus.REAUTH_REQUIRED,
+                        PERMANENT_FAILURE_CODES["token_revoked"],
+                        latest_reset_at,
+                        blocked_at=latest_blocked_at,
+                        expected_status=latest_status,
+                        expected_deactivation_reason=latest_reason,
+                        expected_reset_at=latest_reset_at,
+                        expected_blocked_at=latest_blocked_at,
+                        expected_refresh_token_encrypted=latest_refresh,
+                    )
+        finally:
+            if updated:
+                mark_account_routing_unavailable_if_unrepaired(
                     account.id,
-                    AccountStatus.REAUTH_REQUIRED,
-                    PERMANENT_FAILURE_CODES["token_revoked"],
-                    latest_reset_at,
-                    blocked_at=latest_blocked_at,
-                    expected_status=latest_status,
-                    expected_deactivation_reason=latest_reason,
-                    expected_reset_at=latest_reset_at,
-                    expected_blocked_at=latest_blocked_at,
-                    expected_refresh_token_encrypted=latest_refresh,
+                    cas_repair_gen,
+                    notify_on_mismatch=True,
                 )
-        if updated and mark_account_routing_unavailable_if_unrepaired(account.id, clear_gen):
-            cache = getattr(proxy._load_balancer, "_selection_inputs_cache", None)
-            if cache is not None:
-                cache.invalidate()
+                cache = getattr(proxy._load_balancer, "_selection_inputs_cache", None)
+                if cache is not None:
+                    cache.invalidate()
         return
     if (
         latest_status in (AccountStatus.ACTIVE, AccountStatus.RATE_LIMITED, AccountStatus.QUOTA_EXCEEDED)
         and latest_reason is None
         and repaired_credentials
     ):
-        clear_account_routing_unavailable(account.id)
+        clear_account_routing_unavailable_if_unblocked(account.id, block_gen)
 
 
 async def _handle_stream_error(

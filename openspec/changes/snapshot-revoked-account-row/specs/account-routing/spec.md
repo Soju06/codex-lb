@@ -2,7 +2,7 @@
 
 ### Requirement: Revoked-token stream rejection retires refresh-warning accounts safely
 
-Checking repaired credentials after a `token_revoked` stream error MUST read account columns before the repository session closes. If the fresh row is `reauth_required` with unchanged credentials, the proxy MUST CAS-upgrade `deactivation_reason` to `token_revoked` and mark routing unavailable and drop `_selection_inputs_cache` only if the CAS wins. Concurrent credential rotation MUST NOT be blocked.
+Checking repaired credentials after a `token_revoked` stream error MUST read account columns inside the open session. For unchanged `reauth_required` rows, the proxy MUST CAS-upgrade `deactivation_reason` to `token_revoked`, invalidate `_selection_inputs_cache` on win, fence local routing updates by per-account generation, and emit a routing bump even if an intervening state change suppresses the local mark.
 
 #### Scenario: Detached session row with refresh warning upgrades to token_revoked
 

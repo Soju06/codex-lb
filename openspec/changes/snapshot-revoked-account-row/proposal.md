@@ -10,4 +10,4 @@
 
 ## Impact
 
-Limited to `_clear_revoked_routing_block_if_repaired` in `app/modules/proxy/_service/streaming/helpers.py`, `openspec/specs/account-routing/spec.md`, and regression tests. Adds no settings, schema changes, or new dependencies.
+Limited to `_clear_revoked_routing_block_if_repaired` in `app/modules/proxy/_service/streaming/helpers.py`, generation-fenced routing updates in `app/modules/proxy/account_cache.py`, `openspec/specs/account-routing/spec.md`, and regression tests. Adds no settings, schema changes, or new dependencies.

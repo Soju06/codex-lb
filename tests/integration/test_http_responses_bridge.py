@@ -230,8 +230,18 @@ def _make_app_settings(
     codex_prewarm_enabled: bool = False,
     instance_id: str = "instance-a",
     instance_ring: list[str] | None = None,
+    inline_images_enabled: bool | None = None,
 ) -> Settings:
+    # ``inline_images_enabled=None`` (the default) OMITS the field so the
+    # production default (True, allow-bounded-inline-images-on-bridge)
+    # applies; passing an explicit bool pins the field (False = rollback).
+    overrides: dict[str, Any] = (
+        {}
+        if inline_images_enabled is None
+        else {"http_responses_session_bridge_inline_images_enabled": inline_images_enabled}
+    )
     return Settings(
+        _env_file=None,
         http_responses_session_bridge_enabled=enabled,
         http_responses_session_bridge_codex_prewarm_enabled=codex_prewarm_enabled,
         http_responses_session_bridge_max_sessions=max_sessions,
@@ -242,6 +252,7 @@ def _make_app_settings(
         compact_request_budget_seconds=75.0,
         transcription_request_budget_seconds=120.0,
         stream_idle_timeout_seconds=300.0,
+        **overrides,
     )
 
 
@@ -22809,6 +22820,7 @@ class _PromotionUpstreamWebSocket(_FakeBridgeUpstreamWebSocket):
 @pytest_asyncio.fixture
 async def promotion_transport(async_client, app_instance, monkeypatch):
     """Real routes, bridge/session/accounting; only replace upstream I/O."""
+    monkeypatch.delenv("CODEX_LB_HTTP_RESPONSES_SESSION_BRIDGE_INLINE_IMAGES_ENABLED", raising=False)
     dashboard = _make_dashboard_settings()
     dashboard.http_downstream_transport_policy = "smart"
     _install_proxy_settings(monkeypatch, app_settings=_make_app_settings(enabled=True), dashboard_settings=dashboard)
@@ -23483,7 +23495,7 @@ async def test_http_bridge_shared_admission_refuses_acknowledged_operation(app_i
     session = SimpleNamespace(
         pending_lock=asyncio.Lock(),
         pending_requests=deque([request_state]),
-        liveness_settlement_owner=None,
+        send_settlement_claimed=None,
         last_upstream_close_code=None,
         key=SimpleNamespace(affinity_kind="session_header", affinity_key="k", strength="soft"),
         account=SimpleNamespace(id="acct"),

@@ -60,6 +60,7 @@ from app.core.clients.proxy import codex_control_request as core_codex_control_r
 from app.core.clients.proxy import compact_responses as core_compact_responses  # noqa: F401
 from app.core.clients.proxy import transcribe_audio as core_transcribe_audio  # noqa: F401
 from app.core.clients.proxy_websocket import (
+    UPSTREAM_WEBSOCKET_RECEIVE_LIMIT_CODE,
     UpstreamWebSocket,
     UpstreamWebSocketTransportError,
     filter_inbound_websocket_headers,
@@ -347,7 +348,6 @@ from app.modules.proxy._service.support import (
     _MODEL_OUTPUT_EVENT_TYPES,
     _REQUEST_TRANSPORT_HTTP,
     _REQUEST_TRANSPORT_WEBSOCKET,
-    _UPSTREAM_WEBSOCKET_PAYLOAD_TOO_LARGE_MESSAGE,
     _WEBSOCKET_FULL_REPLAY_WAIT_POLL_SECONDS,  # noqa: F401
     _account_capacity_wait_payload,
     _clear_websocket_precreated_replay_fallback,
@@ -363,6 +363,7 @@ from app.modules.proxy._service.support import (
     _StreamSettlement,
     _wait_for_websocket_continuity_gap,
     _websocket_full_replay_should_wait_for_continuity,
+    _websocket_unacknowledged_dispatch,
     _WebSocketConnectFailureEmitted,
     _WebSocketContinuityState,
     _WebSocketReceiveTimeout,
@@ -372,6 +373,9 @@ from app.modules.proxy._service.support import (
     clear_upstream_websocket_transport_failure,
     mark_upstream_websocket_transport_failure,
     websocket_connect_transport_failure_code,
+)
+from app.modules.proxy._service.support import (
+    _call_with_supported_optional_kwargs as _supported_kwargs_call,
 )
 from app.modules.proxy._service.support import (
     _HTTPBridgeOwnerForward as _HTTPBridgeOwnerForward,
@@ -446,6 +450,7 @@ from app.modules.proxy._service.websocket.helpers import (
     _serialize_websocket_error_event,
     _trim_websocket_previous_response_input_items,
     _upstream_websocket_disconnect_message,
+    _upstream_websocket_payload_too_large_message,
     _websocket_accepted_replay_can_switch_account,
     _websocket_accepted_replay_may_exclude_account,
     _websocket_auth_failure_requires_reauth,
@@ -1341,9 +1346,13 @@ async def _process_upstream_websocket_transport_end(
     replay_refusal_reasons: list[str] = []
     replay_request_state = None
     message_error_code = getattr(message, "error_code", None)
+    # A peer 1009 suppresses replay and account penalties for this socket.
+    # Only a lone unacknowledged dispatch can take the client payload error.
     payload_too_large_close = is_upstream_message_too_big_close_code(message.close_code)
+    payload_rejection_attributed = (
+        payload_too_large_close and len(reader_owned) == 1 and _websocket_unacknowledged_dispatch(reader_owned[0])
+    )
     if payload_too_large_close:
-        message_error_code = "payload_too_large"
         for state in reader_owned:
             if state.error_code_override == _facade()._SECURITY_WORK_AUTHORIZATION_REQUIRED_CODE:
                 # This fallback describes the previous attempt, before the
@@ -1353,7 +1362,7 @@ async def _process_upstream_websocket_transport_end(
     # already-sent response.create was accepted. Keep it account-neutral and
     # terminal: replay here could duplicate work, billing, or tool side effects.
     account_neutral = is_account_neutral_websocket_error_code(message_error_code)
-    if account_neutral:
+    if account_neutral or payload_too_large_close:
         if any(state.last_downstream_sequence_number is not None for state in reader_owned):
             replay_refusal_reasons.append("sequenced_downstream_frame")
     elif not payload_too_large_close:
@@ -1399,10 +1408,16 @@ async def _process_upstream_websocket_transport_end(
         account_id_value=account_id_value,
         pending_requests=reader_owned,
         pending_lock=anyio.Lock(),
-        error_code=message_error_code or "stream_incomplete",
+        error_code=(
+            "payload_too_large"
+            if payload_rejection_attributed
+            else "stream_incomplete"
+            if payload_too_large_close or message_error_code == UPSTREAM_WEBSOCKET_RECEIVE_LIMIT_CODE
+            else message_error_code or "stream_incomplete"
+        ),
         error_message=(
-            _UPSTREAM_WEBSOCKET_PAYLOAD_TOO_LARGE_MESSAGE
-            if payload_too_large_close
+            _upstream_websocket_payload_too_large_message()
+            if payload_rejection_attributed
             else _upstream_websocket_disconnect_message(message)
         ),
         api_key=api_key,
@@ -3113,6 +3128,24 @@ class _WebSocketMixin:
                     if not await quiesce_current_upstream_reader_after_send_failure():
                         break
                     reader_replay = take_reader_replay_request_state()
+                    peer_size_close = is_upstream_message_too_big_close_code(exc.close_code)
+                    error_code = exc.error_code
+                    error_message = str(exc)
+                    if peer_size_close and reader_replay is None and request_state is not None:
+                        async with pending_lock:
+                            if (
+                                len(pending_requests) == 1
+                                and pending_requests[0] is request_state
+                                and _websocket_unacknowledged_dispatch(request_state)
+                            ):
+                                error_code = "payload_too_large"
+                                error_message = _upstream_websocket_payload_too_large_message()
+                                if (
+                                    request_state.error_code_override
+                                    == _facade()._SECURITY_WORK_AUTHORIZATION_REQUIRED_CODE
+                                ):
+                                    _clear_websocket_request_error_overrides(request_state)
+                    account_neutral = peer_size_close or is_account_neutral_websocket_error_code(exc.error_code)
                     if reader_replay is not None:
                         # Publish ownership outside upstream_control before the
                         # first finalization await. Scope cancellation can then
@@ -3125,14 +3158,14 @@ class _WebSocketMixin:
                                 account_id_value=account.id if account else None,
                                 pending_requests=deque([owned_request_state]),
                                 pending_lock=anyio.Lock(),
-                                error_code=exc.error_code,
-                                error_message=str(exc),
+                                error_code=error_code,
+                                error_message=error_message,
                                 api_key=api_key,
                                 websocket=websocket,
                                 client_send_lock=client_send_lock,
                                 response_create_gate=response_create_gate,
                                 downstream_activity=downstream_activity,
-                                penalize_account=not is_account_neutral_websocket_error_code(exc.error_code),
+                                penalize_account=not account_neutral,
                             ),
                             name="proxy-websocket-finalization-transport-send-failure",
                         )
@@ -3149,14 +3182,14 @@ class _WebSocketMixin:
                         account_id_value=account.id if account else None,
                         pending_requests=pending_requests,
                         pending_lock=pending_lock,
-                        error_code=exc.error_code,
-                        error_message=str(exc),
+                        error_code=error_code,
+                        error_message=error_message,
                         api_key=api_key,
                         websocket=websocket,
                         client_send_lock=client_send_lock,
                         response_create_gate=response_create_gate,
                         downstream_activity=downstream_activity,
-                        penalize_account=not is_account_neutral_websocket_error_code(exc.error_code),
+                        penalize_account=not account_neutral,
                         suppress_sequenced_downstream_errors=sequenced_downstream_replay_refused,
                     )
                     if sequenced_downstream_replay_refused:
@@ -5087,6 +5120,7 @@ class _WebSocketMixin:
         *,
         timeout_seconds: float,
         request_state: "_WebSocketRequestState | None" = None,
+        max_message_bytes: int | None = None,
     ) -> UpstreamWebSocket:
         proxy = cast(_WebSocketServiceProtocol, self)
         clock = clock_for(proxy)
@@ -5104,11 +5138,13 @@ class _WebSocketMixin:
             connect_progress = _WebSocketConnectProgress()
             try:
                 with scheduler_for(proxy).fail_after(remaining_seconds):
-                    upstream = await proxy._open_upstream_websocket(
+                    upstream = await _supported_kwargs_call(
+                        proxy._open_upstream_websocket,
                         account,
                         headers,
                         request_state=request_state,
                         connect_progress=connect_progress,
+                        optional_kwargs={"max_message_bytes": max_message_bytes},
                     )
                 recovery.log_recovered()
                 return upstream
@@ -5163,6 +5199,7 @@ class _WebSocketMixin:
         *,
         request_state: "_WebSocketRequestState | None" = None,
         connect_progress: _WebSocketConnectProgress | None = None,
+        max_message_bytes: int | None = None,
     ) -> UpstreamWebSocket:
         proxy = cast(_WebSocketServiceProtocol, self)
         _ = proxy
@@ -5206,6 +5243,7 @@ class _WebSocketMixin:
                         if request_state is not None and request_state.model is not None
                         else None
                     ),
+                    "max_message_bytes": max_message_bytes,
                 },
             )
             if request_state is not None:
@@ -7471,6 +7509,13 @@ class _WebSocketMixin:
                 error_param=request_error_param,
             )
             if request_error_code == "payload_too_large":
+                # A terminal ``payload_too_large`` (the pre-send budget gates
+                # or an upstream close 1009 classification) is a client
+                # error, not a server failure: surface it as HTTP 400 with
+                # the OpenAI invalid-request shape when the response is
+                # still uncommitted, and as that same envelope inside the
+                # SSE ``response.failed`` event when events already
+                # streamed. Explicit request-state overrides win.
                 if request_state.error_http_status_override is None:
                     request_state.error_http_status_override = 400
                 if request_state.error_type_override is None:

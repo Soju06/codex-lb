@@ -127,6 +127,7 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _mark_http_bridge_inflight_creation_owner,
     _mark_http_bridge_reader_handoff_reconnect_failed,
     _observe_http_bridge_retained_inflight_marker,
+    _open_http_bridge_upstream_with_budget,
     _persist_http_bridge_replacement_account,
     _persistent_http_bridge_affinity,
     _plan_http_bridge_lru_capacity_closes,
@@ -158,7 +159,6 @@ from app.modules.proxy._service.http_bridge.quarantine import (
 )
 from app.modules.proxy._service.http_bridge.request_submit import _HTTPBridgeRequestSubmitMixin
 from app.modules.proxy._service.http_bridge.service_stubs import (
-    _call_with_supported_optional_kwargs,
     _estimated_lease_tokens_from_request_usage_budget,
     _prefer_earlier_reset_window,
     _proxy_admission_wait_timeout_seconds,
@@ -1753,11 +1753,11 @@ class _HTTPBridgeMixin(
                     connect_headers = _websocket_safe_headers_with_turn_state(
                         headers, _sticky_key_from_turn_state_header(headers)
                     )
-                    upstream = await _call_with_supported_optional_kwargs(
-                        self._open_upstream_websocket_with_budget,
+                    upstream = await _open_http_bridge_upstream_with_budget(
+                        self,
                         account,
                         connect_headers,
-                        optional_kwargs={"request_state": request_state},
+                        request_state=request_state,
                         timeout_seconds=self._remaining_budget_seconds(deadline),
                     )
                     _record_same_account_takeover(
@@ -1790,7 +1790,8 @@ class _HTTPBridgeMixin(
                         connect_headers = _websocket_safe_headers_with_turn_state(
                             headers, _sticky_key_from_turn_state_header(headers)
                         )
-                        upstream = await self._open_upstream_websocket_with_budget(
+                        upstream = await _open_http_bridge_upstream_with_budget(
+                            self,
                             account,
                             connect_headers,
                             timeout_seconds=self._remaining_budget_seconds(deadline),
@@ -1959,6 +1960,7 @@ class _HTTPBridgeMixin(
         selection_affinity: _AffinityPolicy | None = None,
         dashboard_settings: DashboardSettings | None = None,
     ) -> None:
+        session.require_send_settled()
         request_state.response_create_sent_at = None
         goal_restart = request_state.affinity_policy.abandon_unavailable_legacy_owner
         if selection_affinity is None and goal_restart:
@@ -2114,7 +2116,8 @@ class _HTTPBridgeMixin(
 
         async def open_replacement_upstream(selected_account: Any, selected_headers: dict[str, str]) -> Any:
             try:
-                return await self._open_upstream_websocket_with_budget(
+                return await _open_http_bridge_upstream_with_budget(
+                    self,
                     selected_account,
                     selected_headers,
                     timeout_seconds=self._remaining_budget_seconds(deadline),
@@ -2388,8 +2391,8 @@ class _HTTPBridgeMixin(
                 if old_lease is not None:
                     await self._load_balancer.release_account_lease(old_lease)
                     session.account_lease = None
-            session.account_lease = selected_account_lease
             session.replace_connection(account, connect_headers, upstream, _token_expiry(account, self._encryptor))
+            session.account_lease = selected_account_lease
             session.catalog_omission_quota_admission = selection.catalog_omission_quota_admission
             session.upstream_control = _WebSocketUpstreamControl()
             session.closed = False

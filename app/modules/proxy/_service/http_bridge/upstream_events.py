@@ -33,6 +33,7 @@ from app.core.clients.proxy import compact_responses as core_compact_responses  
 from app.core.clients.proxy import transcribe_audio as core_transcribe_audio  # noqa: F401
 from app.core.clients.proxy_websocket import (
     UPSTREAM_WEBSOCKET_LIVENESS_TIMEOUT_CODE,
+    UPSTREAM_WEBSOCKET_RECEIVE_LIMIT_CODE,
     UpstreamWebSocketMessage,
     UpstreamWebSocketTransportError,
     is_account_neutral_websocket_error_code,
@@ -75,15 +76,19 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _await_task_deferring_cancellation,
     _forget_http_bridge_denied_anchor_fence,
     _http_bridge_abandonment_may_settle_circuit,
+    _http_bridge_ambiguous_image_warning,
     _http_bridge_denied_anchor_fence_current_map,
     _http_bridge_denied_anchor_fence_entry,
     _http_bridge_durable_lease_ttl_seconds,
     _http_bridge_event_proves_upstream_liveness,
     _http_bridge_eventless_precreated_deadline,
+    _http_bridge_eventless_timeout_message,
+    _http_bridge_image_send_is_ambiguous,
     _http_bridge_request_budget_seconds,
     _http_bridge_request_counts_against_queue,
     _http_bridge_request_state_holds_safe_replay,
     _http_bridge_retry_circuit_attempt_selection_for_pending_requests,
+    _http_bridge_unclaimed_recovery_checkpoint,
     _log_http_bridge_event,
     _normalize_http_bridge_error_event,
     _record_http_bridge_denied_anchor_fence,
@@ -134,6 +139,7 @@ from app.modules.proxy._service.http_bridge.service_stubs import (
     _service_get_settings_cache,
     _service_tier_from_event_payload,
     _upstream_websocket_disconnect_message,
+    _upstream_websocket_payload_too_large_message,
     _websocket_auth_request_can_switch_account,
     _websocket_downstream_response_id,
     _websocket_event_error_code,
@@ -168,7 +174,6 @@ from app.modules.proxy._service.support import (
     _HARD_HTTP_BRIDGE_AFFINITY_KINDS,  # noqa: F401
     _MODEL_OUTPUT_EVENT_TYPES,
     _PENDING_TOOL_CALL_ITEM_TYPES,
-    _UPSTREAM_WEBSOCKET_PAYLOAD_TOO_LARGE_MESSAGE,
     _WEBSOCKET_FULL_REPLAY_WAIT_POLL_SECONDS,  # noqa: F401
     _account_capacity_wait_payload,
     _call_with_supported_optional_kwargs,
@@ -187,6 +192,7 @@ from app.modules.proxy._service.support import (
     _signal_propagated_capacity_startup_wait,
     _websocket_request_can_replay_before_visible_output,
     _websocket_should_defer_reasoning_prelude,
+    _websocket_unacknowledged_dispatch,
     _WebSocketReceiveTimeout,
     _WebSocketRequestState,
 )
@@ -2027,6 +2033,23 @@ class _HTTPBridgeUpstreamEventsMixin:
                 default=0,
             )
             pending_request_states = list(session.pending_requests)
+            if error_code == "payload_too_large" and upstream_close_code is not None:
+                if len(pending_request_states) == 1 and _websocket_unacknowledged_dispatch(pending_request_states[0]):
+                    error_message = _upstream_websocket_payload_too_large_message()
+                else:
+                    error_code = "stream_incomplete"
+            if error_code != "payload_too_large":
+                for request_state in pending_request_states:
+                    if getattr(request_state, "response_create_max_bytes_override", None) is not None and (
+                        _http_bridge_image_send_is_ambiguous(request_state)
+                    ):
+                        request_state.error_message_override = (
+                            _http_bridge_eventless_timeout_message(0, ambiguous_image_send=True)
+                            if retire_detail == _HTTP_BRIDGE_MISSING_RESPONSE_CREATED_TIMEOUT_DETAIL
+                            else _http_bridge_ambiguous_image_warning(
+                                request_state.error_message_override or error_message
+                            )
+                        )
         upstream_output_seen = any(
             getattr(request_state, "upstream_model_output_seen", False) for request_state in pending_request_states
         )
@@ -2053,6 +2076,9 @@ class _HTTPBridgeUpstreamEventsMixin:
             _classify_upstream_close(observed_close_code, response_events_seen=observed_response_events)
             if observed_close_code is not None
             else None
+        )
+        termination_detail = (
+            "payload_too_large" if close_classification == "payload_too_large" else retire_detail or error_code
         )
         _log_http_bridge_event(
             "reader_failure",
@@ -2104,6 +2130,38 @@ class _HTTPBridgeUpstreamEventsMixin:
                 or getattr(request_state, "upstream_model_output_seen", False)
                 else "unknown"
             )
+            if (
+                error_code == "payload_too_large"
+                and upstream_close_code is not None
+                and close_classification == "payload_too_large"
+                and len(pending_request_states) == 1
+                and _websocket_unacknowledged_dispatch(
+                    request_state,
+                    send_attempted=getattr(request_state, "response_create_attempt_count", 0) > 0,
+                )
+                and request_state.operation_dispatched
+                and session.durable_session_id is not None
+                and session.durable_owner_epoch is not None
+            ):
+                # A peer rejection can be attributed only to a lone,
+                # unacknowledged dispatch.
+                try:
+                    rejected = await self._durable_bridge.mark_operation_rejected(
+                        operation_id=request_state.operation_id,
+                        session_id=session.durable_session_id,
+                        instance_id=_service_get_settings().http_responses_session_bridge_instance_id,
+                        owner_epoch=session.durable_owner_epoch,
+                        recovery_checkpoint=_http_bridge_unclaimed_recovery_checkpoint(request_state),
+                    )
+                except Exception:
+                    logger.warning(
+                        "Failed to persist rejected HTTP bridge operation operation_id=%s",
+                        request_state.operation_id,
+                        exc_info=True,
+                    )
+                else:
+                    if rejected:
+                        continue
             await _update_http_bridge_operation_state(
                 self,
                 session,
@@ -2165,7 +2223,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                 retry_circuit_detail = None
                 if close_classification == "clean":
                     retry_circuit_detail = "clean_close"
-                elif observed_response_events == 0:
+                elif observed_response_events == 0 and close_classification != "payload_too_large":
                     retry_circuit_detail = next(
                         (
                             detail
@@ -2274,7 +2332,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                         account_id=session.account.id,
                         model=session.request_model,
                         pending_count=session.admission_waiter_count,
-                        detail=retire_detail or error_code,
+                        detail=termination_detail,
                         cache_key_family=session.key.affinity_kind,
                         model_class=_extract_model_class(session.request_model) if session.request_model else None,
                     )
@@ -2295,7 +2353,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                 else:
                     waiterless_retirement = self._retire_stale_pending_http_bridge_session(
                         session,
-                        detail=retire_detail or error_code,
+                        detail=termination_detail,
                         response_events_seen=observed_response_events,
                         # ``_fail_pending_websocket_requests`` has already
                         # claimed and drained these states. Carry the count
@@ -2601,6 +2659,8 @@ class _HTTPBridgeUpstreamEventsMixin:
                     if retried:
                         continue
                     async with session.lifecycle_lock:
+                        if session.send_settlement_claimed:
+                            break
                         await self._fail_http_bridge_reader_and_maybe_retire(
                             session,
                             failed_account=failed_socket_account,
@@ -2631,9 +2691,18 @@ class _HTTPBridgeUpstreamEventsMixin:
                         break
                     continue
 
+                local_close_initiated = bool(getattr(message, "local_close_initiated", False))
                 async with session.pending_lock:
                     claim_reader_terminal_settlement_locked()
                     archive_request_state = session.pending_requests[0] if len(session.pending_requests) == 1 else None
+                    attributed_peer_1009_rejection = (
+                        archive_request_state is not None
+                        and not local_close_initiated
+                        and _websocket_unacknowledged_dispatch(
+                            archive_request_state,
+                            send_attempted=getattr(archive_request_state, "response_create_attempt_count", 0) > 0,
+                        )
+                    )
                     response_events_seen = max(
                         (request_state.response_event_count for request_state in session.pending_requests),
                         default=0,
@@ -2664,15 +2733,22 @@ class _HTTPBridgeUpstreamEventsMixin:
                     if message.close_code is not None
                     else None
                 )
+                # A peer 1009 ends this transport without replay. Settlement
+                # attributes the rejection only when one unacknowledged send
+                # received a peer-initiated close rather than a local close reply.
                 payload_too_large_close = (
-                    message.kind in ("close", "error") and close_classification == "payload_too_large"
+                    message.kind in ("close", "error")
+                    and close_classification == "payload_too_large"
+                    and attributed_peer_1009_rejection
                 )
-                replay_allowed = not account_neutral and not payload_too_large_close
+                replay_allowed = not account_neutral and close_classification != "payload_too_large"
                 failure_code = (
-                    "payload_too_large" if payload_too_large_close else message.error_code or "stream_incomplete"
+                    "stream_incomplete"
+                    if message.error_code == UPSTREAM_WEBSOCKET_RECEIVE_LIMIT_CODE
+                    else "payload_too_large"
+                    if payload_too_large_close
+                    else message.error_code or "stream_incomplete"
                 )
-                if payload_too_large_close:
-                    receive_error_message = _UPSTREAM_WEBSOCKET_PAYLOAD_TOO_LARGE_MESSAGE
                 # Socket loss permits one fresh connection only before any
                 # response event or buffered output. Continuity and durable
                 # acknowledgement guards remain owned by the retry path.
@@ -2682,7 +2758,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                     and archive_request_state is not None
                     and response_events_seen == 0
                     and not getattr(archive_request_state, "upstream_model_output_seen", False)
-                    and session.liveness_settlement_owner != "send"
+                    and session.send_settlement_claimed is None
                 ):
                     if archive_request_state.replay_count > 0 and failure_code == "upstream_unavailable":
                         failure_code = "stream_incomplete"
@@ -2710,10 +2786,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                     )
                 )
                 async with session.lifecycle_lock:
-                    if (
-                        session.liveness_settlement_owner == "send"
-                        and message.error_code == UPSTREAM_WEBSOCKET_LIVENESS_TIMEOUT_CODE
-                    ):
+                    if session.send_settlement_claimed:
                         # A submitter publishes this dedicated claim beside the
                         # failing send while holding lifecycle_lock. ``closed``
                         # alone is only an admission/retirement state and must
@@ -2737,7 +2810,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                         ),
                         retry_circuit_attempt_selection=reader_failure_retry_circuit_attempt_selection,
                         penalize_account=(
-                            not payload_too_large_close
+                            close_classification != "payload_too_large"
                             and not account_neutral
                             and not account_neutral_transport_drop
                             and not (message.kind == "close" and close_classification == "clean")
@@ -2777,10 +2850,7 @@ class _HTTPBridgeUpstreamEventsMixin:
             error_code = exc.error_code if isinstance(exc, UpstreamWebSocketTransportError) else "stream_incomplete"
             account_neutral = is_account_neutral_websocket_error_code(error_code)
             async with session.lifecycle_lock:
-                if not (
-                    session.liveness_settlement_owner == "send"
-                    and error_code == UPSTREAM_WEBSOCKET_LIVENESS_TIMEOUT_CODE
-                ):
+                if not session.send_settlement_claimed:
                     # Match the message path above when receive() raises while
                     # a concurrent send failure already owns settlement.
                     await self._fail_http_bridge_reader_and_maybe_retire(
@@ -4094,6 +4164,9 @@ class _HTTPBridgeUpstreamEventsMixin:
                             session.queued_request_count += 1
                         status_request_state.awaiting_response_created = True
                         status_request_state.response_id = None
+                    status_request_state.quota_rejected_response_create_attempt = (
+                        status_request_state.response_create_attempt_count
+                    )
                     retried = await self._retry_http_bridge_precreated_request(session)
                     if retried:
                         return
@@ -4140,6 +4213,7 @@ class _HTTPBridgeUpstreamEventsMixin:
         ):
             rejected_account_id = session.account.id
             status_request_state.precreated_replay_reason = _ACCOUNT_MODEL_UNSUPPORTED_ERROR_CODE
+            status_request_state.precreated_replay_reason_attempt = status_request_state.response_create_attempt_count
             status_request_state.precreated_replay_account_id = rejected_account_id
             previous_upstream_turn_state = session.upstream_turn_state
             previous_downstream_turn_state = session.downstream_turn_state

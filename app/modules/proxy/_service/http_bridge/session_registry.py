@@ -3,14 +3,14 @@ from __future__ import annotations
 import asyncio
 import logging
 import weakref
-from collections.abc import Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import timedelta
 from typing import Any
 
 import anyio
 
 from app.core.clients.proxy import ProxyResponseError
-from app.core.clock import scheduler_for
+from app.core.clock import clock_for, scheduler_for
 from app.core.config.dashboard_overrides import effective_settings
 from app.core.errors import openai_error
 from app.core.metrics.prometheus import (
@@ -46,7 +46,9 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _is_missing_durable_bridge_table_error,
     _log_http_bridge_event,
     _persist_http_bridge_previous_response_alias,
+    _persist_http_bridge_replacement_account,
     _persist_http_bridge_turn_state_alias,
+    _persistent_http_bridge_affinity,
     _reconcile_durable_http_bridge_ownership,
     _record_bridge_reattach,
     _register_http_bridge_turn_state_aliases_locked,
@@ -59,15 +61,19 @@ from app.modules.proxy._service.http_bridge.service_stubs import (
     _call_with_supported_optional_kwargs,
     _headers_with_turn_state,
     _service_get_settings,
+    _upstream_turn_state_from_socket,
 )
 from app.modules.proxy._service.observability import _hash_identifier
 from app.modules.proxy._service.support import (
+    _complete_http_bridge_handoff,
     _DurableOperationLineage,
     _ensure_http_bridge_operation_lineage,
     _http_bridge_operation_owner_epoch,
     _HTTPBridgeSession,
     _HTTPBridgeSessionKey,
+    _WebSocketUpstreamControl,
 )
+from app.modules.proxy.account_eligibility import account_access_token_expires_at as _token_expiry
 from app.modules.proxy.affinity import _AffinityPolicy, _extract_model_class
 from app.modules.proxy.continuity import (
     HTTP_BRIDGE_ACCOUNT_NEUTRAL_REPLAY_REBINDABLE_KINDS,
@@ -81,6 +87,7 @@ from app.modules.proxy.durable_bridge_repository import (
     DurableBridgeClaimSupersededError,
 )
 from app.modules.proxy.durable_bridge_runtime import http_bridge_owner_process_epoch
+from app.modules.proxy.load_balancer import AccountLease
 
 logger = logging.getLogger("app.modules.proxy.service")
 _HTTP_BRIDGE_BACKGROUND_CLEANUP_WARN_THRESHOLD = 100
@@ -1101,3 +1108,85 @@ async def _claim_and_link_durable_http_bridge_session_for_marker(
                 replaced_busy_predecessor.pending_replacement_handoff_events.discard(handoff_event)
                 if lineage is not None:
                     lineage.pending_handoff_events.discard(handoff_event)
+
+
+async def _finalize_http_bridge_reconnect(
+    service: Any,
+    session: "_HTTPBridgeSession",
+    *,
+    account: Any,
+    connect_headers: dict[str, str],
+    upstream: Any,
+    old_upstream: Any,
+    selected_account_lease: AccountLease | None,
+    selection: Any,
+    owner_rebind_affinity: _AffinityPolicy | None,
+    selection_affinity: _AffinityPolicy | None,
+    restart_reader: bool,
+    release_selected_account_lease: Callable[[], Awaitable[None]],
+    abort_selected_handoff: Callable[[], Awaitable[None]],
+) -> None:
+    """Swap an HTTP bridge session onto its newly opened replacement connection."""
+    try:
+        if owner_rebind_affinity is not None:
+            await service._claim_http_bridge_replacement_before_swap(
+                session,
+                account_id=account.id,
+                upstream=upstream,
+                release_selected_account_lease=release_selected_account_lease,
+                owner_rebind_affinity=owner_rebind_affinity,
+            )
+        if owner_rebind_affinity is not None or account.id != session.account.id:
+            await service._unregister_http_bridge_turn_states(session)
+            await service._unregister_http_bridge_previous_response_ids(session)
+            session.last_completed_response_id = None
+            session.last_completed_response_account_id = None
+            session.last_completed_input_count = 0
+            session.last_completed_input_prefix_fingerprint = None
+            session.last_pending_tool_calls.clear()
+            session.affinity = _persistent_http_bridge_affinity(selection_affinity or session.affinity)
+            session.codex_session = session.key.affinity_kind == "thread_header"
+            session.upstream_turn_state = None
+            session.downstream_turn_state = None
+            session.headers = {
+                key: value for key, value in session.headers.items() if key.lower() != "x-codex-turn-state"
+            }
+        await _persist_http_bridge_replacement_account(service, session, account.id)
+        try:
+            await old_upstream.close()
+        except Exception:
+            logger.debug("Failed to close HTTP bridge upstream websocket before reconnect", exc_info=True)
+        session.closed = True
+        if selected_account_lease is not session.account_lease:
+            old_lease = session.account_lease
+            if old_lease is not None:
+                await service._load_balancer.release_account_lease(old_lease)
+                session.account_lease = None
+        session.replace_connection(
+            account,
+            connect_headers,
+            upstream,
+            _token_expiry(account, service._encryptor),
+            connected_at=clock_for(service).monotonic(),
+        )
+        session.account_lease = selected_account_lease
+        session.catalog_omission_quota_admission = selection.catalog_omission_quota_admission
+        session.upstream_control = _WebSocketUpstreamControl()
+        session.closed = False
+        session.last_upstream_close_code = None
+        session.upstream_turn_state = _upstream_turn_state_from_socket(upstream) or session.upstream_turn_state
+        _complete_http_bridge_handoff(session, service._http_bridge_inflight_sessions)
+    except BaseException:
+        await abort_selected_handoff()
+        raise
+    if restart_reader:
+        session.upstream_reader = service._spawn_http_bridge_upstream_reader(session)
+    _log_http_bridge_event(
+        "reconnect",
+        session.key,
+        account_id=account.id,
+        model=session.request_model,
+        detail=f"selected_account_id={account.id}, durable_session_id={session.durable_session_id}",
+        cache_key_family=session.key.affinity_kind,
+        model_class=_extract_model_class(session.request_model) if session.request_model else None,
+    )

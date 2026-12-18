@@ -108,6 +108,9 @@ def test_step_up_cookie_round_trip_and_rejections(monkeypatch: pytest.MonkeyPatc
     token = store.create("user-1", session_generation=3, verified_at=_NOW)
 
     assert store.get(token, user_id="user-1", session_generation=3) == _NOW
+    assert store.get(f'"{token}"', user_id="user-1", session_generation=3) == _NOW
+    assert store.get(f'"{token}', user_id="user-1", session_generation=3) is None
+    assert store.get(f'{token}"', user_id="user-1", session_generation=3) is None
     # Another account's cookie is worthless for this one.
     assert store.get(token, user_id="user-2", session_generation=3) is None
     # Revoking the account's sessions (or resetting its TOTP) voids the proof.

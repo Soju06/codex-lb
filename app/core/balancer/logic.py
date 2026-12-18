@@ -22,11 +22,9 @@ PERMANENT_FAILURE_CODES = {
     "invalid_grant": "Refresh token grant invalid - re-login required",
     "token_invalidated": "Authentication token invalidated - re-login required",
     "token_revoked": "Authentication token revoked - re-login required",
-    # ``token_expired`` from the OAuth refresh endpoint means the refresh
-    # request itself failed because the refresh token (or the session it
-    # belonged to) is no longer usable -- access-token-only expiry would have
-    # returned a fresh token pair instead. Treat it as a permanent refresh
-    # failure while ordinary requests may continue with the stored access token.
+    # ``token_expired`` (from OAuth refresh or an upstream resource 401) means
+    # the authentication token/session is no longer usable and must stop
+    # routing immediately, even if the stored JWT ``exp`` is still in the future.
     "token_expired": "Authentication token expired - re-login required",
     "app_session_terminated": "ChatGPT session ended - re-login required",
     "account_session_expired": "ChatGPT session ended - re-login required",
@@ -62,6 +60,7 @@ ROUTING_BLOCKED_REAUTH_REASONS = frozenset(
     for code in (
         "token_invalidated",
         "token_revoked",
+        "token_expired",
         "account_auth_invalidated",
     )
 )
@@ -70,6 +69,29 @@ ROUTING_BLOCKED_REAUTH_REASONS = frozenset(
 def reauth_reason_blocks_routing(deactivation_reason: str | None) -> bool:
     """Return whether a re-auth reason proves the stored access token is unusable."""
     return deactivation_reason in ROUTING_BLOCKED_REAUTH_REASONS
+
+
+def permanent_failure_code_blocks_routing(error_code: str | None) -> bool:
+    """Return whether a permanent failure code proves the stored access token is unusable."""
+    if error_code is None:
+        return False
+    return reauth_reason_blocks_routing(PERMANENT_FAILURE_CODES.get(error_code))
+
+
+def effective_forced_refresh_permanent_code(
+    refresh_error_code: str,
+    *,
+    upstream_error_code: str | None = None,
+) -> str:
+    """Preserve an upstream access-token rejection when forced refresh fails permanently."""
+    if (
+        refresh_error_code in REAUTH_REQUIRED_FAILURE_CODES
+        and not permanent_failure_code_blocks_routing(refresh_error_code)
+        and permanent_failure_code_blocks_routing(upstream_error_code)
+    ):
+        assert upstream_error_code is not None
+        return upstream_error_code
+    return refresh_error_code
 
 
 SECONDS_PER_DAY = 60 * 60 * 24
@@ -1372,11 +1394,13 @@ def _reset_drain_sort_key(state: AccountState, current: float) -> tuple[int, flo
         else 0.0
     )
     reset_at = _weekly_reset_timestamp(state, current)
-    reset_bucket_days = (
-        UNKNOWN_RESET_BUCKET_DAYS if reset_at == float("inf") else max(0, int((reset_at - current) // SECONDS_PER_DAY))
+    reset_bucket_hours = (
+        UNKNOWN_RESET_BUCKET_DAYS * 24
+        if reset_at == float("inf")
+        else max(0, int((reset_at - current) // SECONDS_PER_HOUR))
     )
     return (
-        reset_bucket_days,
+        reset_bucket_hours,
         -max(0.0, primary_remaining),
         -max(0.0, secondary_remaining),
         reset_at,

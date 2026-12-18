@@ -21,7 +21,7 @@ class _StubGauge:
 
 class _StubCounter:
     def __init__(self) -> None:
-        self.count = 0
+        self.count: float = 0
 
     def inc(self, amount: float = 1) -> None:
         self.count += amount

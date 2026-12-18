@@ -361,6 +361,15 @@ async def test_reauth_reason_controls_peer_routing_availability(db_setup, poller
     await _set_account_status(
         account_id,
         AccountStatus.REAUTH_REQUIRED,
+        "Authentication token expired - re-login required",
+    )
+    assert await remote_poller.bump(NAMESPACE_ACCOUNT_ROUTING) is True
+    await local_poller._poll_once()
+    assert routing_cache.is_unavailable(account_id) is True
+
+    await _set_account_status(
+        account_id,
+        AccountStatus.REAUTH_REQUIRED,
         "Refresh token was revoked - re-login required",
     )
     assert await remote_poller.bump(NAMESPACE_ACCOUNT_ROUTING) is True

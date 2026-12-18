@@ -27,6 +27,8 @@ from app.core.openai.requests import (
     _trim_compact_input_for_upstream,
     extract_input_file_ids,
     extract_input_image_file_references,
+    hosted_computer_screenshot_count,
+    hosted_computer_screenshot_note,
 )
 from app.core.openai.v1_requests import V1ResponsesCompactRequest, V1ResponsesRequest
 from app.core.types import JsonValue
@@ -2038,6 +2040,81 @@ def test_compact_trimming_keeps_hosted_computer_screenshot_fail_closed():
 
     assert raised.value.code == "responses_compact_input_too_large"
     assert raised.value.param == "input"
+    # The error names the item compaction cannot slim, instead of only the generic size failure (#1950).
+    message = str(raised.value)
+    assert "cannot be trimmed without removing required state anchors" in message
+    assert hosted_computer_screenshot_note(1, slimmer="compaction") in message
+
+
+def test_compact_fail_closed_error_without_hosted_screenshot_keeps_generic_message():
+    payload = {
+        "model": "gpt-5.6-sol",
+        "instructions": "",
+        "input": [
+            {
+                "type": "additional_tools",
+                "role": "developer",
+                "tools": [
+                    {
+                        "type": "custom",
+                        "name": "exec",
+                        "format": {"type": "grammar", "syntax": "lark", "definition": "x" * 500_000},
+                    }
+                ],
+            },
+            {"type": "message", "role": "user", "content": "latest request"},
+        ],
+    }
+
+    with pytest.raises(ClientPayloadError) as raised:
+        ResponsesCompactRequest.model_validate(payload).to_payload()
+
+    assert raised.value.code == "responses_compact_input_too_large"
+    assert str(raised.value) == (
+        "Compact input exceeds the upstream size limit and cannot be trimmed without removing required state anchors."
+    )
+
+
+def test_hosted_computer_screenshot_count_counts_only_inline_hosted_screenshots():
+    inline = "data:image/png;base64,AAAA"
+    items: list[JsonValue] = [
+        {
+            "type": "computer_call_output",
+            "call_id": "a",
+            "output": {"type": "computer_screenshot", "image_url": inline},
+        },
+        {
+            "type": "computer_call_output",
+            "call_id": "b",
+            "output": {"type": "computer_screenshot", "image_url": inline},
+        },
+        {
+            "type": "computer_call_output",
+            "call_id": "c",
+            "output": {"type": "computer_screenshot", "image_url": "https://example.com/shot.png"},
+        },
+        {
+            "type": "computer_call_output",
+            "call_id": "d",
+            "output": {"type": "computer_screenshot", "file_id": "file-1"},
+        },
+        {"type": "function_call_output", "call_id": "e", "output": [{"type": "input_image", "image_url": inline}]},
+        {"type": "computer_call", "call_id": "a", "action": {"type": "screenshot"}},
+        "not an item",
+    ]
+
+    assert hosted_computer_screenshot_count(items) == 2
+    assert hosted_computer_screenshot_count([]) == 0
+
+
+def test_hosted_computer_screenshot_note_names_the_item_type_and_count():
+    single = hosted_computer_screenshot_note(1, slimmer="compaction")
+    plural = hosted_computer_screenshot_note(3, slimmer="codex-lb")
+
+    assert "a hosted computer screenshot (computer_call_output with a computer_screenshot output)" in single
+    assert "that compaction cannot slim; remove the screenshot or start a new thread." in single
+    assert "3 hosted computer screenshots (computer_call_output with a computer_screenshot output)" in plural
+    assert "that codex-lb cannot slim; remove the screenshots or start a new thread." in plural
 
 
 def test_compact_trimming_elides_data_url_inside_string_tool_output():
@@ -3534,6 +3611,13 @@ def test_responses_accepts_top_level_input_file_with_file_id():
 
 def test_extract_input_file_ids_string_input_returns_empty_set():
     assert extract_input_file_ids("Hello world") == set()
+
+
+@pytest.mark.parametrize("item_type", [[], {}])
+def test_extract_input_file_ids_preserves_content_references_with_non_string_item_type(item_type):
+    assert extract_input_file_ids(
+        [{"type": item_type, "content": [{"type": "input_file", "file_id": "file_123"}]}]
+    ) == {"file_123"}
 
 
 def test_extract_input_file_ids_finds_actual_input_references_but_not_tool_metadata():

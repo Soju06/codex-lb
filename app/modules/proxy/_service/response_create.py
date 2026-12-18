@@ -37,7 +37,7 @@ from app.core.clients.proxy import (
     apply_codex_installation_metadata,
 )
 from app.core.config.settings import DEFAULT_HOME_DIR, get_settings
-from app.core.openai.requests import ResponsesRequest
+from app.core.openai.requests import ResponsesRequest, hosted_computer_screenshot_count
 from app.core.types import JsonValue
 from app.core.utils.json_guards import is_json_mapping
 from app.modules.proxy._service.support import (
@@ -652,8 +652,18 @@ def _enforce_response_create_size_limit(request_state: _WebSocketRequestState) -
 
     payload_bytes = request_text.encode("utf-8")
     payload_size = len(payload_bytes)
-    warn_bytes = _upstream_response_create_warn_bytes()
-    max_bytes = _upstream_response_create_max_bytes()
+    # Inline-image bridge requests carry their whole-frame budget on the
+    # request state (the 64 MiB complete-frame cap of
+    # allow-bounded-inline-images-on-bridge): the exact frame measured here —
+    # already carrying the envelope and any
+    # operation/cache-identity/installation metadata — is the authoritative
+    # bound, with no derived admission headroom below it.
+    if request_state.response_create_max_bytes_override is not None:
+        max_bytes = int(request_state.response_create_max_bytes_override)
+        warn_bytes = int(max_bytes * 0.8)
+    else:
+        warn_bytes = _upstream_response_create_warn_bytes()
+        max_bytes = _upstream_response_create_max_bytes()
     if payload_size > warn_bytes:
         logger.warning(
             (
@@ -669,7 +679,11 @@ def _enforce_response_create_size_limit(request_state: _WebSocketRequestState) -
     if payload_size <= max_bytes:
         return
 
-    payload = _response_create_too_large_error_envelope(payload_size, max_bytes)
+    payload = _response_create_too_large_error_envelope(
+        payload_size,
+        max_bytes,
+        hosted_screenshots=_request_text_hosted_screenshot_count(request_text),
+    )
     error = payload["error"]
     write_response_create_dump = _service_global_or("_write_response_create_dump", _write_response_create_dump)
     write_response_create_dump(
@@ -688,6 +702,22 @@ def _enforce_response_create_size_limit(request_state: _WebSocketRequestState) -
         failure_phase="validation",
         failure_detail=f"response.create_bytes={payload_size}",
     )
+
+
+def _request_text_hosted_screenshot_count(request_text: str) -> int:
+    """Count the hosted screenshots in a rejected request, which slimming cannot replace (#1950).
+
+    Runs only on the rejection path, and parses only a request that names a hosted screenshot.
+    """
+
+    if '"computer_screenshot"' not in request_text:
+        return 0
+    try:
+        parsed = json.loads(request_text)
+    except ValueError:
+        return 0
+    input_value = parsed.get("input") if isinstance(parsed, dict) else None
+    return hosted_computer_screenshot_count(input_value) if isinstance(input_value, list) else 0
 
 
 def _maybe_dump_oversized_response_create_request(

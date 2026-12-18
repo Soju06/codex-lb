@@ -612,7 +612,9 @@ async def test_role_mappings_migration_upgrades_and_downgrades(tmp_path) -> None
         # A final walk to head proves the single-head graph. Deliberately not
         # asserted equal to ``_TARGET_REVISION``: this revision is no longer the
         # newest one, and pinning that would break on every later migration.
-        assert result.current_revision == _HEAD_REVISION
+        assert result.current_revision == inspect_migration_state(db_url).head_revision
+        async with engine.connect() as conn:
+            assert await conn.scalar(text("SELECT COUNT(*) FROM dashboard_role_mappings")) == 0
     finally:
         await engine.dispose()
 

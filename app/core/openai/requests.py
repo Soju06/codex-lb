@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from collections.abc import Iterable, Mapping
@@ -224,7 +225,8 @@ def extract_input_file_ids(input_value: JsonValue) -> set[str]:
         collect_part(item)
         for part in _json_parts(item.get("content")):
             collect_part(part)
-        if item.get("type") in _COMPACT_TOOL_CALL_OUTPUT_ITEM_TYPES:
+        item_type = item.get("type")
+        if isinstance(item_type, str) and item_type in _COMPACT_TOOL_CALL_OUTPUT_ITEM_TYPES:
             for part in _json_parts(item.get("output")):
                 collect_part(part)
     return file_ids
@@ -704,9 +706,12 @@ class ResponsesTextControls(BaseModel):
 class ResponsesRequest(BaseModel):
     model_config = ConfigDict(extra="allow")
     _codex_lb_client_reasoning_effort: str | None = PrivateAttr(default=None)
+    _codex_lb_context_ciphertexts: set[str] = PrivateAttr(default_factory=set)
     _codex_lb_request_reasoning_effort: str | None = PrivateAttr(default=None)
     _codex_lb_configuration_update_effort: str | None = PrivateAttr(default=None)
     _codex_lb_provider_reasoning_effort_materialized: bool = PrivateAttr(default=False)
+    _codex_lb_turn_state_owner_account_id: str | None = PrivateAttr(default=None)
+    _codex_lb_turn_state_owner_lookup_completed: bool = PrivateAttr(default=False)
     _codex_lb_hoisted_instruction_positions: tuple[int, ...] = PrivateAttr(default=())
     _codex_lb_raw_tool_output_ids: dict[int, JsonValue] = PrivateAttr(default_factory=dict)
     _codex_lb_raw_tool_output_input_ref: list[JsonValue] | None = PrivateAttr(default=None)
@@ -896,12 +901,34 @@ class ResponsesRequest(BaseModel):
             and self.input is self._codex_lb_raw_tool_output_input_ref
         ):
             payload["input"] = self.replay_safety_input()
-        return payload
+        return project_verified_context_outputs(payload, self._codex_lb_context_ciphertexts)
+
+
+def project_verified_context_outputs(payload: JsonObject, trusted_ciphertexts: set[str]) -> JsonObject:
+    # Only authenticated context-tool outputs issued by this proxy are
+    # transferable. Native reasoning and all unknown ciphertext stay fenced.
+    input_value = payload.get("input")
+    if trusted_ciphertexts and isinstance(input_value, list):
+        for item in input_value:
+            if not isinstance(item, dict) or item.get("type") != "function_call_output":
+                continue
+            output = item.get("output")
+            if not isinstance(output, list):
+                continue
+            for index, part in enumerate(output):
+                if not isinstance(part, dict) or set(part) != {"type", "encrypted_content"}:
+                    continue
+                ciphertext = part.get("encrypted_content")
+                if part.get("type") == "encrypted_content" and isinstance(ciphertext, str):
+                    if hashlib.sha256(ciphertext.encode()).hexdigest() in trusted_ciphertexts:
+                        output[index] = {"type": "input_text", "text": "Verified context tool output"}
+    return payload
 
 
 class ResponsesCompactRequest(BaseModel):
     model_config = ConfigDict(extra="allow")
     _codex_lb_client_reasoning_effort: str | None = PrivateAttr(default=None)
+    _codex_lb_context_ciphertexts: set[str] = PrivateAttr(default_factory=set)
     _codex_lb_request_reasoning_effort: str | None = PrivateAttr(default=None)
     _codex_lb_configuration_update_effort: str | None = PrivateAttr(default=None)
 
@@ -1216,8 +1243,15 @@ def _trim_compact_input_for_upstream(payload: MutableJsonObject) -> None:
         if losslessly_trimmed_input is not None:
             payload["input"] = losslessly_trimmed_input
             return
+    message = (
+        "Compact input exceeds the upstream size limit and cannot be trimmed without removing required state anchors."
+    )
+    hosted_screenshots = hosted_computer_screenshot_count(input_value[index] for index in sorted(required_indices))
+    if hosted_screenshots:
+        note = hosted_computer_screenshot_note(hosted_screenshots, slimmer="compaction")
+        message = f"{message} {note}"
     raise ClientPayloadError(
-        "Compact input exceeds the upstream size limit and cannot be trimmed without removing required state anchors.",
+        message,
         param="input",
         code="responses_compact_input_too_large",
     )
@@ -1601,6 +1635,40 @@ def _compact_elide_inline_images(value: JsonValue) -> tuple[JsonValue, bool]:
         if replacements:
             return rewritten_value, True
     return value, False
+
+
+def hosted_computer_screenshot_count(items: Iterable[JsonValue]) -> int:
+    """Count hosted ``computer_call_output`` screenshots that carry inline image bytes.
+
+    Neither compact preparation nor ``response.create`` slimming can replace one: a
+    ``computer_screenshot`` output has no schema-valid text placeholder yet (#1950).
+    """
+
+    count = 0
+    for item in items:
+        if not is_json_mapping(item) or item.get("type") != "computer_call_output":
+            continue
+        output = item.get("output")
+        if not is_json_mapping(output) or output.get("type") != "computer_screenshot":
+            continue
+        image_url = output.get("image_url")
+        if isinstance(image_url, str) and image_url.startswith("data:image/"):
+            count += 1
+    return count
+
+
+def hosted_computer_screenshot_note(count: int, *, slimmer: str) -> str:
+    """Name the hosted screenshots a size error cannot slim, so the caller knows what to remove."""
+
+    if count == 1:
+        return (
+            "The input holds a hosted computer screenshot (computer_call_output with a computer_screenshot output) "
+            f"that {slimmer} cannot slim; remove the screenshot or start a new thread."
+        )
+    return (
+        f"The input holds {count} hosted computer screenshots (computer_call_output with a computer_screenshot "
+        f"output) that {slimmer} cannot slim; remove the screenshots or start a new thread."
+    )
 
 
 def _compact_fit_selected_indices_to_wire_budget(

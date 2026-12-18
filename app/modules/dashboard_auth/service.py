@@ -248,6 +248,16 @@ def _as_int(value: object) -> int | None:
     return value
 
 
+def _normalize_cookie_token(raw: str | None) -> str | None:
+    if not raw:
+        return None
+    token = raw.strip()
+    if len(token) >= 2 and token[0] == '"' and token[-1] == '"':
+        # HTTP clients preserving RFC 6265 cookie quotes retain outer '"' around '=' padding.
+        token = token[1:-1].strip()
+    return token or None
+
+
 class DashboardSessionStore:
     def __init__(self) -> None:
         self._encryptor: TokenEncryptor | None = None
@@ -303,10 +313,8 @@ class DashboardSessionStore:
         )
 
     def get(self, session_id: str | None) -> DashboardSessionState | None:
-        if not session_id:
-            return None
-        token = session_id.strip()
-        if not token:
+        token = _normalize_cookie_token(session_id)
+        if token is None:
             return None
         try:
             raw = self._get_encryptor().decrypt(token.encode("ascii"))
@@ -414,10 +422,11 @@ class StepUpCookieStore:
         A generation bump (TOTP reset, sessions revoked) voids the proof.
         """
 
-        if not token or not token.strip():
+        normalized = _normalize_cookie_token(token)
+        if normalized is None:
             return None
         try:
-            data = json.loads(self._get_encryptor().decrypt(token.strip().encode("ascii")))
+            data = json.loads(self._get_encryptor().decrypt(normalized.encode("ascii")))
         except Exception:
             return None
         if not isinstance(data, dict) or data.get("v") != self.PAYLOAD_VERSION or data.get("uid") != user_id:

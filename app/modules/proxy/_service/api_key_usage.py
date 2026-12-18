@@ -161,6 +161,27 @@ class _ApiKeyUsageMixin:
                 service = _service_api_keys_service()(repos.api_keys)
                 await service.release_usage_reservation(reservation.reservation_id)
 
+    async def _extend_websocket_reservation(
+        self,
+        reservation: ApiKeyUsageReservationData | None,
+        *,
+        request_model: str | None,
+        request_service_tier: str | None,
+        request_usage_budget: ApiKeyRequestUsageBudget | None,
+    ) -> None:
+        if reservation is None:
+            return
+        proxy = cast(_ApiKeyUsageServiceProtocol, self)
+        with anyio.CancelScope(shield=True):
+            async with proxy._repo_factory() as repos:
+                service = _service_api_keys_service()(repos.api_keys)
+                await service.extend_usage_reservation(
+                    reservation.reservation_id,
+                    request_model=request_model,
+                    request_service_tier=request_service_tier,
+                    request_usage_budget=request_usage_budget,
+                )
+
     async def _release_websocket_request_state_reservation(
         self,
         request_state: _WebSocketRequestState,
@@ -462,6 +483,9 @@ class _ApiKeyUsageMixin:
                         get_request_id(),
                         exc_info=True,
                     )
+
+                    # The durable reservation stays accounted for until stale
+                    # reclamation. Do not retain an endless task per failed request.
                 raise ProxyResponseError(
                     502,
                     openai_error(
@@ -487,6 +511,7 @@ class _ApiKeyUsageMixin:
         output_tokens: int | None,
         cached_input_tokens: int | None,
         request_id: str,
+        wait_for_settlement: bool = False,
     ) -> bool:
         """Transfer captured image usage to tracked reservation settlement."""
         has_usage = input_tokens is not None or output_tokens is not None
@@ -503,6 +528,7 @@ class _ApiKeyUsageMixin:
             reservation,
             settlement,
             request_id=request_id,
+            wait_for_settlement=wait_for_settlement,
         )
 
     async def _settle_stream_api_key_usage(

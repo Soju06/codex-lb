@@ -9,8 +9,8 @@ import { createAccountSummary } from "@/test/mocks/factories";
 
 const accounts = [
   createAccountSummary({ accountId: "unknown", displayName: "Unknown monthly", status: "paused", availableResetCredits: 9, usage: { primaryRemainingPercent: 10, secondaryRemainingPercent: 10, monthlyRemainingPercent: null } }),
-  createAccountSummary({ accountId: "zero", displayName: "Empty monthly", status: "active", availableResetCredits: 1, usage: { primaryRemainingPercent: 10, secondaryRemainingPercent: 10, monthlyRemainingPercent: 0 } }),
-  createAccountSummary({ accountId: "high", displayName: "High monthly", status: "rate_limited", availableResetCredits: 2, usage: { primaryRemainingPercent: 10, secondaryRemainingPercent: 10, monthlyRemainingPercent: 80 } }),
+  createAccountSummary({ accountId: "zero", displayName: "Empty monthly", status: "active", availableResetCredits: 1, subscriptionExpiresOn: "2026-11-30", usage: { primaryRemainingPercent: 10, secondaryRemainingPercent: 10, monthlyRemainingPercent: 0 } }),
+  createAccountSummary({ accountId: "high", displayName: "High monthly", status: "rate_limited", availableResetCredits: 2, subscriptionExpiresOn: "2026-12-24", usage: { primaryRemainingPercent: 10, secondaryRemainingPercent: 10, monthlyRemainingPercent: 80 } }),
 ];
 
 function List() {
@@ -24,6 +24,17 @@ function visibleOrder() {
 }
 
 describe("Accounts sort selector", () => {
+  it("sorts subscription days in both directions and keeps undated accounts last", async () => {
+    const user = userEvent.setup();
+    render(<List />);
+    const sort = screen.getByRole("combobox", { name: "Sort accounts" });
+    await user.click(sort);
+    await user.click(await screen.findByRole("option", { name: "Subscription days (fewest first)" }));
+    expect(visibleOrder()).toEqual(["zero", "high", "unknown"]);
+    await user.click(sort);
+    await user.click(await screen.findByRole("option", { name: "Subscription days (most first)" }));
+    expect(visibleOrder()).toEqual(["high", "zero", "unknown"]);
+  });
   it("applies monthly and status choices to rendered rows and retains the choice during filtering", async () => {
     const user = userEvent.setup();
     render(<List />);

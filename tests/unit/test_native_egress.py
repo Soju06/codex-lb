@@ -1725,3 +1725,304 @@ time.sleep(30)
         assert not client._streams
     finally:
         await client.aclose()
+
+
+def test_websocket_send_timeout_scales_with_payload_size() -> None:
+    base = native_egress_module._NATIVE_WEBSOCKET_COMMAND_TIMEOUT_SECONDS
+    floor = native_egress_module._NATIVE_WEBSOCKET_SEND_SIZE_FLOOR_BYTES
+    cap = native_egress_module._NATIVE_WEBSOCKET_MAX_SEND_TIMEOUT_SECONDS
+
+    assert native_egress_module._websocket_send_timeout_seconds(0) == base
+    assert native_egress_module._websocket_send_timeout_seconds(1024) == base
+    assert native_egress_module._websocket_send_timeout_seconds(floor) == base
+    assert native_egress_module._websocket_send_timeout_seconds(5_600_000) == pytest.approx(
+        base + (5_600_000 - floor) / (128 * 1024)
+    )
+    assert native_egress_module._websocket_send_timeout_seconds(11_100_000) == pytest.approx(
+        base + (11_100_000 - floor) / (128 * 1024)
+    )
+    assert native_egress_module._websocket_send_timeout_seconds(64 * 1024 * 1024) == cap
+
+
+@pytest.mark.asyncio
+async def test_native_websocket_send_timeout_aborts_helper_and_fast_closes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    helper = tmp_path / "native-helper"
+    commands_log = tmp_path / "commands.log"
+    _write_helper(
+        helper,
+        f"""#!/usr/bin/env python3
+import json
+import pathlib
+import sys
+
+commands_log = pathlib.Path({str(commands_log)!r})
+for line in sys.stdin:
+    command = json.loads(line)
+    request_id = command["request_id"]
+    kind = command["type"]
+    with commands_log.open("a", encoding="utf-8") as handle:
+        handle.write(f"{{request_id}} {{kind}}\\n")
+    if kind == "websocket_connect":
+        print(json.dumps({{
+            "type": "websocket_open", "request_id": request_id,
+            "status": 101, "headers": [],
+        }}), flush=True)
+    elif kind == "websocket_send_text":
+        if command["text"] == "stalled":
+            continue
+        print(json.dumps({{
+            "type": "websocket_text", "request_id": request_id,
+            "text": "echo:" + command["text"],
+        }}), flush=True)
+        print(json.dumps({{
+            "type": "websocket_sent", "request_id": request_id,
+            "command_id": command["command_id"],
+        }}), flush=True)
+    elif kind == "websocket_close":
+        print(json.dumps({{
+            "type": "websocket_sent", "request_id": request_id,
+            "command_id": command["command_id"],
+        }}), flush=True)
+        print(json.dumps({{
+            "type": "websocket_close", "request_id": request_id,
+            "code": command["code"], "reason": command["reason"],
+            "close_frame_received": False,
+        }}), flush=True)
+    elif kind == "cancel":
+        print(json.dumps({{"type": "cancelled", "request_id": request_id}}), flush=True)
+""",
+    )
+    monkeypatch.setattr(native_egress_module, "_NATIVE_WEBSOCKET_COMMAND_TIMEOUT_SECONDS", 0.05)
+    client = SubprocessNativeEgressClient(helper)
+    try:
+        stalled = await client.websocket(
+            NativeWebSocketRequest(
+                url="wss://example.test/codex/responses",
+                headers={},
+                connect_timeout_seconds=2,
+                max_message_bytes=1024,
+            )
+        )
+        process = client._process
+        stalled_request_id = stalled._request_id
+
+        with pytest.raises(NativeEgressTransportError, match="timed out") as exc_info:
+            await asyncio.wait_for(stalled.send_text("stalled"), timeout=2.0)
+        assert exc_info.value.failure_phase == "websocket_send"
+        assert not client._streams
+
+        await asyncio.wait_for(stalled.close(), timeout=0.5)
+
+        peer = await client.websocket(
+            NativeWebSocketRequest(
+                url="wss://example.test/codex/responses",
+                headers={},
+                connect_timeout_seconds=2,
+                max_message_bytes=1024,
+            )
+        )
+        await peer.send_text("healthy")
+        assert await peer.receive() == NativeWebSocketMessage(kind="text", text="echo:healthy")
+        await peer.close()
+
+        assert client._process is process
+        assert process is not None and process.returncode is None
+        recorded = commands_log.read_text(encoding="utf-8").splitlines()
+        assert f"{stalled_request_id} cancel" in recorded
+        assert f"{stalled_request_id} websocket_close" not in recorded
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_native_websocket_cancelled_send_aborts_on_close_without_waiting_for_close_ack(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    helper = tmp_path / "native-helper"
+    commands_log = tmp_path / "commands.log"
+    _write_helper(
+        helper,
+        f"""#!/usr/bin/env python3
+import json
+import pathlib
+import sys
+
+commands_log = pathlib.Path({str(commands_log)!r})
+for line in sys.stdin:
+    command = json.loads(line)
+    request_id = command["request_id"]
+    kind = command["type"]
+    with commands_log.open("a", encoding="utf-8") as handle:
+        handle.write(f"{{request_id}} {{kind}}\\n")
+    if kind == "websocket_connect":
+        print(json.dumps({{
+            "type": "websocket_open", "request_id": request_id,
+            "status": 101, "headers": [],
+        }}), flush=True)
+    elif kind == "cancel":
+        print(json.dumps({{"type": "cancelled", "request_id": request_id}}), flush=True)
+""",
+    )
+    client = SubprocessNativeEgressClient(helper)
+    dispatched = asyncio.Event()
+    original_send_command = client._send_command
+
+    async def recording_send_command(process, generation, command):
+        await original_send_command(process, generation, command)
+        if command.get("type") == "websocket_send_text":
+            dispatched.set()
+
+    monkeypatch.setattr(client, "_send_command", recording_send_command)
+    try:
+        websocket = await client.websocket(
+            NativeWebSocketRequest(
+                url="wss://example.test/codex/responses",
+                headers={},
+                connect_timeout_seconds=2,
+                max_message_bytes=1024,
+            )
+        )
+        process = client._process
+        request_id = websocket._request_id
+
+        send_task = asyncio.create_task(websocket.send_text("slow"))
+        await asyncio.wait_for(dispatched.wait(), timeout=2.0)
+        send_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await send_task
+
+        await asyncio.wait_for(websocket.close(), timeout=0.5)
+
+        assert not client._streams
+        assert process is not None and process.returncode is None
+        recorded = commands_log.read_text(encoding="utf-8").splitlines()
+        assert f"{request_id} websocket_send_text" in recorded
+        assert f"{request_id} cancel" in recorded
+        assert f"{request_id} websocket_close" not in recorded
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_native_websocket_close_timeout_uses_cancel_timeout_and_sends_cancel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    helper = tmp_path / "native-helper"
+    commands_log = tmp_path / "commands.log"
+    _write_helper(
+        helper,
+        f"""#!/usr/bin/env python3
+import json
+import pathlib
+import sys
+
+commands_log = pathlib.Path({str(commands_log)!r})
+for line in sys.stdin:
+    command = json.loads(line)
+    request_id = command["request_id"]
+    kind = command["type"]
+    with commands_log.open("a", encoding="utf-8") as handle:
+        handle.write(f"{{request_id}} {{kind}}\\n")
+    if kind == "websocket_connect":
+        print(json.dumps({{
+            "type": "websocket_open", "request_id": request_id,
+            "status": 101, "headers": [],
+        }}), flush=True)
+    elif kind == "cancel":
+        print(json.dumps({{"type": "cancelled", "request_id": request_id}}), flush=True)
+""",
+    )
+    monkeypatch.setattr(native_egress_module, "_NATIVE_CANCEL_TIMEOUT_SECONDS", 0.05)
+    monkeypatch.setattr(native_egress_module, "_NATIVE_WEBSOCKET_COMMAND_TIMEOUT_SECONDS", 30.0)
+    client = SubprocessNativeEgressClient(helper)
+    try:
+        websocket = await client.websocket(
+            NativeWebSocketRequest(
+                url="wss://example.test/codex/responses",
+                headers={},
+                connect_timeout_seconds=2,
+                max_message_bytes=1024,
+            )
+        )
+        request_id = websocket._request_id
+
+        with pytest.raises(NativeEgressTransportError, match="timed out"):
+            await asyncio.wait_for(websocket.close(), timeout=0.5)
+
+        assert not client._streams
+        recorded = commands_log.read_text(encoding="utf-8").splitlines()
+        assert f"{request_id} websocket_close" in recorded
+        assert f"{request_id} cancel" in recorded
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+async def test_native_websocket_cancelled_during_send_command_aborts_on_close(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    helper = tmp_path / "native-helper"
+    commands_log = tmp_path / "commands.log"
+    _write_helper(
+        helper,
+        f"""#!/usr/bin/env python3
+import json
+import pathlib
+import sys
+
+commands_log = pathlib.Path({str(commands_log)!r})
+for line in sys.stdin:
+    command = json.loads(line)
+    request_id = command["request_id"]
+    kind = command["type"]
+    with commands_log.open("a", encoding="utf-8") as handle:
+        handle.write(f"{{request_id}} {{kind}}\\n")
+    if kind == "websocket_connect":
+        print(json.dumps({{
+            "type": "websocket_open", "request_id": request_id,
+            "status": 101, "headers": [],
+        }}), flush=True)
+    elif kind == "cancel":
+        print(json.dumps({{"type": "cancelled", "request_id": request_id}}), flush=True)
+""",
+    )
+    client = SubprocessNativeEgressClient(helper)
+    dispatch_started = asyncio.Event()
+    original_send_command = client._send_command
+
+    async def blocking_send_command(process, generation, command):
+        if command.get("type") == "websocket_send_text":
+            await original_send_command(process, generation, command)
+            dispatch_started.set()
+            await asyncio.Future()
+        await original_send_command(process, generation, command)
+
+    monkeypatch.setattr(client, "_send_command", blocking_send_command)
+    try:
+        websocket = await client.websocket(
+            NativeWebSocketRequest(
+                url="wss://example.test/codex/responses",
+                headers={},
+                connect_timeout_seconds=2,
+                max_message_bytes=1024,
+            )
+        )
+        request_id = websocket._request_id
+
+        send_task = asyncio.create_task(websocket.send_text("stalled-in-drain"))
+        await asyncio.wait_for(dispatch_started.wait(), timeout=2.0)
+        send_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await send_task
+
+        await asyncio.wait_for(websocket.close(), timeout=0.5)
+
+        assert not client._streams
+        recorded = commands_log.read_text(encoding="utf-8").splitlines()
+        assert f"{request_id} websocket_send_text" in recorded
+        assert f"{request_id} cancel" in recorded
+        assert f"{request_id} websocket_close" not in recorded
+    finally:
+        await client.aclose()

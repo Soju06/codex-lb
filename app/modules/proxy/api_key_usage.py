@@ -58,6 +58,20 @@ def estimate_api_key_request_usage(
     )
 
 
+def anchored_api_key_request_usage(budget: ApiKeyRequestUsageBudget | None) -> ApiKeyRequestUsageBudget:
+    """Return ``budget`` for the same request once it carries ``previous_response_id``.
+
+    An anchored payload's upstream context is opaque (``_has_opaque_upstream_context``),
+    so the input side falls back to the conservative default; the output side
+    is unchanged.
+    """
+
+    return ApiKeyRequestUsageBudget(
+        input_tokens=None,
+        output_tokens=budget.output_tokens if budget is not None else None,
+    )
+
+
 def _estimate_request_input_tokens(payload: ApiKeyUsageEstimableRequest, upstream_payload: JsonObject) -> int | None:
     if _has_opaque_upstream_context(upstream_payload):
         return None

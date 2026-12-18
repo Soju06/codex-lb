@@ -12,6 +12,7 @@ from typing import Any, cast
 from unittest.mock import AsyncMock
 
 import pytest
+from aiohttp import web
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 
@@ -22,14 +23,14 @@ import app.modules.proxy.service as proxy_module
 from app.core.auth import generate_unique_account_id
 from app.core.auth.refresh import RefreshError, TokenRefreshResult
 from app.core.clients.http import get_http_client
-from app.core.config.settings import Settings
+from app.core.config.settings import Settings, get_settings
 from app.core.crypto import TokenEncryptor
 from app.core.http_protocol import HTTP_DISCONNECTED_STATE
 from app.core.openai.models import CompactResponsePayload
 from app.core.openai.requests import ResponsesRequest
 from app.core.types import JsonValue
 from app.core.utils.time import utcnow
-from app.db.models import Account, AccountStatus, DashboardSettings, RequestLog, StickySessionKind
+from app.db.models import Account, AccountStatus, DashboardSettings, RequestLog, StickySession, StickySessionKind
 from app.db.session import SessionLocal
 from app.dependencies import get_proxy_service_for_app
 from app.modules.accounts import auth_manager as auth_manager_module
@@ -45,6 +46,7 @@ from app.modules.proxy.downstream_delivery import (
 )
 from app.modules.request_logs.repository import RequestLogsRepository
 from app.modules.usage.repository import AdditionalUsageRepository
+from tests.integration.model_source_helpers import stub_source_upstreams
 from tests.simulation.virtual_time import VirtualClock
 
 pytestmark = pytest.mark.integration
@@ -481,6 +483,51 @@ async def test_proxy_responses_no_accounts(async_client):
     assert event["response"]["status"] == "failed"
     assert event["response"]["id"] == request_id
     assert event["response"]["error"]["code"] == "no_accounts"
+
+
+@pytest.mark.parametrize(
+    ("alias", "effort", "tier"),
+    [
+        ("gpt-6-astra-extra-high-fast", "high", "priority"),
+        ("gpt-6-astra-medium", "medium", None),
+    ],
+)
+@pytest.mark.asyncio
+async def test_v1_responses_forwards_astra_alias_on_subscription_wire(async_client, monkeypatch, alias, effort, tier):
+    account_id = "acc_astra_alias"
+    auth_json = _make_auth_json(account_id, "astra-alias@example.com")
+    imported = await async_client.post(
+        "/api/accounts/import", files={"auth_json": ("auth.json", json.dumps(auth_json), "application/json")}
+    )
+    assert imported.status_code == 200
+    dashboard_settings = await proxy_module.get_settings_cache().get()
+    dashboard_settings.upstream_stream_transport = "http"
+    forwarded = []
+
+    async def upstream(request: web.Request) -> web.Response:
+        payload = await request.json()
+        forwarded.append((request.method, request.path, request.headers.get("chatgpt-account-id"), payload))
+        return web.Response(
+            text='data: {"type":"response.completed","response":{"id":"resp_astra_alias",'
+            '"object":"response","status":"completed","output":[]}}\n\n',
+            content_type="text/event-stream",
+        )
+
+    async with stub_source_upstreams() as start:
+        base_url = (await start(upstream)).removesuffix("/v1")
+        monkeypatch.setattr(get_settings(), "upstream_base_url", base_url)
+        response = await async_client.post("/v1/responses", json={"model": alias, "input": "hi", "stream": True})
+
+    assert response.status_code == 200
+    assert _extract_first_event(response.text.splitlines())["response"]["id"] == "resp_astra_alias"
+    [(method, path, upstream_account_id, payload)] = forwarded
+    assert (method, path, upstream_account_id) == ("POST", "/codex/responses", account_id)
+    assert payload["model"] == "gpt-6-astra"
+    assert payload["reasoning"]["effort"] == effort
+    if tier is None:
+        assert "service_tier" not in payload
+    else:
+        assert payload["service_tier"] == tier
 
 
 @pytest.mark.asyncio
@@ -1250,6 +1297,200 @@ async def test_proxy_responses_hard_owner_token_revoked_preserves_auth_error(asy
 
 
 @pytest.mark.asyncio
+async def test_proxy_responses_skips_token_expired_reauth_account_with_future_exp_on_fresh_codex_http(
+    async_client,
+    monkeypatch,
+):
+    future_exp = int(time.time()) + 7 * 24 * 3600
+    expired_raw_id = "acc_http_token_expired_reauth"
+    expired_email = "http-token-expired-reauth@example.com"
+    healthy_raw_id = "acc_http_token_expired_healthy"
+    healthy_email = "http-token-expired-healthy@example.com"
+
+    for raw_id, email in ((expired_raw_id, expired_email), (healthy_raw_id, healthy_email)):
+        auth_json = _make_auth_json(raw_id, email, plan_type="pro")
+        auth_json["tokens"]["accessToken"] = _encode_jwt({"exp": future_exp})
+        response = await async_client.post(
+            "/api/accounts/import",
+            files={"auth_json": (f"auth-{raw_id}.json", json.dumps(auth_json), "application/json")},
+        )
+        assert response.status_code == 200
+
+    expired_internal_id = generate_unique_account_id(expired_raw_id, expired_email)
+    healthy_internal_id = generate_unique_account_id(healthy_raw_id, healthy_email)
+    async with SessionLocal() as session:
+        expired_account = await session.get(Account, expired_internal_id)
+        assert expired_account is not None
+        expired_account.status = AccountStatus.REAUTH_REQUIRED
+        expired_account.deactivation_reason = "Authentication token expired - re-login required"
+        await session.commit()
+
+    dispatched_accounts: list[str | None] = []
+
+    async def fake_stream(payload, headers, access_token, account_id, base_url=None, raise_for_status=False, **kwargs):
+        del payload, headers, access_token, base_url, raise_for_status, kwargs
+        dispatched_accounts.append(account_id)
+        yield (
+            'data: {"type":"response.completed","response":{"id":"resp_fresh_http_healthy",'
+            '"object":"response","status":"completed","usage":{"input_tokens":2,"output_tokens":1}}}\n\n'
+        )
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+
+    async with async_client.stream(
+        "POST",
+        "/backend-api/codex/responses",
+        headers={"session_id": "sid-fresh-2442"},
+        json={
+            "model": "gpt-5.4",
+            "instructions": "hi",
+            "input": "hello",
+            "stream": True,
+            "prompt_cache_key": "pcache-fresh-2442",
+        },
+    ) as resp:
+        assert resp.status_code == 200
+        lines = [line async for line in resp.aiter_lines() if line]
+
+    event = _extract_first_event(lines)
+    assert event["type"] == "response.completed"
+    assert event["response"]["id"] == "resp_fresh_http_healthy"
+    assert dispatched_accounts == [healthy_raw_id]
+
+    async with SessionLocal() as session:
+        sticky_rows = (await session.execute(select(StickySession))).scalars().all()
+    assert sticky_rows
+    assert all(row.account_id == healthy_internal_id for row in sticky_rows)
+
+
+@pytest.mark.asyncio
+async def test_proxy_responses_401_token_expired_blocks_refresh_warning_account_across_requests(
+    async_client,
+    monkeypatch,
+):
+    future_exp = int(time.time()) + 7 * 24 * 3600
+    reauth_raw_id = "acc_http_refresh_warn_then_expired"
+    reauth_email = "http-refresh-warn-then-expired@example.com"
+    healthy_raw_id = "acc_http_refresh_warn_healthy"
+    healthy_email = "http-refresh-warn-healthy@example.com"
+
+    for raw_id, email in ((reauth_raw_id, reauth_email), (healthy_raw_id, healthy_email)):
+        auth_json = _make_auth_json(raw_id, email, plan_type="pro")
+        auth_json["tokens"]["accessToken"] = _encode_jwt({"exp": future_exp})
+        response = await async_client.post(
+            "/api/accounts/import",
+            files={"auth_json": (f"auth-{raw_id}.json", json.dumps(auth_json), "application/json")},
+        )
+        assert response.status_code == 200
+
+    reauth_internal_id = generate_unique_account_id(reauth_raw_id, reauth_email)
+    async with SessionLocal() as session:
+        reauth_account = await session.get(Account, reauth_internal_id)
+        assert reauth_account is not None
+        reauth_account.status = AccountStatus.REAUTH_REQUIRED
+        reauth_account.deactivation_reason = "Refresh token expired - re-login required"
+        await session.commit()
+
+    # Negative control: a refresh-token-only warning account with unexpired JWT exp
+    # remains selectable when pinned/chosen and upstream accepts its access token.
+    reject_first = False
+    dispatched_accounts: list[str | None] = []
+
+    async def fake_stream(payload, headers, access_token, account_id, base_url=None, raise_for_status=False, **kwargs):
+        del payload, headers, access_token, base_url, raise_for_status, kwargs
+        dispatched_accounts.append(account_id)
+        if reject_first and account_id == reauth_raw_id:
+            raise proxy_module.ProxyResponseError(
+                401,
+                {
+                    "error": {
+                        "code": "token_expired",
+                        "type": "authentication_error",
+                        "message": "Provided authentication token is expired.",
+                    }
+                },
+            )
+        yield (
+            'data: {"type":"response.completed","response":{"id":"resp_refresh_warn_ok",'
+            '"object":"response","status":"completed","usage":{"input_tokens":2,"output_tokens":1}}}\n\n'
+        )
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+
+    # Pin via prompt_cache_key to reauth_internal_id first (negative control).
+    async with SessionLocal() as session:
+        session.add(
+            StickySession(
+                key="pcache-warn-first",
+                kind=StickySessionKind.PROMPT_CACHE,
+                account_id=reauth_internal_id,
+            )
+        )
+        await session.commit()
+
+    async with async_client.stream(
+        "POST",
+        "/backend-api/codex/responses",
+        json={
+            "model": "gpt-5.4",
+            "instructions": "hi",
+            "input": "hello",
+            "stream": True,
+            "prompt_cache_key": "pcache-warn-first",
+        },
+    ) as resp:
+        assert resp.status_code == 200
+        lines = [line async for line in resp.aiter_lines() if line]
+    assert _extract_first_event(lines)["type"] == "response.completed"
+    assert dispatched_accounts == [reauth_raw_id]
+
+    # Now upstream rejects the stored access token early with 401 token_expired.
+    reject_first = True
+    dispatched_accounts.clear()
+
+    async with async_client.stream(
+        "POST",
+        "/backend-api/codex/responses",
+        json={
+            "model": "gpt-5.4",
+            "instructions": "hi",
+            "input": "hello",
+            "stream": True,
+            "prompt_cache_key": "pcache-warn-first",
+        },
+    ) as resp:
+        assert resp.status_code == 200
+        lines = [line async for line in resp.aiter_lines() if line]
+    assert _extract_first_event(lines)["type"] == "response.completed"
+    assert dispatched_accounts == [reauth_raw_id, healthy_raw_id]
+
+    async with SessionLocal() as session:
+        updated_account = await session.get(Account, reauth_internal_id)
+        assert updated_account is not None
+        assert updated_account.status == AccountStatus.REAUTH_REQUIRED
+        assert updated_account.deactivation_reason == "Authentication token expired - re-login required"
+
+    # A later independent fresh request must never select the token_expired account again.
+    dispatched_accounts.clear()
+    async with async_client.stream(
+        "POST",
+        "/backend-api/codex/responses",
+        headers={"session_id": "sid-after-token-expired"},
+        json={
+            "model": "gpt-5.4",
+            "instructions": "hi",
+            "input": "hello again",
+            "stream": True,
+            "prompt_cache_key": "pcache-after-token-expired",
+        },
+    ) as resp:
+        assert resp.status_code == 200
+        lines = [line async for line in resp.aiter_lines() if line]
+    assert _extract_first_event(lines)["type"] == "response.completed"
+    assert dispatched_accounts == [healthy_raw_id]
+
+
+@pytest.mark.asyncio
 async def test_proxy_responses_compaction_trigger_elides_required_tool_image_and_streams_item(
     async_client,
     monkeypatch,
@@ -1413,8 +1654,13 @@ async def test_backend_responses_image_bypass_accepts_echoed_proxy_turn_state(as
     response = await async_client.post("/api/accounts/import", files=files)
     assert response.status_code == 200
 
+    # Under allow-bounded-inline-images-on-bridge (default ON), bounded inline
+    # images ride the bridge; pin inline_images_enabled=False so this
+    # bypass-contract test keeps exercising the image-bypass path.
     app_settings = Settings(
+        _env_file=None,
         http_responses_session_bridge_enabled=True,
+        http_responses_session_bridge_inline_images_enabled=False,
         proxy_request_budget_seconds=75.0,
         compact_request_budget_seconds=75.0,
         transcription_request_budget_seconds=120.0,

@@ -228,7 +228,7 @@ async def test_astra_notes_opt_in_preserves_model_restrictions(async_client, mon
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("path", ["/v1/models", "/backend-api/codex/models"])
+@pytest.mark.parametrize("path", ["/v1/models", "/v1/models/gpt-5.2", "/backend-api/codex/models"])
 async def test_models_routes_release_reservation_when_catalog_read_fails(async_client, monkeypatch, path):
     """Both public model routes settle their reservation on a catalog failure."""
     released: list[str] = []
@@ -2437,3 +2437,217 @@ async def test_hidden_same_slug_source_does_not_shadow_retained_metadata_for_cod
     assert entries["gpt-5.6-sol"]["base_instructions"] == "retained sol metadata"
     assert entries["gpt-5.6-sol"]["use_responses_lite"] is True
     assert "gpt-5.6-sol" not in {item["id"] for item in resp.json()["data"]}
+
+
+@pytest.mark.asyncio
+async def test_v1_model_retrieve_returns_exact_catalog_item_and_ignores_client_version(async_client):
+    await _populate_test_registry()
+
+    list_resp = await async_client.get("/v1/models")
+    assert list_resp.status_code == 200
+    expected = next(item for item in list_resp.json()["data"] if item["id"] == "gpt-5.2")
+
+    single_resp = await async_client.get("/v1/models/gpt-5.2")
+    assert single_resp.status_code == 200
+    assert single_resp.json() == expected
+
+    # Even with client_version set, /v1/models/{model_id} must return the OpenAI
+    # model object rather than switching to the Codex catalog envelope.
+    codex_param_resp = await async_client.get("/v1/models/gpt-5.2", params={"client_version": "0.144.1"})
+    assert codex_param_resp.status_code == 200
+    assert codex_param_resp.json() == expected
+    assert codex_param_resp.json()["object"] == "model"
+
+
+@pytest.mark.asyncio
+async def test_v1_models_trailing_slash_preserves_list_behavior(async_client):
+    await _populate_test_registry()
+
+    canonical_list = await async_client.get("/v1/models")
+    slash_list = await async_client.get("/v1/models/")
+    assert canonical_list.status_code == slash_list.status_code == 200
+    assert slash_list.json() == canonical_list.json()
+
+    canonical_codex = await async_client.get("/v1/models", params={"client_version": "0.144.1"})
+    slash_codex = await async_client.get("/v1/models/", params={"client_version": "0.144.1"})
+    assert canonical_codex.status_code == slash_codex.status_code == 200
+    assert slash_codex.json() == canonical_codex.json()
+
+
+@pytest.mark.asyncio
+async def test_v1_model_retrieve_created_timestamp_is_stable_across_clock_ticks(async_client, monkeypatch):
+    registry = get_model_registry()
+    models = [
+        _make_upstream_model("gpt-5.2"),
+        _make_upstream_model("gpt-5.3-codex", raw={"created": 1_700_000_123}),
+    ]
+    await registry.update({"plus": models, "pro": models})
+
+    times = iter([1_700_000_000.0, 1_700_000_005.0, 1_700_000_010.0])
+    monkeypatch.setattr(proxy_api.time, "time", lambda: next(times, 1_700_000_015.0))
+
+    list_resp = await async_client.get("/v1/models")
+    assert list_resp.status_code == 200
+    by_id = {item["id"]: item for item in list_resp.json()["data"]}
+    assert by_id["gpt-5.2"]["created"] == 0
+    assert by_id["gpt-5.3-codex"]["created"] == 1_700_000_123
+
+    first_single = await async_client.get("/v1/models/gpt-5.2")
+    assert first_single.status_code == 200
+    assert first_single.json() == by_id["gpt-5.2"]
+
+    second_single = await async_client.get("/v1/models/gpt-5.3-codex")
+    assert second_single.status_code == 200
+    assert second_single.json() == by_id["gpt-5.3-codex"]
+
+
+@pytest.mark.asyncio
+async def test_v1_model_retrieve_uses_bootstrap_catalog_when_registry_not_populated(async_client):
+    registry = get_model_registry()
+    registry._snapshot = None
+
+    list_resp = await async_client.get("/v1/models")
+    assert list_resp.status_code == 200
+    expected = next(item for item in list_resp.json()["data"] if item["id"] == "gpt-5.6-luna")
+
+    single_resp = await async_client.get("/v1/models/gpt-5.6-luna")
+    assert single_resp.status_code == 200
+    assert single_resp.json() == expected
+
+
+@pytest.mark.asyncio
+async def test_v1_model_retrieve_unknown_or_hidden_model_returns_model_not_found(async_client):
+    registry = get_model_registry()
+    models = [
+        _make_upstream_model("gpt-5.2"),
+        _make_upstream_model("gpt-hidden", supported_in_api=False),
+    ]
+    await registry.update({"plus": models, "pro": models})
+
+    for slug in ("does-not-exist", "gpt-hidden"):
+        resp = await async_client.get(f"/v1/models/{slug}")
+        assert resp.status_code == 404
+        error = resp.json()["error"]
+        assert error["code"] == "model_not_found"
+        assert error["type"] == "invalid_request_error"
+
+
+@pytest.mark.asyncio
+async def test_v1_model_retrieve_respects_api_key_allowlist(async_client):
+    await _populate_test_registry()
+    await _create_model_source(async_client, name="alias-source", model="gpt-5-high")
+
+    settings = await async_client.put(
+        "/api/settings",
+        json={
+            "stickyThreadsEnabled": False,
+            "preferEarlierResetAccounts": False,
+            "totpRequiredOnLogin": False,
+            "apiKeyAuthEnabled": True,
+        },
+    )
+    assert settings.status_code == 200
+
+    created = await async_client.post(
+        "/api/api-keys/",
+        json={"name": "allowlist-retrieve-key", "allowedModels": ["gpt-5.2"]},
+    )
+    assert created.status_code == 200
+    headers = {"Authorization": f"Bearer {created.json()['key']}"}
+
+    allowed_resp = await async_client.get("/v1/models/gpt-5.2", headers=headers)
+    assert allowed_resp.status_code == 200
+    assert allowed_resp.json()["id"] == "gpt-5.2"
+
+    excluded_resp = await async_client.get("/v1/models/gpt-5.3-codex", headers=headers)
+    assert excluded_resp.status_code == 404
+    assert excluded_resp.json()["error"]["code"] == "model_not_found"
+
+    canonical_source_key = await async_client.post(
+        "/api/api-keys/",
+        json={"name": "canonical-source-retrieve-key", "allowedModels": ["gpt-5"]},
+    )
+    assert canonical_source_key.status_code == 200
+    source_excluded = await async_client.get(
+        "/v1/models/gpt-5-high",
+        headers={"Authorization": f"Bearer {canonical_source_key.json()['key']}"},
+    )
+    assert source_excluded.status_code == 404
+    assert source_excluded.json()["error"]["code"] == "model_not_found"
+
+
+@pytest.mark.asyncio
+async def test_v1_model_retrieve_respects_source_assignment_and_slash_slugs(async_client):
+    first_source_id = await _create_model_source(async_client, name="org-visible", model="org/vllm-visible")
+    await _create_model_source(async_client, name="org-hidden", model="org/vllm-hidden")
+
+    settings = await async_client.put(
+        "/api/settings",
+        json={
+            "stickyThreadsEnabled": False,
+            "preferEarlierResetAccounts": False,
+            "totpRequiredOnLogin": False,
+            "apiKeyAuthEnabled": True,
+        },
+    )
+    assert settings.status_code == 200
+
+    created = await async_client.post(
+        "/api/api-keys/",
+        json={
+            "name": "source-retrieve-key",
+            "assignedSourceIds": [first_source_id],
+        },
+    )
+    assert created.status_code == 200
+    headers = {"Authorization": f"Bearer {created.json()['key']}"}
+
+    unauth_resp = await async_client.get("/v1/models/org/vllm-visible")
+    assert unauth_resp.status_code == 401
+
+    list_resp = await async_client.get("/v1/models", headers=headers)
+    assert list_resp.status_code == 200
+    expected = next(item for item in list_resp.json()["data"] if item["id"] == "org/vllm-visible")
+
+    visible_resp = await async_client.get("/v1/models/org/vllm-visible", headers=headers)
+    assert visible_resp.status_code == 200
+    assert visible_resp.json() == expected
+
+    hidden_resp = await async_client.get("/v1/models/org/vllm-hidden", headers=headers)
+    assert hidden_resp.status_code == 404
+    assert hidden_resp.json()["error"]["code"] == "model_not_found"
+
+
+@pytest.mark.asyncio
+async def test_v1_models_list_and_retrieve_ignore_non_finite_source_created_timestamp(async_client):
+    await _populate_test_registry()
+    await _create_model_source(
+        async_client,
+        name="inf-created-source",
+        model="vllm-inf-created",
+        raw_metadata_json='{"created":1e309}',
+    )
+    await _create_model_source(
+        async_client,
+        name="finite-created-source",
+        model="vllm-finite-created",
+        raw_metadata_json='{"created":1700000123.5}',
+    )
+
+    list_resp = await async_client.get("/v1/models")
+    assert list_resp.status_code == 200
+    by_id = {item["id"]: item for item in list_resp.json()["data"]}
+    assert by_id["vllm-inf-created"]["created"] == 0
+    assert by_id["vllm-finite-created"]["created"] == 1_700_000_123
+
+    unrelated_resp = await async_client.get("/v1/models/gpt-5.2")
+    assert unrelated_resp.status_code == 200
+    assert unrelated_resp.json() == by_id["gpt-5.2"]
+
+    inf_resp = await async_client.get("/v1/models/vllm-inf-created")
+    assert inf_resp.status_code == 200
+    assert inf_resp.json() == by_id["vllm-inf-created"]
+
+    finite_resp = await async_client.get("/v1/models/vllm-finite-created")
+    assert finite_resp.status_code == 200
+    assert finite_resp.json() == by_id["vllm-finite-created"]

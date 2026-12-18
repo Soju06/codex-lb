@@ -3,7 +3,7 @@ from __future__ import annotations
 import time
 from collections.abc import Mapping
 from dataclasses import replace
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -498,3 +498,142 @@ async def test_live_reset_survives_same_window_jitter_and_deduplicates_claims(
         assert (attempt.window, attempt.reset_at) == ("primary", reset_at)
     finally:
         await ingestor.stop()
+
+
+@pytest.mark.asyncio
+async def test_scheduler_staggered_idle_reaches_nonzero_slot_with_sliding_reset_and_mixed_weekly_cohort(
+    db_setup: bool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    del db_setup
+    from app.core.crypto import TokenEncryptor
+    from app.core.usage.models import RateLimitPayload, UsageWindow
+
+    encryptor = TokenEncryptor()
+    grid_start = 1_767_222_000  # divisible by 18_000 (5h)
+    initial_now = datetime.fromtimestamp(grid_start, tz=timezone.utc).replace(tzinfo=None)
+    _advance_reset_clocks(monkeypatch, initial_now)
+
+    def _make_account(account_id: str) -> Account:
+        return Account(
+            id=account_id,
+            chatgpt_account_id=f"workspace-{account_id}",
+            email=f"{account_id}@example.com",
+            plan_type="plus",
+            access_token_encrypted=encryptor.encrypt("access"),
+            refresh_token_encrypted=encryptor.encrypt("refresh"),
+            id_token_encrypted=encryptor.encrypt("id"),
+            last_refresh=initial_now,
+            status=AccountStatus.ACTIVE,
+            limit_warmup_enabled=True,
+        )
+
+    accounts = [
+        _make_account("a-weekly"),
+        _make_account("b-short"),
+        _make_account("c-weekly"),
+        _make_account("d-short"),
+    ]
+    async with SessionLocal() as session:
+        accounts_repo = AccountsRepository(session)
+        for account in accounts:
+            await accounts_repo.upsert(account)
+        await SettingsRepository(session).update(
+            limit_warmup_enabled=True,
+            limit_warmup_windows="secondary",
+            limit_warmup_model="gpt-5.1-codex-mini",
+            limit_warmup_staggered_idle_enabled=True,
+            limit_warmup_idle_threshold_percent=1.0,
+            limit_warmup_cooldown_seconds=3600,
+        )
+
+    sends = record_warmup_sends(monkeypatch)
+    stabilized_reset_at: dict[str, int] = {}
+
+    class _Leader:
+        async def run_if_leader(self, fn):
+            return await fn()
+
+    current_fetch_account_id: list[str] = []
+    original_refresh_accounts = updater.UsageUpdater.refresh_accounts
+
+    async def tracked_refresh_accounts(self, target_accounts: list[Account], latest_usage):
+        assert len(target_accounts) == 1
+        current_fetch_account_id.append(target_accounts[0].id)
+        try:
+            return await original_refresh_accounts(self, target_accounts, latest_usage)
+        finally:
+            current_fetch_account_id.pop()
+
+    async def fake_fetch_usage(**kwargs: object) -> UsagePayload:
+        account_id = current_fetch_account_id[-1]
+        if account_id in {"a-weekly", "c-weekly"}:
+            return UsagePayload(
+                plan_type="plus",
+                rate_limit=RateLimitPayload(
+                    primary_window=UsageWindow(
+                        used_percent=0.0,
+                        reset_after_seconds=604_800,
+                        limit_window_seconds=604_800,
+                    ),
+                    secondary_window=None,
+                ),
+            )
+        fixed_reset_at = stabilized_reset_at.get(account_id)
+        return UsagePayload(
+            plan_type="plus",
+            rate_limit=RateLimitPayload(
+                primary_window=UsageWindow(
+                    used_percent=0.0,
+                    reset_at=fixed_reset_at,
+                    reset_after_seconds=None if fixed_reset_at is not None else 18_000,
+                    limit_window_seconds=18_000,
+                ),
+                secondary_window=UsageWindow(
+                    used_percent=0.0,
+                    reset_after_seconds=604_800,
+                    limit_window_seconds=604_800,
+                ),
+            ),
+        )
+
+    monkeypatch.setattr(refresh_scheduler, "_get_leader_election", lambda: _Leader())
+    monkeypatch.setattr(updater.UsageUpdater, "refresh_accounts", tracked_refresh_accounts)
+    monkeypatch.setattr(updater, "fetch_usage", fake_fetch_usage)
+
+    scheduler = refresh_scheduler.UsageRefreshScheduler(interval_seconds=60, enabled=True)
+
+    # Cycle 1 at grid_start + 120s (after slot 0 grace, before slot 1 = 9_000s):
+    # scheduler learns a-weekly and c-weekly are weekly-only.
+    for slice_idx in range(4):
+        tick_now = datetime.fromtimestamp(grid_start + 120 + slice_idx * 15, tz=timezone.utc).replace(tzinfo=None)
+        _advance_reset_clocks(monkeypatch, tick_now)
+        await scheduler._refresh_once()
+    assert sends == []
+
+    # At d-short's slot (9_000s for the 2-account short cohort [b-short, d-short],
+    # rather than 13_500s for 4 accounts), sliding reset_after_seconds=18_000 still
+    # triggers d-short's pre-start once.
+    for slice_idx in range(4):
+        tick_now = datetime.fromtimestamp(grid_start + 9_000 + slice_idx * 15, tz=timezone.utc).replace(tzinfo=None)
+        _advance_reset_clocks(monkeypatch, tick_now)
+        await scheduler._refresh_once()
+    assert sends == ["d-short"]
+
+    async with SessionLocal() as session:
+        d_attempt = (await LimitWarmupRepository(session).latest_by_account(["d-short"]))["d-short"]
+    assert d_attempt.window == "primary_idle"
+    assert d_attempt.status == "succeeded"
+
+    # Once upstream locks d-short's real 5h window at that reset deadline,
+    # reaching d-short's slot inside the newly started window (past 3600s cooldown)
+    # must remain deduplicated.
+    stabilized_reset_at["d-short"] = d_attempt.reset_at
+    slot_in_established_window = (d_attempt.reset_at - 18_000) + 9_000
+    for slice_idx in range(4):
+        tick_now = datetime.fromtimestamp(slot_in_established_window + slice_idx * 15, tz=timezone.utc).replace(
+            tzinfo=None
+        )
+        _advance_reset_clocks(monkeypatch, tick_now)
+        await scheduler._refresh_once()
+    assert sends == ["d-short"]

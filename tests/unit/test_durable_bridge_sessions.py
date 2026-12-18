@@ -3863,3 +3863,323 @@ async def test_reclaimed_detached_row_fences_prior_generation_operations(
         request_text='{"model":"gpt-5.4","input":"new turn"}',
     )
     assert accepted is not None
+
+
+@pytest.mark.asyncio
+async def test_durable_bridge_same_account_poison_clear_preserves_synthesized_turn_state_alias(
+    coordinator: DurableBridgeSessionCoordinator,
+) -> None:
+    claimed = await coordinator.claim_live_session(
+        session_key_kind="thread_header",
+        session_key_value="thread-synthesized-poison",
+        api_key_id="key-1",
+        instance_id="instance-a",
+        owner_process_epoch="test-process",
+        lease_ttl_seconds=120.0,
+        account_id="acc-1",
+        model="gpt-5.4",
+        service_tier=None,
+        latest_turn_state="http_turn_synth123",
+        latest_response_id="resp_poisoned_1",
+        allow_takeover=True,
+    )
+    await coordinator.register_turn_state(
+        session_id=claimed.session_id,
+        api_key_id="key-1",
+        instance_id="instance-a",
+        owner_epoch=claimed.owner_epoch,
+        turn_state="http_turn_synth123",
+        lease_ttl_seconds=120.0,
+    )
+    await coordinator.register_previous_response_id(
+        session_id=claimed.session_id,
+        api_key_id="key-1",
+        instance_id="instance-a",
+        owner_epoch=claimed.owner_epoch,
+        response_id="resp_poisoned_1",
+        lease_ttl_seconds=120.0,
+    )
+
+    cleared = await coordinator.rebind_session_account(
+        session_id=claimed.session_id,
+        api_key_id="key-1",
+        instance_id="instance-a",
+        owner_epoch=claimed.owner_epoch,
+        account_id="acc-1",
+        clear_continuity=True,
+        expected_latest_response_id="resp_poisoned_1",
+        expected_latest_turn_state="http_turn_synth123",
+    )
+    assert cleared is True
+
+    by_turn_state = await coordinator.lookup_request_targets(
+        session_key_kind="turn_state_header",
+        session_key_value="http_turn_synth123",
+        api_key_id="key-1",
+        turn_state="http_turn_synth123",
+        session_header=None,
+        previous_response_id=None,
+    )
+    assert by_turn_state is not None
+    assert by_turn_state.session_id == claimed.session_id
+    assert by_turn_state.account_id == "acc-1"
+    assert by_turn_state.latest_response_id is None
+    assert by_turn_state.latest_turn_state is None
+
+    by_previous_response = await coordinator.lookup_request_targets(
+        session_key_kind="request",
+        session_key_value="req-after-poison",
+        api_key_id="key-1",
+        turn_state=None,
+        session_header=None,
+        previous_response_id="resp_poisoned_1",
+    )
+    assert by_previous_response is None
+
+
+@pytest.mark.asyncio
+async def test_durable_bridge_same_account_poison_clear_still_deletes_upstream_turn_state_alias(
+    coordinator: DurableBridgeSessionCoordinator,
+) -> None:
+    claimed = await coordinator.claim_live_session(
+        session_key_kind="thread_header",
+        session_key_value="thread-upstream-poison",
+        api_key_id="key-1",
+        instance_id="instance-a",
+        owner_process_epoch="test-process",
+        lease_ttl_seconds=120.0,
+        account_id="acc-1",
+        model="gpt-5.4",
+        service_tier=None,
+        latest_turn_state="ts_upstream_opaque_token",
+        latest_response_id="resp_poisoned_up",
+        allow_takeover=True,
+    )
+    await coordinator.register_turn_state(
+        session_id=claimed.session_id,
+        api_key_id="key-1",
+        instance_id="instance-a",
+        owner_epoch=claimed.owner_epoch,
+        turn_state="ts_upstream_opaque_token",
+        lease_ttl_seconds=120.0,
+    )
+
+    cleared = await coordinator.rebind_session_account(
+        session_id=claimed.session_id,
+        api_key_id="key-1",
+        instance_id="instance-a",
+        owner_epoch=claimed.owner_epoch,
+        account_id="acc-1",
+        clear_continuity=True,
+    )
+    assert cleared is True
+
+    by_turn_state = await coordinator.lookup_request_targets(
+        session_key_kind="turn_state_header",
+        session_key_value="ts_upstream_opaque_token",
+        api_key_id="key-1",
+        turn_state="ts_upstream_opaque_token",
+        session_header=None,
+        previous_response_id=None,
+    )
+    assert by_turn_state is None
+
+
+@pytest.mark.asyncio
+async def test_durable_bridge_cross_account_rebind_clears_synthesized_turn_state_alias(
+    coordinator: DurableBridgeSessionCoordinator,
+) -> None:
+    claimed = await coordinator.claim_live_session(
+        session_key_kind="thread_header",
+        session_key_value="thread-cross-account",
+        api_key_id="key-1",
+        instance_id="instance-a",
+        owner_process_epoch="test-process",
+        lease_ttl_seconds=120.0,
+        account_id="acc-1",
+        model="gpt-5.4",
+        service_tier=None,
+        latest_turn_state="http_turn_cross123",
+        latest_response_id="resp_cross_1",
+        allow_takeover=True,
+    )
+    await coordinator.register_turn_state(
+        session_id=claimed.session_id,
+        api_key_id="key-1",
+        instance_id="instance-a",
+        owner_epoch=claimed.owner_epoch,
+        turn_state="http_turn_cross123",
+        lease_ttl_seconds=120.0,
+    )
+
+    cleared = await coordinator.rebind_session_account(
+        session_id=claimed.session_id,
+        api_key_id="key-1",
+        instance_id="instance-a",
+        owner_epoch=claimed.owner_epoch,
+        account_id="acc-2",
+        clear_continuity=True,
+    )
+    assert cleared is True
+
+    by_turn_state = await coordinator.lookup_request_targets(
+        session_key_kind="turn_state_header",
+        session_key_value="http_turn_cross123",
+        api_key_id="key-1",
+        turn_state="http_turn_cross123",
+        session_header=None,
+        previous_response_id=None,
+    )
+    assert by_turn_state is None
+
+
+@pytest.mark.asyncio
+async def test_durable_bridge_latest_turn_state_fallback_resolves_closed_row_and_skips_detached_or_abandoned(
+    coordinator: DurableBridgeSessionCoordinator,
+    async_session_factory: Callable[[], AsyncSession],
+) -> None:
+    from sqlalchemy import update
+
+    from app.core.utils.time import utcnow
+    from app.db.models import HttpBridgeSessionRecord
+
+    closed_owner = await coordinator.claim_live_session(
+        session_key_kind="thread_header",
+        session_key_value="thread-closed-turn-state",
+        api_key_id="key-1",
+        instance_id="instance-a",
+        owner_process_epoch="test-process",
+        lease_ttl_seconds=120.0,
+        account_id="acc-closed",
+        model="gpt-5.4",
+        service_tier=None,
+        latest_turn_state="http_turn_closed_row",
+        latest_response_id=None,
+        allow_takeover=True,
+    )
+    await coordinator.release_live_session(
+        session_id=closed_owner.session_id,
+        instance_id="instance-a",
+        owner_epoch=closed_owner.owner_epoch,
+        draining=False,
+    )
+
+    resolved_closed = await coordinator.lookup_request_targets(
+        session_key_kind="turn_state_header",
+        session_key_value="http_turn_closed_row",
+        api_key_id="key-1",
+        turn_state="http_turn_closed_row",
+        session_header=None,
+        previous_response_id=None,
+    )
+    assert resolved_closed is not None
+    assert resolved_closed.session_id == closed_owner.session_id
+    assert resolved_closed.account_id == "acc-closed"
+
+    # An ACTIVE row for the same turn-state outranks the CLOSED fallback.
+    active_owner = await coordinator.claim_live_session(
+        session_key_kind="thread_header",
+        session_key_value="thread-active-outranks-closed",
+        api_key_id="key-1",
+        instance_id="instance-a",
+        owner_process_epoch="test-process",
+        lease_ttl_seconds=120.0,
+        account_id="acc-active",
+        model="gpt-5.4",
+        service_tier=None,
+        latest_turn_state="http_turn_closed_row",
+        latest_response_id=None,
+        allow_takeover=True,
+    )
+    resolved_active = await coordinator.lookup_request_targets(
+        session_key_kind="turn_state_header",
+        session_key_value="http_turn_closed_row",
+        api_key_id="key-1",
+        turn_state="http_turn_closed_row",
+        session_header=None,
+        previous_response_id=None,
+    )
+    assert resolved_active is not None
+    assert resolved_active.session_id == active_owner.session_id
+    assert resolved_active.account_id == "acc-active"
+
+    # Detached (account_id=None) or abandoned CLOSED rows must not resolve.
+    abandoned_owner = await coordinator.claim_live_session(
+        session_key_kind="thread_header",
+        session_key_value="thread-closed-abandoned",
+        api_key_id="key-1",
+        instance_id="instance-a",
+        owner_process_epoch="test-process",
+        lease_ttl_seconds=120.0,
+        account_id="acc-abandoned",
+        model="gpt-5.4",
+        service_tier=None,
+        latest_turn_state="http_turn_abandoned_row",
+        latest_response_id=None,
+        allow_takeover=True,
+    )
+    await coordinator.release_live_session(
+        session_id=abandoned_owner.session_id,
+        instance_id="instance-a",
+        owner_epoch=abandoned_owner.owner_epoch,
+        draining=False,
+    )
+    async with async_session_factory() as db:
+        await db.execute(
+            update(HttpBridgeSessionRecord)
+            .where(HttpBridgeSessionRecord.id == abandoned_owner.session_id)
+            .values(continuity_abandoned_at=utcnow())
+        )
+        await db.commit()
+
+    assert (
+        await coordinator.lookup_request_targets(
+            session_key_kind="turn_state_header",
+            session_key_value="http_turn_abandoned_row",
+            api_key_id="key-1",
+            turn_state="http_turn_abandoned_row",
+            session_header=None,
+            previous_response_id=None,
+        )
+        is None
+    )
+
+    detached_owner = await coordinator.claim_live_session(
+        session_key_kind="thread_header",
+        session_key_value="thread-closed-detached",
+        api_key_id="key-1",
+        instance_id="instance-a",
+        owner_process_epoch="test-process",
+        lease_ttl_seconds=120.0,
+        account_id="acc-detached",
+        model="gpt-5.4",
+        service_tier=None,
+        latest_turn_state="http_turn_detached_row",
+        latest_response_id=None,
+        allow_takeover=True,
+    )
+    await coordinator.release_live_session(
+        session_id=detached_owner.session_id,
+        instance_id="instance-a",
+        owner_epoch=detached_owner.owner_epoch,
+        draining=False,
+    )
+    async with async_session_factory() as db:
+        await db.execute(
+            update(HttpBridgeSessionRecord)
+            .where(HttpBridgeSessionRecord.id == detached_owner.session_id)
+            .values(account_id=None)
+        )
+        await db.commit()
+
+    assert (
+        await coordinator.lookup_request_targets(
+            session_key_kind="turn_state_header",
+            session_key_value="http_turn_detached_row",
+            api_key_id="key-1",
+            turn_state="http_turn_detached_row",
+            session_header=None,
+            previous_response_id=None,
+        )
+        is None
+    )

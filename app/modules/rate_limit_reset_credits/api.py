@@ -355,7 +355,10 @@ async def _redeem_soonest_reset_credit_locked(
             redeem_request_id=redeem_request_id,
             credit_id=pending_credit_id,
         )
-    if cached_credit is None and pending_credit_id is None:
+    has_count_only_available = (
+        cached_snapshot is not None and cached_snapshot.available_count > 0 and not cached_snapshot.credits
+    )
+    if cached_credit is None and not has_count_only_available and pending_credit_id is None:
         raise DashboardConflictError("No available reset credit", code="no_available_reset_credit")
 
     access_token = encryptor.decrypt(redeem_account.access_token_encrypted)

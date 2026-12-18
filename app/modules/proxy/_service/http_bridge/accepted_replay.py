@@ -47,11 +47,19 @@ _ACCEPTED_CAPACITY_REPLAY_REPORTED_CODES = {
     "overloaded_error": "overloaded_error",
     "model_at_capacity": "server_is_overloaded",
 }
-# Quota and rate-limit codes keep their stronger classification after
+# Quota, rate-limit, and model-rejection codes keep their stronger classification after
 # acceptance even when the message names the selected-model capacity: an
-# accepted turn that hit a quota wall may already be billed.
+# accepted turn that hit a quota wall may already be billed, and an accepted
+# exact ``model_not_found`` must always fail closed.
 _ACCEPTED_REPLAY_FAIL_CLOSED_ERROR_CODES = frozenset(
-    {"rate_limit_exceeded", "usage_limit_reached", "insufficient_quota", "usage_not_included", "quota_exceeded"}
+    {
+        "rate_limit_exceeded",
+        "usage_limit_reached",
+        "insufficient_quota",
+        "usage_not_included",
+        "quota_exceeded",
+        "model_not_found",
+    }
 )
 _TERMINAL_EVENT_TYPES = frozenset({"error", "response.failed"})
 
@@ -325,6 +333,8 @@ async def _stage_websocket_request_state_for_replay(
             request_state.replay_downstream_response_id,
             request_state.response_event_count,
         )
+    if trigger == "capacity_error":
+        request_state.capacity_rejected_response_create_attempt = request_state.response_create_attempt_count
     request_state.awaiting_response_created = True
     request_state.response_id = None
     request_state.response_event_count = 0

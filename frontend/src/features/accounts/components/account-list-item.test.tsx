@@ -1,4 +1,5 @@
-import { render, screen } from "@testing-library/react";
+import { fireEvent, render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { AccountListItem } from "@/features/accounts/components/account-list-item";
@@ -6,6 +7,27 @@ import { useAccountQuotaDisplayStore } from "@/hooks/use-account-quota-display";
 import { createAccountSummary } from "@/test/mocks/factories";
 
 describe("AccountListItem", () => {
+  it("keeps seller links outside the selection button and does not select on link activation", async () => {
+    vi.useRealTimers();
+    const user = userEvent.setup({ delay: null });
+    const onSelect = vi.fn();
+    render(<AccountListItem account={createAccountSummary({ subscriptionExpiresOn: "2026-12-15", sellerUrl: "https://example.com/cabinet" })} selected={false} onSelect={onSelect} />);
+    const link = screen.getByRole("link", { name: "Open seller cabinet" });
+    expect(link.closest("button")).toBeNull();
+    fireEvent.click(link);
+    expect(onSelect).not.toHaveBeenCalled();
+    fireEvent.click(screen.getByRole("button"));
+    expect(onSelect).toHaveBeenCalledWith("acc_primary");
+    onSelect.mockClear();
+    fireEvent.click(screen.getByText(/Warm-up off/));
+    expect(onSelect).toHaveBeenCalledOnce();
+    expect(screen.getByRole("button")).toHaveAccessibleDescription(/Warm-up off/);
+    screen.getByRole("button").focus();
+    await user.keyboard("{Enter} ");
+    expect(onSelect).toHaveBeenCalledTimes(3);
+    await user.tab();
+    expect(link).toHaveFocus();
+  });
   beforeEach(() => {
     useAccountQuotaDisplayStore.setState({ quotaDisplay: "both" });
     vi.useFakeTimers();

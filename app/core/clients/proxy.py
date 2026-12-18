@@ -91,6 +91,8 @@ from app.core.openai.parsing import (
 from app.core.openai.requests import (
     ResponsesCompactRequest,
     ResponsesRequest,
+    hosted_computer_screenshot_count,
+    hosted_computer_screenshot_note,
     validate_compact_input_wire_budget,
 )
 from app.core.resilience.circuit_breaker import (
@@ -524,6 +526,7 @@ _UPSTREAM_TRACE_HEADER_ALLOWLIST = frozenset(
 _NATIVE_CODEX_ORIGINATORS = frozenset(
     {
         "Codex Desktop",
+        "ccodex-internal",
         "codex_atlas",
         "codex_chatgpt_desktop",
         "codex_cli_rs",
@@ -854,6 +857,16 @@ class _CodexSSEResponse:
         await release_codex_response(self._response)
 
 
+IMAGEGEN_REQUEST_ID_HEADER = "x-codex-imagegen-request-id"
+
+
+def imagegen_request_id(headers: Mapping[str, str]) -> str | None:
+    for name, value in headers.items():
+        if name.lower() == IMAGEGEN_REQUEST_ID_HEADER and re.fullmatch(r"[!-~]{1,256}", value):
+            return value
+    return None
+
+
 class ProxyResponseError(Exception):
     status_code: int
     payload: OpenAIErrorEnvelope
@@ -874,6 +887,7 @@ class ProxyResponseError(Exception):
         retry_after_header: str | None = None,
         reservation_released: bool = False,
         local_pre_dispatch_refusal: bool = False,
+        imagegen_request_id: str | None = None,
     ) -> None:
         super().__init__(f"Proxy response error ({status_code})")
         self.status_code = status_code
@@ -896,6 +910,7 @@ class ProxyResponseError(Exception):
         # refusing instance may be another replica: an internal bridge forward
         # carries the provenance back so the origin reaches the same verdict.
         self.local_pre_dispatch_refusal = local_pre_dispatch_refusal
+        self.imagegen_request_id = imagegen_request_id
 
 
 def _safe_retry_after_header(headers: Mapping[str, object] | None) -> str | None:
@@ -994,10 +1009,11 @@ class CodexControlResponse:
 class CodexControlRequestPrivacyPolicy(Enum):
     STANDARD = "standard"
     PRIVATE_REALTIME = "private_realtime"
+    PRIVATE_CONTEXT = "private_context"
 
     @property
     def redacts_sensitive_details(self) -> bool:
-        return self is CodexControlRequestPrivacyPolicy.PRIVATE_REALTIME
+        return self is not CodexControlRequestPrivacyPolicy.STANDARD
 
 
 def _should_drop_inbound_header(name: str) -> bool:
@@ -2518,6 +2534,12 @@ def _normalize_stream_event_payload(payload: dict[str, JsonValue]) -> dict[str, 
     # frames (``type == "error"`` or a top-level ``error`` envelope) so delta
     # frames never reach the pydantic adapter.
     if classify_event_type(payload) == "error" or isinstance(payload.get("error"), dict):
+        response_id = payload.get("response_id")
+        response = payload.get("response")
+        if not isinstance(response_id, str) or not response_id:
+            response_id = response.get("id") if isinstance(response, dict) else None
+        if not isinstance(response_id, str) or not response_id:
+            response_id = None
         error = parse_error_payload(payload)
         if error is not None:
             detail = error.model_dump(exclude_none=True)
@@ -2525,7 +2547,7 @@ def _normalize_stream_event_payload(payload: dict[str, JsonValue]) -> dict[str, 
                 _normalize_error_code(detail.get("code"), detail.get("type")),
                 detail.get("message", "Upstream websocket error"),
                 error_type=detail.get("type") or "server_error",
-                response_id=get_request_id(),
+                response_id=response_id,
                 error_param=detail.get("param"),
             )
             _copy_quota_error_metadata(event["response"]["error"], detail)
@@ -2534,6 +2556,7 @@ def _normalize_stream_event_payload(payload: dict[str, JsonValue]) -> dict[str, 
             message = _extract_upstream_message(payload) or "Upstream websocket error"
             code = payload.get("code")
             error_type = payload.get("error_type") or payload.get("type")
+            error_param = payload.get("param")
             normalized_code = _normalize_error_code(
                 code if isinstance(code, str) else None,
                 error_type if isinstance(error_type, str) else None,
@@ -2546,7 +2569,8 @@ def _normalize_stream_event_payload(payload: dict[str, JsonValue]) -> dict[str, 
                     normalized_code,
                     message,
                     error_type=error_type if isinstance(error_type, str) and error_type != "error" else "server_error",
-                    response_id=get_request_id(),
+                    response_id=response_id,
+                    error_param=error_param if isinstance(error_param, str) else None,
                 ),
             )
     return payload
@@ -2555,7 +2579,6 @@ def _normalize_stream_event_payload(payload: dict[str, JsonValue]) -> dict[str, 
 def _format_normalized_stream_event(
     payload: dict[str, JsonValue], normalized: dict[str, JsonValue], *, source_block: str | None = None
 ) -> str:
-    block = format_sse_event(normalized)
     is_upstream_keepalive = payload.get("type") == "codex.keepalive" or (
         source_block is not None
         and (
@@ -2564,9 +2587,17 @@ def _format_normalized_stream_event(
             or extract_sse_event_type(source_block) == "codex.keepalive"
         )
     )
-    # Error normalization creates a local response ID, but upstream activity occurred.
-    response_id_is_local = normalized is not payload and normalized.get("type") == "response.failed"
-    if response_id_is_local or is_upstream_keepalive:
+    is_normalized_failed = normalized is not payload and normalized.get("type") == "response.failed"
+    response_id_is_local = False
+    if is_normalized_failed:
+        # The normalizer keeps the upstream ID; only the formatter adds a local fallback.
+        response = cast(ResponseFailedEvent, normalized)["response"]
+        request_id = get_request_id() if not response.get("id") else None
+        if request_id:
+            response["id"] = request_id
+            response_id_is_local = True
+    block = format_sse_event(normalized)
+    if is_normalized_failed or is_upstream_keepalive:
         return ParsedSseBlock(
             block, normalized, response_id_is_local=response_id_is_local, is_upstream_keepalive=is_upstream_keepalive
         )
@@ -3581,24 +3612,35 @@ def _prepare_websocket_response_create_payload(
     # 400, not 413: the Codex client surfaces 400 immediately as a non-retryable
     # invalid request, while 413 burns five full-payload retries and then pins the
     # session to HTTP transport.
+    input_value = request_payload.get("input")
     raise ProxyResponseError(
         400,
-        _response_create_too_large_error_envelope(payload_size, _UPSTREAM_RESPONSE_CREATE_MAX_BYTES),
+        _response_create_too_large_error_envelope(
+            payload_size,
+            _UPSTREAM_RESPONSE_CREATE_MAX_BYTES,
+            hosted_screenshots=hosted_computer_screenshot_count(input_value) if isinstance(input_value, list) else 0,
+        ),
         failure_phase="validation",
         failure_detail=f"response.create_bytes={payload_size}",
     )
 
 
-def _response_create_too_large_error_envelope(actual_bytes: int, max_bytes: int) -> OpenAIErrorEnvelope:
-    payload = openai_error(
-        "payload_too_large",
-        (
-            "response.create is too large for upstream websocket "
-            f"({actual_bytes} bytes > {max_bytes} bytes). "
-            "Reduce historical images/screenshots or compact the thread."
-        ),
-        error_type="invalid_request_error",
+def _response_create_too_large_error_envelope(
+    actual_bytes: int,
+    max_bytes: int,
+    *,
+    hosted_screenshots: int = 0,
+) -> OpenAIErrorEnvelope:
+    message = (
+        "response.create is too large for upstream websocket "
+        f"({actual_bytes} bytes > {max_bytes} bytes). "
+        "Reduce historical images/screenshots or compact the thread."
     )
+    if hosted_screenshots:
+        # Slimming leaves hosted screenshots in place, so name them (#1950).
+        note = hosted_computer_screenshot_note(hosted_screenshots, slimmer="codex-lb")
+        message = f"{message} {note}"
+    payload = openai_error("payload_too_large", message, error_type="invalid_request_error")
     payload["error"]["param"] = "input"
     return payload
 
@@ -5840,8 +5882,9 @@ def _codex_response_headers(response: Any) -> dict[str, str]:
     return {str(key): str(value) for key, value in headers.items()}
 
 
-async def _codex_error_payload_from_response(response: Any) -> OpenAIErrorEnvelope:
-    body = await _codex_response_body(response)
+async def _codex_error_payload_from_response(response: Any, *, body: bytes | None = None) -> OpenAIErrorEnvelope:
+    if body is None:
+        body = await _codex_response_body(response)
     status = _codex_response_status(response)
     try:
         data: object | None = json.loads(body)
@@ -6073,6 +6116,34 @@ async def thread_goal_request(
                 await lease.close()
 
 
+# 8,294,400 RGBA pixels need about 42 MiB as base64; leave room for PNG and JSON overhead.
+_NATIVE_IMAGE_MAX_BYTES = 64 * 1024 * 1024
+
+
+async def _read_native_image_body(response: Any) -> bytes:
+    status = _codex_response_status(response)
+    error_status = status if status >= 400 else 502
+    body = bytearray()
+    try:
+        async for chunk in _CodexSSEContent(response).iter_chunked(_IMAGE_INLINE_CHUNK_SIZE):
+            if len(body) + len(chunk) > _NATIVE_IMAGE_MAX_BYTES:
+                raise ProxyResponseError(
+                    error_status,
+                    openai_error("upstream_response_too_large", "Native image response exceeds size limit"),
+                    failure_phase="body_read",
+                    imagegen_request_id=imagegen_request_id(response.headers),
+                )
+            body.extend(chunk)
+    except (aiohttp.ClientError, TimeoutError, NativeEgressError, CodexTransportError) as exc:
+        raise ProxyResponseError(
+            error_status,
+            openai_error("upstream_unavailable", "Failed to read native image response"),
+            failure_phase="body_read",
+            imagegen_request_id=imagegen_request_id(response.headers),
+        ) from exc
+    return bytes(body)
+
+
 async def codex_control_request(
     path: str,
     *,
@@ -6094,6 +6165,7 @@ async def codex_control_request(
     settings = with_dashboard_overrides(get_settings())
     upstream_base = (base_url or settings.upstream_base_url).rstrip("/")
     normalized_path = path.strip("/")
+    native_image = normalized_path in {"images/generations", "images/edits"}
     effective_privacy_policy = (
         CodexControlRequestPrivacyPolicy.PRIVATE_REALTIME if normalized_path == "realtime/calls" else privacy_policy
     )
@@ -6180,6 +6252,8 @@ async def codex_control_request(
                     "headers": upstream_headers,
                     "timeout": total_timeout,
                 }
+                if native_image:
+                    request_kwargs["buffer_response"] = False
                 request_with_metadata = getattr(active_codex_client, "request_with_route_metadata", None)
                 if callable(request_with_metadata):
                     try:
@@ -6194,17 +6268,27 @@ async def codex_control_request(
                     response = await active_codex_client.request(request_method, url, **request_kwargs)
                     if route_trace is not None:
                         route_trace.record(route=route, fallback_used=False)
+                if native_image:
+                    try:
+                        body = await _read_native_image_body(response)
+                    finally:
+                        await release_codex_response(response)
+                else:
+                    body = await _codex_response_body(response)
             finally:
                 if owns_codex_client:
                     close = getattr(active_codex_client, "close", None)
                     if callable(close):
                         await close()
             status_code = _codex_response_status(response)
-            body = await _codex_response_body(response)
             if status_code >= 400:
-                error_payload = await _codex_error_payload_from_response(response)
+                error_payload = await _codex_error_payload_from_response(response, body=body)
                 error_code, error_message = _error_details_from_envelope(error_payload)
-                raise ProxyResponseError(status_code, error_payload)
+                raise ProxyResponseError(
+                    status_code,
+                    error_payload,
+                    imagegen_request_id=imagegen_request_id(_codex_response_headers(response)),
+                )
             return CodexControlResponse(
                 status_code=status_code,
                 body=body,
@@ -6225,7 +6309,7 @@ async def codex_control_request(
         ) as resp:
             status_code = resp.status
             try:
-                body = await resp.read()
+                body = await _read_native_image_body(resp) if native_image else await resp.read()
             except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
                 message = str(exc) or "Request to upstream timed out"
                 error_code = "upstream_unavailable"
@@ -6238,7 +6322,12 @@ async def codex_control_request(
             if resp.status >= 400:
                 error_payload = await _error_payload_from_raw_body(resp, body)
                 error_code, error_message = _error_details_from_envelope(error_payload)
-                raise ProxyResponseError(resp.status, error_payload, failure_phase="status")
+                raise ProxyResponseError(
+                    resp.status,
+                    error_payload,
+                    failure_phase="status",
+                    imagegen_request_id=imagegen_request_id(resp.headers),
+                )
             return CodexControlResponse(
                 status_code=resp.status,
                 body=body,

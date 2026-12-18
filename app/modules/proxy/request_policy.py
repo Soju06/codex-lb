@@ -6,8 +6,9 @@ from typing import NamedTuple
 
 from pydantic import ValidationError
 
+from app.core.clients.proxy import ProxyResponseError
 from app.core.errors import OpenAIErrorEnvelope, openai_error
-from app.core.exceptions import ProxyModelNotAllowed, ProxyReasoningEffortNotAllowed
+from app.core.exceptions import ProxyModelNotAllowed, ProxyReasoningEffortNotAllowed, ProxyUpstreamError
 from app.core.openai.exceptions import ClientPayloadError
 from app.core.openai.model_registry import ModelRegistry, canonical_service_tier_value, get_model_registry
 from app.core.openai.requests import (
@@ -30,6 +31,8 @@ from app.core.utils.request_id import get_request_id
 from app.db.models import ModelSource
 from app.modules.api_keys.service import ApiKeyData
 from app.modules.model_sources.catalog import source_model_reasoning_levels
+from app.modules.proxy.context_codec import expand_history_input
+from app.modules.proxy.context_dispatch import context_dispatch_identity_for_request
 
 logger = logging.getLogger(__name__)
 
@@ -343,6 +346,21 @@ def apply_api_key_enforcement(
     equal the enforced value (including after ``fast`` canonicalizes to
     ``priority``).
     """
+    context_identity = context_dispatch_identity_for_request(payload) if isinstance(payload, ResponsesRequest) else None
+    try:
+        payload.input = expand_history_input(
+            payload.input,
+            (payload.model_extra or {}).get("client_metadata"),
+            api_key,
+            trusted=payload._codex_lb_context_ciphertexts,
+            allow_cross_session=context_identity is not None and context_identity.enabled,
+        )
+    except ProxyResponseError as exc:
+        error = ProxyUpstreamError(
+            "Codex context result is invalid or outside this key's scope", code="context_result_invalid"
+        )
+        error.status_code = exc.status_code
+        raise error from None
     update_efforts = _client_configuration_update_efforts(payload.input)
     update_effort = update_efforts[-1] if update_efforts else None
     request_reasoning_effort = payload._codex_lb_request_reasoning_effort or _client_reasoning_effort(payload)

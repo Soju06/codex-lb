@@ -21,7 +21,8 @@ pytestmark = pytest.mark.unit
     ("lite", "reasoning", "expected"),
     [
         (True, {"context": "all_turns", "effort": "high"}, True),
-        (False, {"context": "all_turns"}, False),
+        # Context-enabled requests support reasoning.context="all_turns" across Lite and standard payloads.
+        (False, {"context": "all_turns"}, True),
         (True, {"context": "last_turn"}, False),
         (True, {"context": {"id": "rs_owner"}}, False),
         (True, {"context": "all_turns", "unknown": "value"}, False),

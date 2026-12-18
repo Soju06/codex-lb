@@ -714,14 +714,14 @@ async def test_v1_images_edits_preserves_mixed_image_order_and_closes_spools_bef
         await original_close(upload)
         closed_uploads.append(upload)
 
-    async def fake_proxy_images_edit_request(**kwargs: object) -> JSONResponse:
+    async def fake_proxy_image_request(**kwargs: object) -> JSONResponse:
         assert len(closed_uploads) == 3
         assert all(upload.file.closed for upload in closed_uploads)
         captured.update(kwargs)
         return JSONResponse({"ok": True})
 
     monkeypatch.setattr(UploadFile, "close", record_close)
-    monkeypatch.setattr(proxy_api_module, "_proxy_images_edit_request", fake_proxy_images_edit_request)
+    monkeypatch.setattr(proxy_api_module, "_proxy_image_request", fake_proxy_image_request)
 
     response = await async_client.post(
         "/v1/images/edits",
@@ -734,7 +734,7 @@ async def test_v1_images_edits_preserves_mixed_image_order_and_closes_spools_bef
     )
 
     assert response.status_code == 200
-    assert captured["images"] == [(b"first", "image/png"), (b"second", "image/webp")]
+    assert captured["uploads"] == [(b"first", "image/png"), (b"second", "image/webp")]
     assert captured["mask"] == (b"mask", "image/png")
 
 
@@ -773,10 +773,10 @@ async def test_v1_images_edits_rejects_invalid_file_shapes_before_pipeline(
     files: list[tuple[str, tuple[str | None, bytes | str, str] | tuple[None, str]]],
     expected_param: str,
 ) -> None:
-    async def fail_proxy_images_edit_request(**_kwargs: object) -> JSONResponse:
+    async def fail_proxy_image_request(**_kwargs: object) -> JSONResponse:
         raise AssertionError("invalid file shape must not reach image pipeline")
 
-    monkeypatch.setattr(proxy_api_module, "_proxy_images_edit_request", fail_proxy_images_edit_request)
+    monkeypatch.setattr(proxy_api_module, "_proxy_image_request", fail_proxy_image_request)
 
     response = await async_client.post("/v1/images/edits", files=files)
 
@@ -814,10 +814,10 @@ async def test_v1_images_edits_binary_limits_return_one_413_without_pipeline_wor
         ),
     )
 
-    async def fail_proxy_images_edit_request(**_kwargs: object) -> JSONResponse:
+    async def fail_proxy_image_request(**_kwargs: object) -> JSONResponse:
         raise AssertionError("oversized upload must not reach image pipeline")
 
-    monkeypatch.setattr(proxy_api_module, "_proxy_images_edit_request", fail_proxy_images_edit_request)
+    monkeypatch.setattr(proxy_api_module, "_proxy_image_request", fail_proxy_image_request)
     files: list[tuple[str, tuple[str | None, bytes | str, str] | tuple[None, str]]] = [
         ("image", ("image.png", image, "image/png")),
         ("prompt", (None, "bounded")),
@@ -855,11 +855,11 @@ async def test_v1_images_edits_allows_exact_small_binary_policy_boundary(
     )
     captured: dict[str, object] = {}
 
-    async def fake_proxy_images_edit_request(**kwargs: object) -> JSONResponse:
+    async def fake_proxy_image_request(**kwargs: object) -> JSONResponse:
         captured.update(kwargs)
         return JSONResponse({"ok": True})
 
-    monkeypatch.setattr(proxy_api_module, "_proxy_images_edit_request", fake_proxy_images_edit_request)
+    monkeypatch.setattr(proxy_api_module, "_proxy_image_request", fake_proxy_image_request)
 
     response = await async_client.post(
         "/v1/images/edits",
@@ -871,7 +871,7 @@ async def test_v1_images_edits_allows_exact_small_binary_policy_boundary(
     )
 
     assert response.status_code == 200
-    assert captured["images"] == [(b"1234", "image/png")]
+    assert captured["uploads"] == [(b"1234", "image/png")]
     assert captured["mask"] == (b"12", "image/png")
 
 
@@ -912,10 +912,10 @@ async def test_v1_images_edits_body_and_text_limits_reject_before_pipeline(
 ) -> None:
     monkeypatch.setattr(proxy_api_module, "IMAGE_EDITS_MULTIPART_POLICY", policy)
 
-    async def fail_proxy_images_edit_request(**_kwargs: object) -> JSONResponse:
+    async def fail_proxy_image_request(**_kwargs: object) -> JSONResponse:
         raise AssertionError("oversized multipart input must not reach image pipeline")
 
-    monkeypatch.setattr(proxy_api_module, "_proxy_images_edit_request", fail_proxy_images_edit_request)
+    monkeypatch.setattr(proxy_api_module, "_proxy_image_request", fail_proxy_image_request)
 
     response = await async_client.post(
         "/v1/images/edits",
@@ -942,10 +942,10 @@ async def test_v1_images_edits_rejects_empty_binary_parts_before_pipeline(
     mask: bytes | None,
     expected_param: str,
 ) -> None:
-    async def fail_proxy_images_edit_request(**_kwargs: object) -> JSONResponse:
+    async def fail_proxy_image_request(**_kwargs: object) -> JSONResponse:
         raise AssertionError("empty multipart input must not reach image pipeline")
 
-    monkeypatch.setattr(proxy_api_module, "_proxy_images_edit_request", fail_proxy_images_edit_request)
+    monkeypatch.setattr(proxy_api_module, "_proxy_image_request", fail_proxy_image_request)
     files: list[tuple[str, tuple[str | None, bytes | str, str] | tuple[None, str]]] = [
         ("image", ("image.png", image, "image/png")),
         ("prompt", (None, "empty part")),
@@ -1120,86 +1120,171 @@ async def test_images_edits_basic_round_trip(async_client, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_backend_codex_images_edits_json_data_urls_round_trip(async_client, monkeypatch):
-    await _import_account(async_client, "acc_images_edit_codex", "img-edit-codex@example.com")
+@pytest.mark.parametrize("route", ["generations", "edits"])
+@pytest.mark.parametrize("data", [[{"b64_json": "YWJj", "id": "img_1"}], [], [{"b64_json": ""}], [{}]])
+async def test_native_codex_image_round_trip(async_client, monkeypatch, route, data):
+    from functools import partial
 
-    captured: dict[str, object] = {}
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
 
-    async def fake_stream(payload, headers, access_token, account_id, base_url=None, raise_for_status=False, **kwargs):
-        del headers, access_token, base_url, raise_for_status, kwargs
-        captured["input"] = payload.input
-        captured["tools"] = list(payload.tools)
-        captured["account_id"] = account_id
-        yield _sse(
-            {
-                "type": "response.output_item.done",
-                "item": {
-                    "type": "image_generation_call",
-                    "id": "ig_edit_codex",
-                    "status": "completed",
-                    "result": "EDITED_B64",
-                    "revised_prompt": "edited",
-                    "size": "1024x1024",
-                    "quality": "auto",
-                    "background": "auto",
-                    "output_format": "png",
-                },
-            }
+    from app.core.clients.proxy import codex_control_request
+    from app.db.models import RequestLog
+
+    await _enable_api_key_auth(async_client)
+    await _import_account(async_client, "acc_other", "other@example.com")
+    owner = await _import_account(async_client, "acc_native", "native@example.com")
+    key = (
+        await async_client.post(
+            "/api/api-keys/",
+            json={
+                "name": "native",
+                "assignedAccountIds": [owner],
+                "limits": [{"limitType": "total_tokens", "limitWindow": "weekly", "maxValue": 1000000}],
+            },
         )
-        yield _sse({"type": "response.completed", "response": {}})
+    ).json()
+    calls = []
+    result = {
+        "created": 123,
+        "data": data,
+        "usage": {"input_tokens": 9, "output_tokens": 22, "input_tokens_details": {"cached_tokens": 2}},
+    }
 
-    async def fake_ensure_fresh(self, account, **kwargs):
-        del self, kwargs
+    async def upstream(request):
+        calls.append((request.path_qs, request.method, await request.json(), request.headers["ChatGPT-Account-Id"]))
+        assert request.headers["Authorization"] == "Bearer access-token"
+        return web.json_response(
+            result,
+            headers={"set-cookie": "private", "X-Codex-ImageGen-Request-Id": "req-image-42", "x-request-id": "other"},
+        )
+
+    health_updates = []
+    original_error = proxy_module.ProxyService._handle_proxy_error
+
+    async def check_settled(self, account, exc, **kwargs):
+        async with SessionLocal() as db:
+            limits = await ApiKeysRepository(db).get_limits_by_key(key["id"])
+            health_updates.append(limits[0].current_value)
+        await original_error(self, account, exc, **kwargs)
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_handle_proxy_error", check_settled)
+
+    async def fresh(self, account, **kwargs):
         return account
 
-    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
-    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fake_ensure_fresh)
-
-    image_bytes = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
-    image_url = f"data:image/png;base64,{base64.b64encode(image_bytes).decode('ascii')}"
-    response = await async_client.post(
-        "/backend-api/codex/images/edits",
-        json={
-            "model": "gpt-image-2",
-            "prompt": "make it green",
-            "images": [{"image_url": image_url}],
-        },
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fresh)
+    monkeypatch.setattr(
+        proxy_api_module, "_resolve_image_host_model_for_api_key", lambda *args, **kw: pytest.fail("host lookup")
     )
+    payload = {
+        "prompt": "make it green",
+        "model": "gpt-image-2",
+        "quality": "auto",
+        "size": "auto",
+        "background": "opaque",
+    }
+    if route == "edits":
+        payload["images"] = [{"image_url": "data:image/png;base64,YWJj"}]
+    path = f"/backend-api/codex/images/{route}"
+    app = web.Application()
+    app.router.add_post(path, upstream)
+    async with TestServer(app) as server:
+        monkeypatch.setattr(
+            proxy_module,
+            "core_codex_control_request",
+            partial(codex_control_request, base_url=str(server.make_url("/backend-api"))),
+        )
+        response = await async_client.post(
+            path, json={**payload, "user": "private-id"}, headers={"Authorization": f"Bearer {key['key']}"}
+        )
+    assert calls == [(path, "POST", payload, "acc_native")]
+    if data and data[0].get("b64_json"):
+        assert health_updates == []
+        assert response.status_code == 200, response.text
+        assert response.json() == result
+    else:
+        assert health_updates == [31]
+        assert response.status_code == 502
+        assert response.json()["error"]["code"] == "invalid_response"
+    assert response.headers["x-codex-imagegen-request-id"] == "req-image-42"
+    assert response.headers["x-request-id"] != "other"
+    assert "set-cookie" not in response.headers
+    async with SessionLocal() as db:
+        row = (await db.execute(select(RequestLog).where(RequestLog.model == "gpt-image-2"))).scalar_one()
+        assert (row.input_tokens, row.output_tokens, row.cached_input_tokens) == (9, 22, 2)
+        assert row.account_id == owner
+        limits = await ApiKeysRepository(db).get_limits_by_key(key["id"])
+        assert limits[0].current_value == 31
 
-    assert response.status_code == 200, response.text
-    body = response.json()
-    assert body["data"] == [{"b64_json": "EDITED_B64", "revised_prompt": "edited"}]
-    input_items = cast(list[dict[str, Any]], captured["input"])
-    content = cast(list[dict[str, Any]], input_items[0]["content"])
-    assert content[1]["type"] == "input_image"
 
-    # Verify the upstream payload contained the image as an input_image data
-    # URL alongside the prompt text.
-    input_value = cast(list[Any], captured["input"])
-    assert input_value
-    first_message = cast(dict[str, Any], input_value[0])
-    content = cast(list[Any], first_message["content"])
-    text_part = cast(dict[str, Any], content[0])
-    assert text_part["type"] == "input_text"
-    assert text_part["text"] == "make it green"
-    image_parts: list[dict[str, Any]] = [
-        cast(dict[str, Any], p) for p in content if isinstance(p, dict) and p.get("type") == "input_image"
-    ]
-    assert len(image_parts) == 1
-    image_url_value = cast(str, image_parts[0]["image_url"])
-    assert image_url_value.startswith("data:image/png;base64,")
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [429, 502])
+async def test_native_image_error_releases_once_without_responses(async_client, monkeypatch, status):
+    from functools import partial
+    from unittest.mock import AsyncMock
+
+    from aiohttp import web
+    from aiohttp.test_utils import TestServer
+
+    from app.core.clients.proxy import codex_control_request
+
+    await _import_account(async_client, "acc_error", "error@example.com")
+    success = AsyncMock()
+    monkeypatch.setattr(load_balancer_module.LoadBalancer, "record_success", success)
+    calls = []
+    reservation = object()
+
+    async def reserve(*args, **kwargs):
+        return reservation
+
+    async def release(value):
+        calls.append(value)
+
+    async def upstream(request):
+        calls.append(request.path)
+        headers = {"X-Codex-Imagegen-Request-ID": "req-failed", "Set-Cookie": "private"}
+        if status == 429:
+            return web.json_response(
+                {"error": {"code": "rate_limit_exceeded", "message": "busy", "type": "rate_limit_error"}},
+                status=429,
+                headers=headers,
+            )
+        return web.json_response({}, headers=headers)
+
+    async def fresh(self, account, **kwargs):
+        return account
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fresh)
+    monkeypatch.setattr(proxy_api_module, "_enforce_request_limits", reserve)
+    monkeypatch.setattr(proxy_api_module, "_release_reservation", release)
+    path = "/backend-api/codex/images/generations"
+    app = web.Application()
+    app.router.add_post(path, upstream)
+    async with TestServer(app) as server:
+        monkeypatch.setattr(
+            proxy_module,
+            "core_codex_control_request",
+            partial(codex_control_request, base_url=str(server.make_url("/backend-api"))),
+        )
+        response = await async_client.post(path, json={"prompt": "circle"})
+    assert response.status_code == status
+    assert response.headers["x-codex-imagegen-request-id"] == "req-failed"
+    assert "set-cookie" not in response.headers
+    success.assert_not_awaited()
+    assert calls == [path, reservation]
 
 
 @pytest.mark.asyncio
 async def test_images_edits_passes_outer_started_at_after_file_reads(async_client, monkeypatch):
     captured: dict[str, Any] = {}
 
-    async def fake_proxy_images_edit_request(**kwargs):
+    async def fake_proxy_image_request(**kwargs):
         captured.update(kwargs)
         return JSONResponse({"ok": True})
 
     monkeypatch.setattr(proxy_api_module.time, "perf_counter", lambda: 123.456)
-    monkeypatch.setattr(proxy_api_module, "_proxy_images_edit_request", fake_proxy_images_edit_request)
+    monkeypatch.setattr(proxy_api_module, "_proxy_image_request", fake_proxy_image_request)
 
     image_bytes = b"\x89PNG\r\n\x1a\n"
     response = await async_client.post(
@@ -1213,7 +1298,7 @@ async def test_images_edits_passes_outer_started_at_after_file_reads(async_clien
 
     assert response.status_code == 200
     assert captured["started_at"] == 123.456
-    assert captured["images"] == [(image_bytes, "image/png")]
+    assert captured["uploads"] == [(image_bytes, "image/png")]
 
 
 @pytest.mark.asyncio
@@ -1291,6 +1376,11 @@ async def test_images_edits_validation_error_records_supplied_model(async_client
 
 @pytest.mark.asyncio
 async def test_images_edits_quota_rejection_records_route_observability(async_client, monkeypatch, caplog):
+    def unexpected_encoding(*args, **kwargs):
+        pytest.fail("quota rejection must precede base64 encoding")
+
+    monkeypatch.setattr(proxy_api_module.images_service_module, "image_data_url", unexpected_encoding)
+
     async def reject_request_limits(*args, **kwargs):
         del args, kwargs
         raise ProxyRateLimitError("API key quota exceeded")
@@ -2115,6 +2205,18 @@ def transparent_upstream(monkeypatch):
     """Capture forwarded image requests and return deterministic upstream image bytes."""
     captured: list[Any] = []
 
+    async def native(path, *, payload, **kwargs):
+        captured.append(json.loads(payload))
+        return proxy_api_module.CodexControlResponse(
+            200,
+            json.dumps(
+                {"created": 1, "data": [{"b64_json": base64.b64encode(b"unaltered-upstream-image-bytes").decode()}]}
+            ).encode(),
+            {},
+        )
+
+    monkeypatch.setattr(proxy_module, "core_codex_control_request", native)
+
     async def fake_stream(payload, headers, access_token, account_id, **kwargs):
         """Emit completed image events carrying the requested settings and fixed bytes."""
         del headers, access_token, account_id, kwargs
@@ -2148,16 +2250,28 @@ def transparent_upstream(monkeypatch):
     return captured
 
 
-def assert_transparency_forwarding(payload, *, output_format: str, background: str, is_edit: bool) -> None:
-    """Verify image settings and edit input reach the existing Responses pipeline."""
-    tool = cast(dict[str, Any], payload.tools[0])
+def assert_transparency_forwarding(
+    payload,
+    *,
+    route: str,
+    stream: bool,
+    output_format: str,
+    background: str,
+    is_edit: bool,
+) -> None:
+    """Verify image settings and edit input reach the expected upstream transport."""
+    expect_native = route.startswith("/backend-api") and not stream
+    assert isinstance(payload, dict) is expect_native
+    tool = payload if expect_native else cast(dict[str, Any], payload.tools[0])
     assert tool["model"] == "gpt-image-2"
     assert tool["quality"] == "high"
     assert tool["size"] == "1536x1024"
     assert tool["background"] == background
     assert tool["output_format"] == output_format
     assert "input_fidelity" not in tool
-    if is_edit:
+    if is_edit and expect_native:
+        assert payload["images"][0]["image_url"] == "data:image/png;base64,aW5wdXQtaW1hZ2U="
+    elif is_edit:
         assert tool["action"] == "edit"
         content = cast(list[dict[str, Any]], payload.input[0]["content"])
         assert content[1]["image_url"] == "data:image/png;base64,aW5wdXQtaW1hZ2U="
@@ -2208,7 +2322,12 @@ async def test_images_background_settings_round_trip(
     )
     assert len(transparent_upstream) == 1
     assert_transparency_forwarding(
-        transparent_upstream[0], output_format=output_format, background=background, is_edit=False
+        transparent_upstream[0],
+        route=route,
+        stream=stream,
+        output_format=output_format,
+        background=background,
+        is_edit=False,
     )
 
 
@@ -2243,7 +2362,12 @@ async def test_images_transparent_edits_round_trip(async_client, transparent_ups
     )
     assert len(transparent_upstream) == 1
     assert_transparency_forwarding(
-        transparent_upstream[0], output_format=output_format, background="transparent", is_edit=True
+        transparent_upstream[0],
+        route=route,
+        stream=stream,
+        output_format=output_format,
+        background="transparent",
+        is_edit=True,
     )
 
 
@@ -2284,6 +2408,11 @@ async def test_transparent_images_propagate_upstream_rejection(async_client, mon
 
     await _import_account(async_client, "acc_transparency_error", "transparency-error@example.com")
     calls = []
+
+    async def native(path, *, payload, **kwargs):
+        await anext(fake_stream(json.loads(payload), {}, None, None))
+
+    monkeypatch.setattr(proxy_module, "core_codex_control_request", native)
 
     async def fake_stream(payload, headers, access_token, account_id, **kwargs):
         """Raise a deterministic upstream error before returning any image events."""
@@ -2328,8 +2457,36 @@ async def test_transparent_images_propagate_upstream_rejection(async_client, mon
         "param": "background",
     }
     assert len(calls) == 1
-    assert cast(dict[str, Any], calls[0].tools[0])["model"] == "gpt-image-2"
-    assert cast(dict[str, Any], calls[0].tools[0])["background"] == "transparent"
+    expect_native = route.startswith("/backend-api") and not stream
+    assert isinstance(calls[0], dict) is expect_native
+    tool = calls[0] if expect_native else calls[0].tools[0]
+    assert tool["model"] == "gpt-image-2"
+    assert tool["background"] == "transparent"
+
+
+@pytest.mark.asyncio
+async def test_v1_images_edits_invalid_scalar_skips_base64_encoding(async_client, monkeypatch):
+    """Invalid scalar fields reject cleanly before encoding multipart upload buffers."""
+    from app.modules.proxy import images_service as images_service_module
+
+    encode_calls: list[tuple[bytes, str | None]] = []
+
+    def spy_image_data_url(data: bytes, content_type: str | None) -> str:
+        encode_calls.append((data, content_type))
+        return f"data:{content_type or 'image/png'};base64,{base64.b64encode(data).decode()}"
+
+    monkeypatch.setattr(images_service_module, "image_data_url", spy_image_data_url)
+    response = await async_client.post(
+        "/v1/images/edits",
+        data={"model": "gpt-image-2", "prompt": "ring", "quality": "invalid"},
+        files={
+            "image": ("source.png", b"\x89PNG\r\n\x1a\n" + b"\x00" * 16, "image/png"),
+            "mask": ("mask.png", b"\x89PNG\r\n\x1a\n" + b"\x00" * 16, "image/png"),
+        },
+    )
+    assert response.status_code == 400
+    assert response.json()["error"]["type"] == "invalid_request_error"
+    assert encode_calls == []
 
 
 @pytest.mark.asyncio

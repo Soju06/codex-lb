@@ -1846,6 +1846,87 @@ async def test_owner_forward_non_200_carries_local_refusal_provenance(
         assert not exc_info.value.local_pre_dispatch_refusal
 
 
+@pytest.mark.parametrize(
+    ("owner_headers", "expected_retry_after", "expected_retry_after_seconds"),
+    [
+        ({HTTP_BRIDGE_LOCAL_PRE_DISPATCH_REFUSAL_HEADER: "1", "Retry-After": "12"}, "12", 12),
+        ({HTTP_BRIDGE_LOCAL_PRE_DISPATCH_REFUSAL_HEADER: "1"}, None, None),
+    ],
+)
+@pytest.mark.asyncio
+async def test_owner_forward_non_200_carries_retry_after(
+    monkeypatch: pytest.MonkeyPatch,
+    owner_headers: dict[str, str],
+    expected_retry_after: str | None,
+    expected_retry_after_seconds: int | None,
+) -> None:
+    """A rebuilt owner refusal keeps the owner's Retry-After (issue #2388).
+
+    The stale-anchor replay generation suppression refuses with a 503 and a
+    retry delay. When it happens on the owner, the origin rebuilds the error
+    from the status and the body, so the delay must be carried over from the
+    owner's header or the origin's response goes out without it.
+    """
+
+    class FakeResponse:
+        status = 503
+        headers = owner_headers
+
+        async def __aenter__(self) -> "FakeResponse":
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb) -> None:
+            return None
+
+        async def text(self) -> str:
+            return (
+                '{"error":{"message":"Stale-anchor replay was suppressed; retry the request.",'
+                '"type":"server_error","code":"upstream_request_timeout"}}'
+            )
+
+    class FakeSession:
+        def __init__(self, *, timeout: aiohttp.ClientTimeout, trust_env: bool) -> None:
+            del timeout, trust_env
+
+        async def __aenter__(self) -> "FakeSession":
+            return self
+
+        async def __aexit__(self, exc_type, exc, tb) -> None:
+            return None
+
+        def post(self, url: str, **kwargs: object) -> FakeResponse:
+            del url, kwargs
+            return FakeResponse()
+
+    monkeypatch.setattr("app.modules.proxy.http_bridge_forwarding.aiohttp.ClientSession", FakeSession)
+
+    async def collect() -> None:
+        client = HTTPBridgeOwnerClient()
+        async for _event in client.stream_responses(
+            owner_endpoint="http://instance-b:2455",
+            payload=_payload(),
+            headers={"Authorization": "Bearer proxy-key"},
+            context=HTTPBridgeForwardContext(
+                origin_instance="instance-a",
+                target_instance="instance-b",
+                codex_session_affinity=False,
+                downstream_turn_state=None,
+            ),
+            request_started_at=10.0,
+            clock=VirtualClock(monotonic_value=10.0),
+        ):
+            return
+
+    with pytest.raises(ProxyResponseError) as exc_info:
+        await collect()
+
+    assert exc_info.value.status_code == 503
+    assert exc_info.value.payload["error"]["code"] == "upstream_request_timeout"
+    assert exc_info.value.local_pre_dispatch_refusal is True
+    assert exc_info.value.retry_after_header == expected_retry_after
+    assert exc_info.value.retry_after_seconds == expected_retry_after_seconds
+
+
 @pytest.mark.asyncio
 async def test_owner_forward_cancel_during_aenter_marks_dispatched(
     monkeypatch: pytest.MonkeyPatch,

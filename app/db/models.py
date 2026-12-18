@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import uuid
-from datetime import datetime
+from datetime import date, datetime
 from enum import Enum
 
 from sqlalchemy import (
     BigInteger,
     Boolean,
     CheckConstraint,
+    Date,
     DateTime,
     Float,
     ForeignKey,
@@ -77,6 +78,27 @@ class FileAccountPin(Base):
     __table_args__ = (Index("ix_file_account_pins_expires_at", "expires_at"),)
 
 
+class CodexContextSession(Base):
+    __tablename__ = "codex_context_sessions"
+
+    session_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    # Keep ownership tombstones after account/key deletion; never silently
+    # recreate a remote namespace under a different principal.
+    api_key_id: Mapped[str] = mapped_column(String, nullable=False)
+    owner_account_id: Mapped[str] = mapped_column(String, nullable=False)
+
+
+class CodexContextParticipant(Base):
+    __tablename__ = "codex_context_participants"
+
+    session_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("codex_context_sessions.session_id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    account_id: Mapped[str] = mapped_column(String, primary_key=True)
+
+
 class Account(Base):
     __tablename__ = "accounts"
 
@@ -95,6 +117,8 @@ class Account(Base):
     )
     email: Mapped[str] = mapped_column(String, nullable=False)
     alias: Mapped[str | None] = mapped_column(String, nullable=True)
+    subscription_expires_on: Mapped[date | None] = mapped_column(Date, nullable=True)
+    seller_url: Mapped[str | None] = mapped_column(Text, nullable=True)
     workspace_id: Mapped[str | None] = mapped_column(String, nullable=True)
     workspace_label: Mapped[str | None] = mapped_column(String, nullable=True)
     seat_type: Mapped[str | None] = mapped_column(String, nullable=True)
@@ -1787,6 +1811,9 @@ class ApiKey(Base):
         default=False,
         server_default=false(),
         nullable=False,
+    )
+    auto_enable_astra_notes: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false(), nullable=False
     )
     enforced_model: Mapped[str | None] = mapped_column(String, nullable=True)
     enforced_reasoning_effort: Mapped[str | None] = mapped_column(String, nullable=True)

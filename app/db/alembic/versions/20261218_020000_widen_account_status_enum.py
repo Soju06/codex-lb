@@ -9,9 +9,9 @@ never gained the sixth, so every reauth write failed with
 The value is *appended* rather than inserted in model order: appending keeps the
 stored index of every existing row unchanged.
 
-Revision ID: 20260926_010000_widen_account_status_enum
-Revises: 20260922_000000_widen_epoch_second_columns
-Create Date: 2026-09-26
+Revision ID: 20261218_020000_widen_account_status_enum
+Revises: 20261218_010000_widen_epoch_second_columns
+Create Date: 2026-12-18
 """
 
 from __future__ import annotations
@@ -22,8 +22,8 @@ from alembic import op
 from app.db.dialect_sql import is_mysql
 
 # revision identifiers, used by Alembic.
-revision = "20260926_010000_widen_account_status_enum"
-down_revision = "20260922_000000_widen_epoch_second_columns"
+revision = "20261218_020000_widen_account_status_enum"
+down_revision = "20261218_010000_widen_epoch_second_columns"
 branch_labels = None
 depends_on = None
 

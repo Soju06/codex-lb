@@ -1,8 +1,8 @@
 """Widen epoch-second integer columns so MySQL and PostgreSQL can hold real values.
 
-Revision ID: 20260922_000000_widen_epoch_second_columns
-Revises: 20260913_000000_add_oidc_provider_flow
-Create Date: 2026-09-22
+Revision ID: 20261218_010000_widen_epoch_second_columns
+Revises: 20261218_000000_merge_context_and_subscription_heads
+Create Date: 2026-12-18
 
 Epoch seconds are 64-bit quantities. SQLite's ``INTEGER`` has always stored them,
 but MySQL's ``INT`` and PostgreSQL's ``INTEGER`` are 32-bit and reject anything
@@ -29,8 +29,8 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.engine import Connection
 
-revision = "20260922_000000_widen_epoch_second_columns"
-down_revision = "20260918_000000_merge_scim_and_overflow_heads"
+revision = "20261218_010000_widen_epoch_second_columns"
+down_revision = "20261218_000000_merge_context_and_subscription_heads"
 branch_labels = None
 depends_on = None
 

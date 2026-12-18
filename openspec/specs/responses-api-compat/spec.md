@@ -243,6 +243,17 @@ clear is never published without quarantine cover.
 A grouped settlement whose strikes carry the circuit through that threshold
 MUST clear the anchor as well, after its grouped terminal frames are published.
 
+Idle HTTP bridge WebSockets whose `connected_at` age reaches 50 minutes MUST be
+proactively evicted during registry pruning (`reason=websocket_max_connection_age`)
+when idle without pending requests, active terminal settlement, waiters, or handoff,
+avoiding the 60-minute upstream connection limit, and request-path age rotation at
+`max_sessions` MUST await closing detached rotated generations before checking replacement
+capacity, falling back to `capacity_exhausted_active_sessions` if bounded close times out. When `session.upstream_reader` spawns a deferred retirement child task in
+`_fail_http_bridge_reader_and_maybe_retire`, it MUST keep that task tracked in
+`_background_cleanup_tasks` for shutdown draining and clear `session.upstream_reader`
+before running retirement so teardown does not cancel-and-wait on the originating
+reader task.
+
 Unlike the strike, the durable clear MUST NOT precede the terminal frame; a
 resend arriving in that window is already covered by the quarantine. Because
 the frame has already been published, a cancellation escaping the clear MUST
@@ -1214,6 +1225,22 @@ persisted. Existing anchor replay and error-provenance rules MUST still apply.
 - **WHEN** each failure is recorded
 - **THEN** the circuit reaches its configured threshold and suppresses later
   admissions with a real cooldown
+
+### Requirement: Preserve absent retry cooldowns across storage
+
+The HTTP bridge MUST represent the absence of a retry cooldown as zero when translating between process and storage clocks. A missing row or a nonpositive stored deadline MUST NOT create a half-open admission. A positive deadline MUST retain the existing cooldown and expiry behavior.
+
+#### Scenario: Reload a row without a cooldown
+
+- **GIVEN** a durable hard-affinity retry circuit with a zero or negative deadline
+- **WHEN** two ordinary requests are admitted across reloads of that row
+- **THEN** neither request claims a half-open probe and both may proceed
+
+#### Scenario: Persist a strike without a cooldown
+
+- **WHEN** a strike leaves the process-local cooldown at zero
+- **THEN** its durable write carries a zero deadline
+- **AND** adopting that returned deadline does not claim a half-open probe
 
 ### Requirement: Long Codex websocket turns tolerate extended upstream silence
 The default compact request budget MUST be at least 180 seconds, and the default upstream stream idle timeout MUST be at least 600 seconds, so long-running Codex turns can survive expensive compaction or tool execution without a local proxy watchdog ending the turn prematurely. Responses streams over both HTTP and WebSocket transports MUST use `http_responses_stream_request_budget_seconds` when it is configured; they MUST fall back to `proxy_request_budget_seconds` only when no stream-specific budget is available.
@@ -9534,6 +9561,35 @@ downstream websocket ingress requirement.
 - **WHEN** a client connects to a Responses websocket route offering `permessage-deflate`
 - **THEN** the server still negotiates `permessage-deflate` on the client-facing socket
 - **AND** the downstream ingress budget continues to apply to the decompressed message size
+
+### Requirement: Compact owner-miss selection preserves the scoped continuity candidate
+
+On a previous-response owner lookup miss, compact MUST use a known turn-state owner and reject conflicting owners; when neither turn-state nor previous-response ownership is resolved, an account-pinned file request remains strict and MUST fail closed with `previous_response_owner_unavailable`. Only when no known owner or hard continuity boundary blocks fallback MUST compact infer an owner before model and availability filtering. A scoped key uses its assigned accounts. A keyless request or an unscoped key uses the full account pool. Compact MUST require the sole candidate. For zero or multiple candidates, direct compact MUST attempt to settle any reservation it owns without dispatch and return HTTP 502 `previous_response_owner_unavailable` when settlement or fail-safe release succeeds; if both settlement and fail-safe release fail, direct compact MUST return HTTP 502 `usage_settlement_failed` and leave the durable reservation for stale-reservation reclamation. A forwarded bridge receiver rejecting before HTTP 200 MUST return HTTP 502 `previous_response_owner_unavailable` and preserve origin reservation cleanup ownership.
+
+#### Scenario: Routing eligibility hides a possible owner
+
+- **GIVEN** two scoped continuity candidates and only one routable account
+- **WHEN** direct compact cannot resolve the previous response owner
+- **THEN** it returns HTTP 502 with error code `previous_response_owner_unavailable`
+
+#### Scenario: Unconfirmed reservation release on direct compact owner miss
+
+- **GIVEN** a direct compact request with an owned API-key reservation and zero or multiple continuity candidates
+- **WHEN** direct compact cannot resolve the previous response owner and both reservation settlement and fail-safe release fail
+- **THEN** it returns HTTP 502 with error code `usage_settlement_failed` without dispatch
+- **AND** the durable reservation remains accounted for until stale-reservation reclamation
+
+#### Scenario: No possible owner on the forwarded bridge
+
+- **GIVEN** a forwarded terminal compact request with an origin API-key reservation and no continuity candidates
+- **WHEN** the forwarded compact receiver cannot resolve the previous response owner before acknowledging HTTP 200
+- **THEN** it returns HTTP 502 with error code `previous_response_owner_unavailable` and preserves the reservation for origin cleanup
+
+#### Scenario: One possible owner
+
+- **GIVEN** exactly one scoped continuity candidate
+- **WHEN** compact selects an account after the owner lookup misses
+- **THEN** it passes that candidate as the required account for the anchored request
 
 ### Requirement: Compact requests recover from quota-caused previous-response owner loss
 

@@ -2507,7 +2507,7 @@ def test_state_from_account_keeps_raw_usage_evidence_separate_from_pressure(monk
         runtime=RuntimeState(inflight_streams=1),
     )
 
-    assert state.used_percent == 100.0
+    assert state.used_percent == 99.9
     assert state.priority_used_percent == 98.0
 
 
@@ -7355,3 +7355,202 @@ def test_background_recovery_state_from_account_follows_the_dashboard_soft_drain
     assert captured[-1]["routing_tunables"] is dashboard_tunables
     assert captured[0]["soft_drain_enabled"] is None
     assert captured[0]["routing_tunables"] is None
+
+
+@pytest.mark.parametrize("plan_type", ["plus", "pro", "free", "unknown"])
+def test_state_from_account_leased_token_pressure_scales_in_percentage_points(monkeypatch, plan_type):
+    now = 1_700_000_000.0
+    monkeypatch.setattr("time.time", lambda: now)
+    monkeypatch.setattr("app.core.usage.quota.time.time", lambda: now)
+
+    account = _make_test_account(status=AccountStatus.ACTIVE, plan_type=plan_type)
+    primary = _make_test_usage(
+        window="primary",
+        used_percent=20.0,
+        reset_at=int(now + 3600),
+        recorded_at=_epoch_to_naive_utc(now - 30),
+        window_minutes=300,
+    )
+    secondary = _make_test_usage(
+        window="secondary",
+        used_percent=38.0,
+        reset_at=int(now + 48 * 3600),
+        recorded_at=_epoch_to_naive_utc(now - 30),
+        window_minutes=10080,
+    )
+
+    full_lease = _state_from_account(
+        account=account,
+        primary_entry=primary,
+        secondary_entry=secondary,
+        runtime=RuntimeState(inflight_streams=1, leased_tokens=10_240.0),
+        now=now,
+        routing_tunables=RoutingTunables(inflight_penalty_pct=2.5, lease_token_weight=1.0),
+    )
+    if plan_type == "free":
+        assert full_lease.used_percent is None
+        assert full_lease.persisted_used_percent is None
+    else:
+        assert full_lease.used_percent == pytest.approx(23.5)
+        assert full_lease.persisted_used_percent == pytest.approx(20.0)
+    assert full_lease.secondary_used_percent == pytest.approx(41.5)
+    assert full_lease.persisted_secondary_used_percent == pytest.approx(38.0)
+
+    half_lease = _state_from_account(
+        account=account,
+        primary_entry=primary,
+        secondary_entry=secondary,
+        runtime=RuntimeState(inflight_streams=1, leased_tokens=5_120.0),
+        now=now,
+        routing_tunables=RoutingTunables(inflight_penalty_pct=2.5, lease_token_weight=1.0),
+    )
+    assert half_lease.secondary_used_percent == pytest.approx(41.0)
+
+    weighted_lease = _state_from_account(
+        account=account,
+        primary_entry=primary,
+        secondary_entry=secondary,
+        runtime=RuntimeState(inflight_streams=1, leased_tokens=10_240.0),
+        now=now,
+        routing_tunables=RoutingTunables(inflight_penalty_pct=2.5, lease_token_weight=2.0),
+    )
+    assert weighted_lease.secondary_used_percent == pytest.approx(42.5)
+
+    zero_weight = _state_from_account(
+        account=account,
+        primary_entry=primary,
+        secondary_entry=secondary,
+        runtime=RuntimeState(inflight_streams=1, leased_tokens=10_240.0),
+        now=now,
+        routing_tunables=RoutingTunables(inflight_penalty_pct=2.5, lease_token_weight=0.0),
+    )
+    assert zero_weight.secondary_used_percent == pytest.approx(40.5)
+
+
+def test_state_from_account_runtime_pressure_does_not_saturate_below_100_to_100(monkeypatch):
+    now = 1_700_000_000.0
+    monkeypatch.setattr("time.time", lambda: now)
+    monkeypatch.setattr("app.core.usage.quota.time.time", lambda: now)
+
+    account = _make_test_account(status=AccountStatus.ACTIVE, plan_type="plus")
+    heavy_pressure = RuntimeState(inflight_streams=4, leased_tokens=40_960.0)
+    tunables = RoutingTunables(inflight_penalty_pct=5.0, lease_token_weight=1.0)
+
+    below_full = _state_from_account(
+        account=account,
+        primary_entry=_make_test_usage(
+            window="primary",
+            used_percent=95.0,
+            reset_at=int(now + 3600),
+            recorded_at=_epoch_to_naive_utc(now - 30),
+            window_minutes=300,
+        ),
+        secondary_entry=_make_test_usage(
+            window="secondary",
+            used_percent=95.0,
+            reset_at=int(now + 48 * 3600),
+            recorded_at=_epoch_to_naive_utc(now - 30),
+            window_minutes=10080,
+        ),
+        runtime=heavy_pressure,
+        now=now,
+        routing_tunables=tunables,
+    )
+    assert below_full.used_percent == pytest.approx(99.9)
+    assert below_full.secondary_used_percent == pytest.approx(99.9)
+    assert below_full.used_percent is not None and below_full.used_percent < 100.0
+    assert below_full.secondary_used_percent is not None and below_full.secondary_used_percent < 100.0
+
+    near_full_no_pressure = _state_from_account(
+        account=account,
+        primary_entry=_make_test_usage(
+            window="primary",
+            used_percent=99.95,
+            reset_at=int(now + 3600),
+            recorded_at=_epoch_to_naive_utc(now - 30),
+            window_minutes=300,
+        ),
+        secondary_entry=_make_test_usage(
+            window="secondary",
+            used_percent=99.95,
+            reset_at=int(now + 48 * 3600),
+            recorded_at=_epoch_to_naive_utc(now - 30),
+            window_minutes=10080,
+        ),
+        runtime=RuntimeState(),
+        now=now,
+        routing_tunables=tunables,
+    )
+    assert near_full_no_pressure.used_percent == pytest.approx(99.95)
+    assert near_full_no_pressure.secondary_used_percent == pytest.approx(99.95)
+
+    already_full = _state_from_account(
+        account=account,
+        primary_entry=_make_test_usage(
+            window="primary",
+            used_percent=100.0,
+            reset_at=int(now + 3600),
+            recorded_at=_epoch_to_naive_utc(now - 30),
+            window_minutes=300,
+        ),
+        secondary_entry=_make_test_usage(
+            window="secondary",
+            used_percent=100.0,
+            reset_at=int(now + 48 * 3600),
+            recorded_at=_epoch_to_naive_utc(now - 30),
+            window_minutes=10080,
+        ),
+        runtime=heavy_pressure,
+        now=now,
+        routing_tunables=tunables,
+    )
+    assert already_full.used_percent == 100.0
+    assert already_full.secondary_used_percent == 100.0
+
+
+def test_select_account_relative_availability_zero_score_fallback_prefers_persisted_usage():
+    now = 1_700_000_000.0
+    # Both candidates score 0.0 under relative_availability (100% effective
+    # secondary), while near-full has earlier last_selected_at and smaller id.
+    near_full = AccountState(
+        "acc-a-near-full",
+        AccountStatus.ACTIVE,
+        used_percent=100.0,
+        secondary_used_percent=100.0,
+        persisted_used_percent=40.0,
+        persisted_secondary_used_percent=95.0,
+        secondary_reset_at=int(now + 48 * 3600),
+        last_selected_at=now - 500.0,
+        plan_type="plus",
+        capacity_credits=7560.0,
+    )
+    fresher = AccountState(
+        "acc-z-fresher",
+        AccountStatus.ACTIVE,
+        used_percent=100.0,
+        secondary_used_percent=100.0,
+        persisted_used_percent=20.0,
+        persisted_secondary_used_percent=38.0,
+        secondary_reset_at=int(now + 48 * 3600),
+        last_selected_at=now - 10.0,
+        plan_type="plus",
+        capacity_credits=7560.0,
+    )
+
+    unseeded = select_account(
+        [near_full, fresher],
+        now=now,
+        routing_strategy="relative_availability",
+    )
+    assert unseeded.account is not None
+    assert unseeded.account.account_id == "acc-z-fresher"
+
+    for seed in ("seed-0", "seed-1", "seed-2", "seed-3"):
+        seeded = select_account(
+            [near_full, fresher],
+            now=now,
+            routing_strategy="relative_availability",
+            selection_seed=seed,
+        )
+        assert seeded.account is not None
+        assert seeded.account.account_id == "acc-z-fresher"

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from collections.abc import Iterable, Mapping
@@ -224,7 +225,8 @@ def extract_input_file_ids(input_value: JsonValue) -> set[str]:
         collect_part(item)
         for part in _json_parts(item.get("content")):
             collect_part(part)
-        if item.get("type") in _COMPACT_TOOL_CALL_OUTPUT_ITEM_TYPES:
+        item_type = item.get("type")
+        if isinstance(item_type, str) and item_type in _COMPACT_TOOL_CALL_OUTPUT_ITEM_TYPES:
             for part in _json_parts(item.get("output")):
                 collect_part(part)
     return file_ids
@@ -704,6 +706,7 @@ class ResponsesTextControls(BaseModel):
 class ResponsesRequest(BaseModel):
     model_config = ConfigDict(extra="allow")
     _codex_lb_client_reasoning_effort: str | None = PrivateAttr(default=None)
+    _codex_lb_context_ciphertexts: set[str] = PrivateAttr(default_factory=set)
     _codex_lb_request_reasoning_effort: str | None = PrivateAttr(default=None)
     _codex_lb_configuration_update_effort: str | None = PrivateAttr(default=None)
     _codex_lb_provider_reasoning_effort_materialized: bool = PrivateAttr(default=False)
@@ -898,12 +901,34 @@ class ResponsesRequest(BaseModel):
             and self.input is self._codex_lb_raw_tool_output_input_ref
         ):
             payload["input"] = self.replay_safety_input()
-        return payload
+        return project_verified_context_outputs(payload, self._codex_lb_context_ciphertexts)
+
+
+def project_verified_context_outputs(payload: JsonObject, trusted_ciphertexts: set[str]) -> JsonObject:
+    # Only authenticated context-tool outputs issued by this proxy are
+    # transferable. Native reasoning and all unknown ciphertext stay fenced.
+    input_value = payload.get("input")
+    if trusted_ciphertexts and isinstance(input_value, list):
+        for item in input_value:
+            if not isinstance(item, dict) or item.get("type") != "function_call_output":
+                continue
+            output = item.get("output")
+            if not isinstance(output, list):
+                continue
+            for index, part in enumerate(output):
+                if not isinstance(part, dict) or set(part) != {"type", "encrypted_content"}:
+                    continue
+                ciphertext = part.get("encrypted_content")
+                if part.get("type") == "encrypted_content" and isinstance(ciphertext, str):
+                    if hashlib.sha256(ciphertext.encode()).hexdigest() in trusted_ciphertexts:
+                        output[index] = {"type": "input_text", "text": "Verified context tool output"}
+    return payload
 
 
 class ResponsesCompactRequest(BaseModel):
     model_config = ConfigDict(extra="allow")
     _codex_lb_client_reasoning_effort: str | None = PrivateAttr(default=None)
+    _codex_lb_context_ciphertexts: set[str] = PrivateAttr(default_factory=set)
     _codex_lb_request_reasoning_effort: str | None = PrivateAttr(default=None)
     _codex_lb_configuration_update_effort: str | None = PrivateAttr(default=None)
 

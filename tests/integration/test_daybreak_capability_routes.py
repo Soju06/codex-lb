@@ -34,8 +34,25 @@ _IMAGE_BYTES = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
 _IMAGE_DATA_URL = f"data:image/png;base64,{base64.b64encode(_IMAGE_BYTES).decode('ascii')}"
 
 _RouteKey = tuple[str, str, str]
+_CONTEXT_HTTP_PATHS = tuple(
+    f"/backend-api/codex/alpha/{path}{suffix}"
+    for path in (
+        "history/v2/list_windows",
+        "history/v2/list_items",
+        "history/v2/read_item",
+        "history/v2/search_contents",
+        "notes/v2/thread_hint",
+        "notes/v2/list_files_by_prefix",
+        "notes/v2/read_file",
+        "notes/v2/search_contents",
+        "notes/v2/append_to_file",
+        "notes/v2/write_file",
+    )
+    for suffix in ("", "/")
+)
 _FAIL_CLOSED_HTTP_ROUTES: frozenset[_RouteKey] = frozenset(
     {
+        *(("HTTP", "POST", path) for path in _CONTEXT_HTTP_PATHS),
         ("HTTP", "POST", "/backend-api/codex/realtime/calls"),
         ("HTTP", "POST", "/backend-api/codex/thread/goal/get"),
         ("HTTP", "GET", "/backend-api/codex/thread/goal/get"),
@@ -45,16 +62,6 @@ _FAIL_CLOSED_HTTP_ROUTES: frozenset[_RouteKey] = frozenset(
         ("HTTP", "POST", "/backend-api/codex/memories/trace_summarize"),
         ("HTTP", "POST", "/backend-api/codex/safety/arc"),
         ("HTTP", "POST", "/backend-api/codex/alpha/search"),
-        ("HTTP", "POST", "/backend-api/codex/alpha/history/v2/list_windows"),
-        ("HTTP", "POST", "/backend-api/codex/alpha/history/v2/list_items"),
-        ("HTTP", "POST", "/backend-api/codex/alpha/history/v2/read_item"),
-        ("HTTP", "POST", "/backend-api/codex/alpha/history/v2/search_contents"),
-        ("HTTP", "POST", "/backend-api/codex/alpha/notes/v2/thread_hint"),
-        ("HTTP", "POST", "/backend-api/codex/alpha/notes/v2/list_files_by_prefix"),
-        ("HTTP", "POST", "/backend-api/codex/alpha/notes/v2/read_file"),
-        ("HTTP", "POST", "/backend-api/codex/alpha/notes/v2/search_contents"),
-        ("HTTP", "POST", "/backend-api/codex/alpha/notes/v2/append_to_file"),
-        ("HTTP", "POST", "/backend-api/codex/alpha/notes/v2/write_file"),
         ("HTTP", "GET", "/backend-api/codex/agent-identities/jwks"),
         ("HTTP", "POST", "/backend-api/codex/responses"),
         ("HTTP", "POST", "/backend-api/codex/responses/"),
@@ -159,6 +166,7 @@ async def _request(
 
 
 _PROVIDER_ROUTING_CASES = [
+    *(pytest.param("POST", path, {"json": {}}, id=path) for path in _CONTEXT_HTTP_PATHS),
     pytest.param("GET", "/backend-api/codex/thread/goal/get", {}, id="thread-goal-get"),
     pytest.param("POST", "/backend-api/codex/thread/goal/get", {"json": {}}, id="thread-goal-get-post"),
     pytest.param("POST", "/backend-api/codex/thread/goal/set", {"json": {}}, id="thread-goal-set"),
@@ -178,12 +186,6 @@ _PROVIDER_ROUTING_CASES = [
     pytest.param("POST", "/backend-api/codex/realtime/calls", {"content": b"v=offer\r\n"}, id="realtime-call"),
     pytest.param("POST", "/backend-api/codex/safety/arc", {"json": {}}, id="safety-arc"),
     pytest.param("POST", "/backend-api/codex/alpha/search", {"json": {}}, id="alpha-search"),
-    pytest.param(
-        "POST",
-        "/backend-api/codex/alpha/notes/v2/thread_hint",
-        {"json": {}},
-        id="native-history-notes",
-    ),
     pytest.param("GET", "/backend-api/codex/agent-identities/jwks", {}, id="agent-identities"),
     pytest.param("GET", "/backend-api/codex/opportunistic/admission", {}, id="opportunistic-admission"),
     pytest.param("POST", "/v1/warmup", {"json": {"mode": "normal"}}, id="warmup-body"),
@@ -265,6 +267,7 @@ async def test_daybreak_capability_fails_closed_on_unsupported_routing_http_surf
 
     monkeypatch.setattr(ProxyService, "thread_goal_request", fail_before_routing)
     monkeypatch.setattr(ProxyService, "codex_control_request", fail_before_routing)
+    monkeypatch.setattr(ProxyService, "codex_context_request", fail_before_routing)
     monkeypatch.setattr(proxy_api_module, "_opportunistic_admission_denial", fail_before_routing)
     monkeypatch.setattr(proxy_api_module, "_select_chat_model_source", fail_before_routing)
     monkeypatch.setattr(proxy_api_module, "_select_endpoint_model_source", fail_before_routing)
@@ -304,6 +307,7 @@ async def test_daybreak_capability_unsupported_http_authenticates_before_denial(
 
     monkeypatch.setattr(ProxyService, "thread_goal_request", fail_before_routing)
     monkeypatch.setattr(ProxyService, "codex_control_request", fail_before_routing)
+    monkeypatch.setattr(ProxyService, "codex_context_request", fail_before_routing)
     headers = dict(_CAPABILITY_HEADERS)
     if auth_state == "invalid":
         headers["Authorization"] = "Bearer invalid-daybreak-key"

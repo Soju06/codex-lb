@@ -33723,6 +33723,127 @@ async def test_cleanup_http_bridge_submit_interruption_releases_gate_state_when_
 
 
 @pytest.mark.asyncio
+async def test_http_bridge_submit_cleanup_releases_claim_when_account_release_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    session = _make_bridge_session(key_value="bridge-pre-dispatch-account-release-raises")
+    gate = asyncio.Semaphore(1)
+    await gate.acquire()
+    admission = cast(Any, SimpleNamespace(release=Mock()))
+    lease = proxy_service.AccountLease(
+        lease_id="lease-account-release-raises",
+        account_id="acc-bridge",
+        kind="stream",
+        acquired_at=1.0,
+    )
+    request_state = proxy_service._WebSocketRequestState(
+        request_id="req-pre-dispatch-account-release-raises",
+        model="gpt-5.6-luna",
+        service_tier=None,
+        reasoning_effort=None,
+        api_key_reservation=None,
+        started_at=time.monotonic(),
+        transport="http",
+        response_create_gate=gate,
+        response_create_admission=admission,
+        account_response_create_lease=lease,
+        account_response_create_release=AsyncMock(side_effect=RuntimeError("account release failed")),
+        awaiting_response_created=True,
+        claimed_half_open_until=321.5,
+        claimed_half_open_generation=4,
+    )
+    release_claim = AsyncMock(return_value=True)
+    monkeypatch.setattr(service, "_release_http_bridge_retry_circuit_half_open", release_claim)
+
+    with pytest.raises(RuntimeError, match="account release failed"):
+        await service._cleanup_http_bridge_submit_interruption(
+            session,
+            request_state=request_state,
+            gate_acquired=False,
+            request_enqueued=False,
+            counted_in_queue=False,
+        )
+
+    release_claim.assert_awaited_once()
+    claim_call = release_claim.await_args
+    assert claim_call is not None
+    assert claim_call.kwargs["expected_half_open_generation"] == 4
+    assert claim_call.kwargs["expected_half_open_until"] == 321.5
+    assert admission.release.call_count == 1
+    assert request_state.response_create_admission is None
+    assert request_state.response_create_gate is None
+    assert request_state.claimed_half_open_generation == 0
+    assert request_state.claimed_half_open_until == 0.0
+
+
+@pytest.mark.asyncio
+async def test_http_bridge_submit_cleanup_releases_claim_when_account_release_is_cancelled(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    session = _make_bridge_session(key_value="bridge-pre-dispatch-account-release-cancelled")
+    gate = asyncio.Semaphore(1)
+    await gate.acquire()
+    release_started = asyncio.Event()
+    admission = cast(Any, SimpleNamespace(release=Mock()))
+    lease = proxy_service.AccountLease(
+        lease_id="lease-account-release-cancelled",
+        account_id="acc-bridge",
+        kind="stream",
+        acquired_at=1.0,
+    )
+
+    async def release_account_lease(_lease: proxy_service.AccountLease | None) -> None:
+        release_started.set()
+        await asyncio.Event().wait()
+
+    request_state = proxy_service._WebSocketRequestState(
+        request_id="req-pre-dispatch-account-release-cancelled",
+        model="gpt-5.6-luna",
+        service_tier=None,
+        reasoning_effort=None,
+        api_key_reservation=None,
+        started_at=time.monotonic(),
+        transport="http",
+        response_create_gate=gate,
+        response_create_admission=admission,
+        account_response_create_lease=lease,
+        account_response_create_release=release_account_lease,
+        awaiting_response_created=True,
+        claimed_half_open_until=654.0,
+        claimed_half_open_generation=7,
+    )
+    release_claim = AsyncMock(return_value=True)
+    monkeypatch.setattr(service, "_release_http_bridge_retry_circuit_half_open", release_claim)
+
+    cleanup_task = asyncio.create_task(
+        service._cleanup_http_bridge_submit_interruption(
+            session,
+            request_state=request_state,
+            gate_acquired=False,
+            request_enqueued=False,
+            counted_in_queue=False,
+        )
+    )
+    await release_started.wait()
+    cleanup_task.cancel()
+
+    with pytest.raises(asyncio.CancelledError):
+        await cleanup_task
+
+    release_claim.assert_awaited_once()
+    claim_call = release_claim.await_args
+    assert claim_call is not None
+    assert claim_call.kwargs["expected_half_open_generation"] == 7
+    assert admission.release.call_count == 1
+    assert request_state.response_create_admission is None
+    assert request_state.response_create_gate is None
+    assert request_state.claimed_half_open_generation == 0
+    assert request_state.claimed_half_open_until == 0.0
+
+
+@pytest.mark.asyncio
 async def test_cleanup_http_bridge_submit_interruption_does_not_release_unacquired_gate() -> None:
     service = proxy_service.ProxyService(cast(Any, nullcontext()))
     release_lease = AsyncMock()

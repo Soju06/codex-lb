@@ -3986,36 +3986,72 @@ class _HTTPBridgeRequestSubmitMixin:
                 session, "pending_durable_session_release_request_states", ()
             ):
                 await _release_http_bridge_session_durable_lease(self, session, request_state=request_state)
-        self._cancel_request_state_api_key_reservation_heartbeat(request_state)
-        if request_state.response_create_gate is not None:
-            if gate_acquired or request_state.response_create_gate_acquired:
+        cleanup_error: BaseException | None = None
+        claim_release_cancellation: asyncio.CancelledError | None = None
+        try:
+            self._cancel_request_state_api_key_reservation_heartbeat(request_state)
+            if request_state.response_create_gate is not None:
+                if gate_acquired or request_state.response_create_gate_acquired:
+                    await _release_websocket_response_create_gate(
+                        request_state, session.response_create_gate, scheduler=scheduler_for(self)
+                    )
+                else:
+                    account_response_create_lease = request_state.account_response_create_lease
+                    account_response_create_release = request_state.account_response_create_release
+                    request_state.account_response_create_lease = None
+                    request_state.account_response_create_release = None
+                    try:
+                        if account_response_create_lease is not None and account_response_create_release is not None:
+                            await account_response_create_release(account_response_create_lease)
+                    finally:
+                        # The admission this request claimed is ours to hand
+                        # back even when the account lease release raised or
+                        # was cancelled.
+                        if request_state.response_create_admission is not None:
+                            request_state.response_create_admission.release()
+                            request_state.response_create_admission = None
+                        request_state.awaiting_response_created = False
+                        request_state.response_create_gate = None
+                        request_state.response_create_gate_acquired = False
+            elif gate_acquired:
                 await _release_websocket_response_create_gate(
                     request_state, session.response_create_gate, scheduler=scheduler_for(self)
                 )
-            else:
-                account_response_create_lease = request_state.account_response_create_lease
-                account_response_create_release = request_state.account_response_create_release
-                request_state.account_response_create_lease = None
-                request_state.account_response_create_release = None
-                if account_response_create_lease is not None and account_response_create_release is not None:
-                    await account_response_create_release(account_response_create_lease)
-                if request_state.response_create_admission is not None:
-                    request_state.response_create_admission.release()
-                    request_state.response_create_admission = None
+            elif (
+                not request_enqueued
+                and not request_state.response_create_gate_acquired
+                and request_state.response_id is None
+                and request_state.response_event_count == 0
+            ):
                 request_state.awaiting_response_created = False
-                request_state.response_create_gate = None
-                request_state.response_create_gate_acquired = False
-        elif gate_acquired:
-            await _release_websocket_response_create_gate(
-                request_state, session.response_create_gate, scheduler=scheduler_for(self)
-            )
-        elif (
-            not request_enqueued
-            and not request_state.response_create_gate_acquired
-            and request_state.response_id is None
-            and request_state.response_event_count == 0
-        ):
-            request_state.awaiting_response_created = False
+        except BaseException as exc:
+            cleanup_error = exc
+        finally:
+            if request_state.claimed_half_open_generation > 0 and request_state.response_create_attempt_count == 0:
+                # A submit interrupted before its first upstream attempt still
+                # owns the half-open probe generation it claimed at admission.
+                # Return that exact lease here so gate or account cleanup
+                # failures cannot leave it stranded until it times out.
+                try:
+                    released_claim = await self._release_http_bridge_retry_circuit_half_open(
+                        session,
+                        detail="probe_not_dispatched",
+                        probe_owner=request_state,
+                        expected_half_open_until=request_state.claimed_half_open_until,
+                        expected_half_open_generation=request_state.claimed_half_open_generation,
+                    )
+                except asyncio.CancelledError as cancellation:
+                    claim_release_cancellation = cancellation
+                except Exception:
+                    logger.warning(
+                        "Failed to release the HTTP bridge retry-circuit probe claim after submit interruption",
+                        exc_info=True,
+                    )
+                else:
+                    if released_claim:
+                        request_state.claimed_half_open_until = 0.0
+                        request_state.claimed_half_open_generation = 0
+                        request_state.claimed_half_open_episode = None
         if retire_closed_session:
             await self._retire_stale_pending_http_bridge_session(
                 session,
@@ -4030,6 +4066,10 @@ class _HTTPBridgeRequestSubmitMixin:
                 allow_liveness_revive=False,
             )
         await self._maybe_release_idle_http_bridge_session_lease(session)
+        if cleanup_error is not None:
+            raise cleanup_error
+        if claim_release_cancellation is not None:
+            raise claim_release_cancellation
 
     async def _http_bridge_reacquire_snapshot(
         self: Any,

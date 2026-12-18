@@ -4291,7 +4291,11 @@ async def test_mark_permanent_failure_guards_status_write_against_peer_rotation(
     db_account.status = AccountStatus.ACTIVE
     db_account.refresh_token_encrypted = rotated_ciphertext
 
-    accounts_repo = StubAccountsRepository([db_account])
+    class _RefreshStubAccountsRepository(StubAccountsRepository):
+        async def get_by_id_fresh(self, account_id: str) -> Account | None:
+            return self._find_account(account_id)
+
+    accounts_repo = _RefreshStubAccountsRepository([db_account])
     usage_repo = StubUsageRepository(primary={}, secondary={})
     sticky_repo = StubStickySessionsRepository()
     balancer = LoadBalancer(lambda: _repo_factory(accounts_repo, usage_repo, sticky_repo))
@@ -4348,7 +4352,11 @@ async def test_mark_permanent_failure_skips_routing_exclusion_on_peer_rotation()
     db_account.status = AccountStatus.ACTIVE
     db_account.refresh_token_encrypted = rotated_ciphertext
 
-    accounts_repo = StubAccountsRepository([db_account])
+    class _RefreshStubAccountsRepository(StubAccountsRepository):
+        async def get_by_id_fresh(self, account_id: str) -> Account | None:
+            return self._find_account(account_id)
+
+    accounts_repo = _RefreshStubAccountsRepository([db_account])
     usage_repo = StubUsageRepository(primary={}, secondary={})
     sticky_repo = StubStickySessionsRepository()
     balancer = LoadBalancer(lambda: _repo_factory(accounts_repo, usage_repo, sticky_repo))
@@ -5047,3 +5055,303 @@ async def test_runtime_block_marker_preserved_while_cooldown_live_and_retired_on
     assert balancer._runtime[account.id].blocked_at is None
     assert balancer._runtime[account.id].quota_error_count == 0
     assert account.blocked_at is None
+
+
+class _MutableStickySessionsRepository(StubStickySessionsRepository):
+    def __init__(self, initial_mappings: dict[tuple[str, StickySessionKind], str]) -> None:
+        super().__init__()
+        self.mappings = dict(initial_mappings)
+
+    async def release_read_snapshot(self) -> None:
+        return None
+
+    async def get_account_id(
+        self,
+        key: str,
+        *,
+        kind: StickySessionKind,
+        max_age_seconds: int | None = None,
+        continuity_source: _ContinuitySource | None = None,
+    ) -> str | None:
+        del max_age_seconds, continuity_source
+        return self.mappings.get((key, kind))
+
+    async def upsert(self, key: str, account_id: str, *, kind: StickySessionKind) -> StickySession:
+        self.mappings[(key, kind)] = account_id
+        return await super().upsert(key, account_id, kind=kind)
+
+    async def delete(self, key: str, *, kind: StickySessionKind | None = None) -> bool:
+        removed = False
+        for mapping_key in list(self.mappings):
+            if mapping_key[0] == key and (kind is None or mapping_key[1] == kind):
+                del self.mappings[mapping_key]
+                removed = True
+        await super().delete(key, kind=kind)
+        return removed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("sticky_kind", "sticky_source", "sticky_max_age_seconds", "spill_bare"),
+    [
+        (StickySessionKind.PROMPT_CACHE, None, 300, False),
+        (StickySessionKind.CODEX_SESSION, "session_header", None, True),
+    ],
+)
+async def test_cap_filtered_blocked_sticky_owner_rebinds_while_healthy_keeps_spillover(
+    sticky_kind: StickySessionKind,
+    sticky_source: Any,
+    sticky_max_age_seconds: int | None,
+    spill_bare: bool,
+) -> None:
+    from app.modules.proxy._load_balancer.types import AccountConcurrencyCaps
+    from app.modules.proxy.affinity import _CodexSessionSource
+
+    typed_sticky_source = cast("_CodexSessionSource | None", sticky_source)
+
+    caps = AccountConcurrencyCaps(response_create_limit=0, stream_limit=1)
+    sticky_key = "sticky-cap-blocked-vs-healthy"
+
+    # Case 1: cap-filtered owner has a routing-blocking REAUTH_REQUIRED reason.
+    # It is removed from selection_states by the cap filter while still present in states;
+    # the soft mapping must rebind to healthy B rather than staying on blocked A.
+    blocked_a = _make_account("acc-cap-blocked-a", "blocked-a@example.com")
+    blocked_a.status = AccountStatus.REAUTH_REQUIRED
+    blocked_a.deactivation_reason = "Authentication token expired - re-login required"
+    healthy_b = _make_account("acc-cap-healthy-b", "healthy-b@example.com")
+
+    sticky_repo_blocked = _MutableStickySessionsRepository({(sticky_key, sticky_kind): blocked_a.id})
+    balancer_blocked = LoadBalancer(
+        lambda: _repo_factory(
+            StubAccountsRepository([blocked_a, healthy_b]),
+            StubUsageRepository({}, {}),
+            sticky_repo_blocked,
+        )
+    )
+    lease_a = await balancer_blocked.acquire_account_lease(blocked_a.id, kind="stream", concurrency_caps=caps)
+    assert lease_a is not None
+    try:
+        selection = await balancer_blocked.select_account(
+            sticky_key=sticky_key,
+            sticky_kind=sticky_kind,
+            sticky_max_age_seconds=sticky_max_age_seconds,
+            sticky_source=typed_sticky_source,
+            legacy_sticky_key="legacy-cap-key" if spill_bare else None,
+            spill_bare_session_on_account_cap=spill_bare,
+            lease_kind="stream",
+            concurrency_caps=caps,
+        )
+        try:
+            assert selection.account is not None
+            assert selection.account.id == healthy_b.id
+            assert sticky_repo_blocked.mappings[(sticky_key, sticky_kind)] == healthy_b.id
+        finally:
+            await balancer_blocked.release_account_lease(selection.lease)
+    finally:
+        await balancer_blocked.release_account_lease(lease_a)
+
+    # Case 2 (negative control): cap-filtered owner is healthy (not blocks_routing).
+    # Healthy B serves the cap spillover, and the soft mapping stays on A.
+    healthy_a = _make_account("acc-cap-healthy-a", "healthy-a@example.com")
+    sticky_repo_healthy = _MutableStickySessionsRepository({(sticky_key, sticky_kind): healthy_a.id})
+    balancer_healthy = LoadBalancer(
+        lambda: _repo_factory(
+            StubAccountsRepository([healthy_a, healthy_b]),
+            StubUsageRepository({}, {}),
+            sticky_repo_healthy,
+        )
+    )
+    lease_healthy_a = await balancer_healthy.acquire_account_lease(healthy_a.id, kind="stream", concurrency_caps=caps)
+    assert lease_healthy_a is not None
+    try:
+        selection = await balancer_healthy.select_account(
+            sticky_key=sticky_key,
+            sticky_kind=sticky_kind,
+            sticky_max_age_seconds=sticky_max_age_seconds,
+            sticky_source=typed_sticky_source,
+            legacy_sticky_key="legacy-cap-key" if spill_bare else None,
+            spill_bare_session_on_account_cap=spill_bare,
+            lease_kind="stream",
+            concurrency_caps=caps,
+        )
+        try:
+            assert selection.account is not None
+            assert selection.account.id == healthy_b.id
+            assert sticky_repo_healthy.mappings[(sticky_key, sticky_kind)] == healthy_a.id
+        finally:
+            await balancer_healthy.release_account_lease(selection.lease)
+    finally:
+        await balancer_healthy.release_account_lease(lease_healthy_a)
+
+
+@pytest.mark.asyncio
+async def test_routing_block_upgrade_retries_stale_snapshot_only_for_matching_credential_generation() -> None:
+    encryptor = TokenEncryptor()
+    rt_v1_a = encryptor.encrypt("refresh-gen-1")
+    rt_v1_b = encryptor.encrypt("refresh-gen-1")
+    at_v1 = encryptor.encrypt("access-gen-1")
+
+    # Positive case 1: DB transitioned ACTIVE -> REAUTH_REQUIRED (non-blocking) with same credentials;
+    # both quarantine_permanent_failure and mark_permanent_failure must upgrade to token_expired.
+    for op_name in ("quarantine", "mark"):
+        db_row = _make_account(f"acc-stale-upgrade-{op_name}")
+        db_row.status = AccountStatus.REAUTH_REQUIRED
+        db_row.deactivation_reason = "Refresh token invalidated - re-login required"
+        db_row.refresh_token_encrypted = rt_v1_b
+        db_row.access_token_encrypted = at_v1
+
+        stale = _make_account(f"acc-stale-upgrade-{op_name}")
+        stale.status = AccountStatus.ACTIVE
+        stale.deactivation_reason = None
+        stale.refresh_token_encrypted = rt_v1_a
+        stale.access_token_encrypted = at_v1
+
+        accounts_repo = StubAccountsRepository([db_row])
+        balancer = LoadBalancer(
+            lambda repo=accounts_repo: _repo_factory(repo, StubUsageRepository({}, {}), StubStickySessionsRepository())
+        )
+        try:
+            if op_name == "quarantine":
+                assert await quarantine_permanent_failure(balancer, stale, "token_expired") is True
+                assert db_row.status == AccountStatus.REAUTH_REQUIRED
+                assert stale.status == AccountStatus.REAUTH_REQUIRED
+            else:
+                assert await balancer.mark_permanent_failure(stale, "token_expired") is True
+                assert db_row.status == AccountStatus.REAUTH_REQUIRED
+            assert db_row.deactivation_reason == "Authentication token expired - re-login required"
+            assert stale.deactivation_reason == "Authentication token expired - re-login required"
+            assert is_account_routing_unavailable(stale.id) is True
+        finally:
+            clear_account_routing_unavailable(stale.id)
+
+    # Negative control 1: DB has a newer refresh_token_encrypted generation -> must NOT clobber.
+    # Negative control 2: DB has same refresh plaintext but rotated access_token_encrypted -> must NOT clobber.
+    # Negative control 3: DB is PAUSED -> must NOT overwrite PAUSED.
+    neg_cases = [
+        ("rotated-rt", AccountStatus.ACTIVE, None, encryptor.encrypt("refresh-gen-2"), at_v1),
+        ("rotated-at", AccountStatus.ACTIVE, None, rt_v1_b, encryptor.encrypt("access-gen-2")),
+        ("paused", AccountStatus.PAUSED, "Admin paused", rt_v1_a, at_v1),
+    ]
+    for label, db_status, db_reason, db_rt, db_at in neg_cases:
+        for op_name in ("quarantine", "mark"):
+            db_row = _make_account(f"acc-stale-neg-{label}-{op_name}")
+            db_row.status = db_status
+            db_row.deactivation_reason = db_reason
+            db_row.refresh_token_encrypted = db_rt
+            db_row.access_token_encrypted = db_at
+
+            stale = _make_account(f"acc-stale-neg-{label}-{op_name}")
+            stale.status = AccountStatus.ACTIVE
+            stale.deactivation_reason = None
+            stale.refresh_token_encrypted = rt_v1_a
+            stale.access_token_encrypted = at_v1
+
+            accounts_repo = StubAccountsRepository([db_row])
+            balancer = LoadBalancer(
+                lambda repo=accounts_repo: _repo_factory(
+                    repo, StubUsageRepository({}, {}), StubStickySessionsRepository()
+                )
+            )
+            try:
+                if op_name == "quarantine":
+                    result = await quarantine_permanent_failure(balancer, stale, "token_expired")
+                else:
+                    result = await balancer.mark_permanent_failure(stale, "token_expired")
+                assert result is False
+                assert db_row.status == db_status
+                assert db_row.deactivation_reason == db_reason
+                assert accounts_repo.status_updates == []
+                assert is_account_routing_unavailable(stale.id) is False
+            finally:
+                clear_account_routing_unavailable(stale.id)
+
+
+@pytest.mark.asyncio
+async def test_singleflight_forced_refresh_joiner_upgrades_routing_block_on_stale_snapshot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import base64
+    import json
+
+    from app.core.auth.refresh import RefreshError
+    from app.core.balancer import effective_forced_refresh_permanent_code
+    from app.modules.accounts import auth_manager as auth_manager_module
+    from app.modules.accounts.auth_manager import AuthManager
+
+    future_exp = int(time.time()) + 3600
+    payload_b64 = base64.urlsafe_b64encode(json.dumps({"exp": future_exp}).encode()).decode().rstrip("=")
+    header_b64 = base64.urlsafe_b64encode(b'{"alg":"none"}').decode().rstrip("=")
+    future_jwt = f"{header_b64}.{payload_b64}."
+
+    encryptor = TokenEncryptor()
+    rt_enc = encryptor.encrypt("shared-singleflight-rt")
+    at_enc = encryptor.encrypt(future_jwt)
+    id_enc = encryptor.encrypt("id-token")
+
+    db_account = _make_account("acc-sf-join")
+    db_account.status = AccountStatus.ACTIVE
+    db_account.refresh_token_encrypted = rt_enc
+    db_account.access_token_encrypted = at_enc
+    db_account.id_token_encrypted = id_enc
+    db_account.last_refresh = datetime.now(tz=timezone.utc) - timedelta(hours=2)
+
+    # Forced caller's stale snapshot of the same account row.
+    forced_snapshot = _make_account("acc-sf-join")
+    forced_snapshot.status = AccountStatus.ACTIVE
+    forced_snapshot.refresh_token_encrypted = rt_enc
+    forced_snapshot.access_token_encrypted = at_enc
+    forced_snapshot.id_token_encrypted = id_enc
+    forced_snapshot.last_refresh = db_account.last_refresh
+
+    class _RefreshStubAccountsRepository(StubAccountsRepository):
+        async def get_by_id_fresh(self, account_id: str) -> Account | None:
+            return self._find_account(account_id)
+
+    accounts_repo = _RefreshStubAccountsRepository([db_account])
+    refresh_started = asyncio.Event()
+    release_refresh = asyncio.Event()
+
+    async def slow_permanent_refresh(_refresh_token: str) -> Any:
+        refresh_started.set()
+        await release_refresh.wait()
+        raise RefreshError("refresh_token_invalidated", "Refresh token was revoked", True)
+
+    monkeypatch.setattr(auth_manager_module, "refresh_access_token", slow_permanent_refresh)
+    monkeypatch.setattr(auth_manager_module, "should_refresh", lambda _last_refresh: True)
+
+    manager = AuthManager(accounts_repo, refresh_claims=None)
+    balancer = LoadBalancer(
+        lambda: _repo_factory(accounts_repo, StubUsageRepository({}, {}), StubStickySessionsRepository())
+    )
+
+    try:
+        ordinary_task = asyncio.create_task(manager.ensure_fresh(db_account, force=False))
+        await asyncio.wait_for(refresh_started.wait(), timeout=2.0)
+        forced_task = asyncio.create_task(manager.ensure_fresh(forced_snapshot, force=True))
+        await asyncio.sleep(0)
+        release_refresh.set()
+
+        ordinary_result = await ordinary_task
+        assert ordinary_result.status == AccountStatus.REAUTH_REQUIRED
+        assert db_account.deactivation_reason == "Refresh token was revoked - re-login required"
+
+        with pytest.raises(RefreshError) as exc_info:
+            await forced_task
+        assert exc_info.value.code == "refresh_token_invalidated"
+        # Forced caller still holds its stale ACTIVE snapshot.
+        assert forced_snapshot.status == AccountStatus.ACTIVE
+        assert forced_snapshot.deactivation_reason is None
+
+        effective_code = effective_forced_refresh_permanent_code(
+            exc_info.value.code,
+            upstream_error_code="token_expired",
+        )
+        assert effective_code == "token_expired"
+
+        assert await quarantine_permanent_failure(balancer, forced_snapshot, effective_code) is True
+        assert db_account.status == AccountStatus.REAUTH_REQUIRED
+        assert db_account.deactivation_reason == "Authentication token expired - re-login required"
+        assert await balancer.mark_permanent_failure(forced_snapshot, effective_code) is True
+        assert is_account_routing_unavailable(db_account.id) is True
+    finally:
+        clear_account_routing_unavailable(db_account.id)

@@ -21199,6 +21199,253 @@ async def test_stream_with_retry_keyed_token_revoked_quarantines_routing_before_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "stream_event",
+        "http_401_refresh_token_expired",
+        "http_401_token_expired",
+        "http_401_post_refresh",
+    ],
+)
+async def test_stream_with_retry_keyed_token_expired_quarantines_routing_before_settlement(monkeypatch, mode):
+    """A keyed token_expired failure quarantines routing before settlement after refresh check."""
+    settings = _make_proxy_settings()
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    account_a = _make_account("acc_keyed_token_expired_a")
+    account_b = _make_account("acc_keyed_token_expired_b")
+    api_key = _make_api_key_data("key_keyed_token_expired")
+    reservation = proxy_service.ApiKeyUsageReservationData(
+        reservation_id="resv_keyed_token_expired",
+        key_id=api_key.id,
+        model="gpt-5.1",
+    )
+    stream_account_ids: list[str] = []
+    force_refresh_calls: list[str] = []
+    effects: list[str] = []
+    quarantine_permanent_failure = AsyncMock(
+        side_effect=lambda _load_balancer, account, code: effects.append(f"route:{account.id}:{code}") or True
+    )
+
+    async def settle_usage(
+        settled_api_key: ApiKeyData | None,
+        settled_reservation: proxy_service.ApiKeyUsageReservationData | None,
+        stream_settlement: proxy_service._StreamSettlement,
+        *_args: object,
+        **_kwargs: object,
+    ) -> bool:
+        assert settled_api_key is api_key
+        assert settled_reservation is reservation
+        stream_settlement.usage_settlement_transferred = True
+        effects.append("settle")
+        return True
+
+    async def handle_stream_error(
+        account: Account,
+        error: UpstreamError,
+        code: str,
+        http_status: int | None = None,
+    ) -> object:
+        del error, http_status
+        effects.append(f"health:{account.id}:{code}")
+        return {"failure_class": "non_retryable"}
+
+    async def select_account(_deadline: float, **kwargs: object) -> AccountSelection:
+        excluded = cast(set[str], kwargs["exclude_account_ids"])
+        return AccountSelection(
+            account=account_b if account_a.id in excluded else account_a,
+            error_message=None,
+        )
+
+    async def fake_stream_once(account: Account, *_args: object, **_kwargs: object):
+        stream_account_ids.append(account.id)
+        if account is account_a:
+            if mode == "stream_event":
+                raise proxy_service._RetryableStreamError(
+                    "token_expired",
+                    cast(UpstreamError, {"message": "access token expired"}),
+                    exclude_account=True,
+                )
+            raise proxy_module.ProxyResponseError(401, openai_error("token_expired", "expired access token"))
+        yield 'data: {"type":"response.completed","response":{"id":"resp_keyed_token_expired_ok"}}\n\n'
+
+    async def ensure_fresh(account: Account, *, force: bool = False, **_kwargs: object) -> Account:
+        if force:
+            force_refresh_calls.append(account.id)
+            if mode == "http_401_refresh_token_expired":
+                raise proxy_service.RefreshError("refresh_token_expired", "refresh token expired", True)
+            if mode == "http_401_token_expired":
+                raise proxy_service.RefreshError("token_expired", "access token expired", True)
+        return account
+
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(proxy_service, "_STREAM_MAX_ACCOUNT_ATTEMPTS", 2)
+    monkeypatch.setattr(
+        "app.modules.proxy._service.streaming.retry.quarantine_permanent_failure",
+        quarantine_permanent_failure,
+    )
+    monkeypatch.setattr(service, "_handle_stream_error", AsyncMock(side_effect=handle_stream_error))
+    monkeypatch.setattr(service, "_settle_stream_api_key_usage", settle_usage)
+    monkeypatch.setattr(service, "_ensure_fresh_with_budget", ensure_fresh)
+    monkeypatch.setattr(service, "_select_account_with_budget_compatible", select_account)
+    monkeypatch.setattr(service, "_stream_once", fake_stream_once)
+
+    payload = ResponsesRequest.model_validate(
+        {
+            "model": "gpt-5.6-sol",
+            "instructions": "hi",
+            "input": [
+                {"type": "message", "role": "user", "content": "first question"},
+                {"type": "reasoning", "id": "rs_expired", "encrypted_content": "opaque-state", "summary": []},
+                {
+                    "type": "message",
+                    "id": "msg_expired",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "prior answer"}],
+                },
+                {"type": "message", "role": "user", "content": "continue"},
+            ],
+            "stream": True,
+            "prompt_cache_key": "keyed-token-expired",
+        }
+    )
+
+    chunks = [
+        chunk
+        async for chunk in service._stream_with_retry(
+            payload,
+            {"session_id": "sid-keyed-token-expired"},
+            codex_session_affinity=False,
+            propagate_http_errors=False,
+            openai_cache_affinity=False,
+            api_key=api_key,
+            api_key_reservation=reservation,
+            suppress_text_done_events=False,
+            request_transport="http",
+            upstream_stream_transport_override="http",
+        )
+    ]
+
+    assert json.loads(chunks[-1].split("data: ", 1)[1])["response"]["id"] == "resp_keyed_token_expired_ok"
+    if mode == "http_401_post_refresh":
+        assert stream_account_ids == [account_a.id, account_a.id, account_b.id]
+    else:
+        assert stream_account_ids == [account_a.id, account_b.id]
+    if mode != "stream_event":
+        assert force_refresh_calls == [account_a.id]
+    assert effects == [
+        f"route:{account_a.id}:token_expired",
+        "settle",
+        f"health:{account_a.id}:token_expired",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_stream_with_retry_keyed_401_token_expired_recovers_via_forced_refresh(monkeypatch):
+    """A pre-refresh 401 token_expired must try forced refresh and recover on the same account."""
+    settings = _make_proxy_settings()
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    account_a = _make_account("acc_keyed_401_refresh_ok_a")
+    api_key = _make_api_key_data("key_keyed_401_refresh_ok")
+    reservation = proxy_service.ApiKeyUsageReservationData(
+        reservation_id="resv_keyed_401_refresh_ok",
+        key_id=api_key.id,
+        model="gpt-5.1",
+    )
+    stream_account_ids: list[str] = []
+    force_refresh_calls: list[str] = []
+    effects: list[str] = []
+    quarantine_permanent_failure = AsyncMock(return_value=True)
+    handle_stream_error = AsyncMock(return_value={"failure_class": "non_retryable"})
+
+    async def settle_usage(
+        settled_api_key: ApiKeyData | None,
+        settled_reservation: proxy_service.ApiKeyUsageReservationData | None,
+        stream_settlement: proxy_service._StreamSettlement,
+        *_args: object,
+        **_kwargs: object,
+    ) -> bool:
+        assert settled_api_key is api_key
+        assert settled_reservation is reservation
+        stream_settlement.usage_settlement_transferred = True
+        effects.append("settle")
+        return True
+
+    async def select_account(_deadline: float, **_kwargs: object) -> AccountSelection:
+        return AccountSelection(account=account_a, error_message=None)
+
+    async def fake_stream_once(account: Account, *_args: object, **_kwargs: object):
+        stream_account_ids.append(account.id)
+        if len(stream_account_ids) == 1:
+            raise proxy_module.ProxyResponseError(401, openai_error("token_expired", "expired access token"))
+        yield 'data: {"type":"response.completed","response":{"id":"resp_keyed_401_refresh_ok"}}\n\n'
+
+    async def ensure_fresh(account: Account, *, force: bool = False, **_kwargs: object) -> Account:
+        if force:
+            force_refresh_calls.append(account.id)
+        return account
+
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(proxy_service, "_STREAM_MAX_ACCOUNT_ATTEMPTS", 2)
+    monkeypatch.setattr(
+        "app.modules.proxy._service.streaming.retry.quarantine_permanent_failure",
+        quarantine_permanent_failure,
+    )
+    monkeypatch.setattr(service, "_handle_stream_error", handle_stream_error)
+    monkeypatch.setattr(service, "_settle_stream_api_key_usage", settle_usage)
+    monkeypatch.setattr(service, "_ensure_fresh_with_budget", ensure_fresh)
+    monkeypatch.setattr(service, "_select_account_with_budget_compatible", select_account)
+    monkeypatch.setattr(service, "_stream_once", fake_stream_once)
+
+    payload = ResponsesRequest.model_validate(
+        {
+            "model": "gpt-5.6-sol",
+            "instructions": "hi",
+            "input": [
+                {"type": "message", "role": "user", "content": "first question"},
+                {"type": "reasoning", "id": "rs_refresh_ok", "encrypted_content": "opaque-state", "summary": []},
+                {
+                    "type": "message",
+                    "id": "msg_refresh_ok",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "prior answer"}],
+                },
+                {"type": "message", "role": "user", "content": "continue"},
+            ],
+            "stream": True,
+            "prompt_cache_key": "keyed-401-refresh-ok",
+        }
+    )
+
+    chunks = [
+        chunk
+        async for chunk in service._stream_with_retry(
+            payload,
+            {"session_id": "sid-keyed-401-refresh-ok"},
+            codex_session_affinity=False,
+            propagate_http_errors=False,
+            openai_cache_affinity=False,
+            api_key=api_key,
+            api_key_reservation=reservation,
+            suppress_text_done_events=False,
+            request_transport="http",
+            upstream_stream_transport_override="http",
+        )
+    ]
+
+    assert json.loads(chunks[-1].split("data: ", 1)[1])["response"]["id"] == "resp_keyed_401_refresh_ok"
+    assert stream_account_ids == [account_a.id, account_a.id]
+    assert force_refresh_calls == [account_a.id]
+    assert effects == ["settle"]
+    quarantine_permanent_failure.assert_not_awaited()
+    handle_stream_error.assert_not_awaited()
+
+
+@pytest.mark.asyncio
 async def test_stream_with_retry_token_revoked_without_replacement_preserves_auth_error(monkeypatch):
     settings = _make_proxy_settings()
     service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
@@ -30265,6 +30512,327 @@ async def test_connect_proxy_websocket_pinned_forced_refresh_transient_error_sta
     websocket_send.assert_awaited()
     # Transient claim contention must never be recorded as a permanent failure.
     assert permanent_failures == []
+
+
+@pytest.mark.asyncio
+async def test_connect_proxy_websocket_movable_post_401_permanent_refresh_exhaustion_emits_401(monkeypatch):
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    only_account = _make_account("acc_ws_perm_exhaust_only")
+    selected_accounts: list[str] = []
+    released_lease_account_ids: list[str | None] = []
+    permanent_failures: list[tuple[str, str]] = []
+
+    async def fake_select_connect_account(self, deadline, *, request_state, exclude_account_ids, **_rest):
+        del self, deadline, _rest
+        if only_account.id in exclude_account_ids:
+            return None
+        selected_accounts.append(only_account.id)
+        request_state.websocket_stream_lease = SimpleNamespace(account_id=only_account.id)
+        return only_account
+
+    async def fake_ensure_fresh(account, *, force=False, timeout_seconds=None):
+        del timeout_seconds
+        if force:
+            raise proxy_service.RefreshError("refresh_token_invalidated", "Refresh token was revoked", True)
+        return account
+
+    async def fake_open_upstream(account, headers, *, timeout_seconds, request_state=None):
+        del account, headers, timeout_seconds, request_state
+        raise proxy_module.ProxyResponseError(401, openai_error("token_expired", "access token expired"))
+
+    async def spy_release_account_lease(lease):
+        released_lease_account_ids.append(getattr(lease, "account_id", None) if lease is not None else None)
+
+    async def fake_mark_permanent_failure(account, error_code):
+        permanent_failures.append((account.id, error_code))
+
+    monkeypatch.setattr(proxy_service.ProxyService, "_select_websocket_connect_account", fake_select_connect_account)
+    monkeypatch.setattr(service, "_ensure_fresh_with_budget", fake_ensure_fresh)
+    monkeypatch.setattr(service, "_open_upstream_websocket_with_budget", fake_open_upstream)
+    monkeypatch.setattr(service._load_balancer, "release_account_lease", spy_release_account_lease)
+    monkeypatch.setattr(service._load_balancer, "mark_permanent_failure", fake_mark_permanent_failure)
+
+    request_state = proxy_service._WebSocketRequestState(
+        request_id="ws_req_perm_exhaust",
+        model="gpt-5.4",
+        service_tier=None,
+        reasoning_effort=None,
+        api_key_reservation=None,
+        started_at=0.0,
+    )
+    websocket_send = AsyncMock()
+    websocket = cast(WebSocket, SimpleNamespace(send_text=websocket_send))
+
+    selected_account, selected_upstream = await service._connect_proxy_websocket(
+        {},
+        sticky_key=None,
+        sticky_kind=None,
+        prefer_earlier_reset=False,
+        routing_strategy="usage_weighted",
+        model="gpt-5.4",
+        request_state=request_state,
+        api_key=None,
+        client_send_lock=anyio.Lock(),
+        websocket=websocket,
+    )
+
+    assert selected_account is None
+    assert selected_upstream is None
+    assert selected_accounts == [only_account.id]
+    assert only_account.id in released_lease_account_ids
+    assert permanent_failures == [(only_account.id, "token_expired")]
+    websocket_send.assert_awaited_once()
+    assert websocket_send.await_args is not None
+    sent_payload = json.loads(websocket_send.await_args.args[0])
+    assert sent_payload["status"] == 401
+    assert sent_payload["error"]["code"] == "invalid_api_key"
+    assert sent_payload["error"]["message"] == "Refresh token was revoked"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("refresh_error", "expected_permanent_failures"),
+    [
+        (
+            proxy_service.RefreshError("refresh_token_invalidated", "Refresh token was revoked", True),
+            [("acc_ws_replay_create_lease_a", "refresh_token_invalidated")],
+        ),
+        (
+            proxy_service.RefreshError(
+                "refresh_claim_timeout",
+                "refresh claim held by another replica",
+                False,
+                transport_error=True,
+            ),
+            [],
+        ),
+    ],
+)
+async def test_connect_proxy_websocket_movable_forced_refresh_failover_releases_old_create_lease(
+    monkeypatch,
+    refresh_error: proxy_service.RefreshError,
+    expected_permanent_failures: list[tuple[str, str]],
+):
+    """Forced-refresh failover releases A's account create lease while preserving gate and admission."""
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    first_account = _make_account("acc_ws_replay_create_lease_a")
+    second_account = _make_account("acc_ws_replay_create_lease_b")
+    upstream = SimpleNamespace()
+    selected_accounts: list[str] = []
+    opened_accounts: list[str] = []
+    permanent_failures: list[tuple[str, str]] = []
+    first_create_pressure_on_retry_select: list[tuple[int, int, float]] = []
+    first_create_lease_on_retry_select: list[object | None] = []
+
+    create_lease_a = await service._acquire_account_response_create_lease_or_overload(
+        account_id=first_account.id,
+        request_id="ws_req_replay_create_lease",
+        surface="websocket",
+        concurrency_caps=proxy_service.effective_account_concurrency_caps(),
+    )
+    assert await service._load_balancer.account_pressure_snapshot(first_account.id) == (1, 0, 0.0)
+
+    async def fake_select_connect_account(self, deadline, *, request_state, exclude_account_ids, **_rest):
+        del self, deadline, _rest
+        if first_account.id in exclude_account_ids:
+            first_create_pressure_on_retry_select.append(
+                await service._load_balancer.account_pressure_snapshot(first_account.id)
+            )
+            first_create_lease_on_retry_select.append(request_state.account_response_create_lease)
+        for candidate in (first_account, second_account):
+            if candidate.id in exclude_account_ids:
+                continue
+            selected_accounts.append(candidate.id)
+            request_state.websocket_stream_lease = await service._load_balancer.acquire_account_lease(
+                candidate.id,
+                kind="stream",
+                concurrency_caps=proxy_service.effective_account_concurrency_caps(),
+            )
+            return candidate
+        return None
+
+    async def fake_ensure_fresh(account, *, force=False, timeout_seconds=None):
+        del timeout_seconds
+        if account.id == first_account.id and force:
+            raise refresh_error
+        return account
+
+    async def fake_open_upstream(account, headers, *, timeout_seconds, request_state=None):
+        del headers, timeout_seconds, request_state
+        opened_accounts.append(account.id)
+        return upstream
+
+    async def fake_mark_permanent_failure(account, error_code):
+        permanent_failures.append((account.id, error_code))
+
+    monkeypatch.setattr(proxy_service.ProxyService, "_select_websocket_connect_account", fake_select_connect_account)
+    monkeypatch.setattr(service, "_ensure_fresh_with_budget", fake_ensure_fresh)
+    monkeypatch.setattr(service, "_open_upstream_websocket_with_budget", fake_open_upstream)
+    monkeypatch.setattr(service._load_balancer, "mark_permanent_failure", fake_mark_permanent_failure)
+
+    admission_gate = asyncio.Semaphore(1)
+    await admission_gate.acquire()
+    admission = AdmissionLease(admission_gate, stage="response_create", request_id="ws_req_replay_create_lease")
+    response_create_gate = asyncio.Semaphore(1)
+    await response_create_gate.acquire()
+
+    request_state = proxy_service._WebSocketRequestState(
+        request_id="ws_req_replay_create_lease",
+        model="gpt-5.4",
+        service_tier=None,
+        reasoning_effort=None,
+        api_key_reservation=None,
+        started_at=0.0,
+        force_refresh_account_id=first_account.id,
+        preferred_account_id=first_account.id,
+        response_create_admission=admission,
+        response_create_gate=response_create_gate,
+        response_create_gate_acquired=True,
+        account_response_create_lease=create_lease_a,
+        account_response_create_release=service._load_balancer.release_account_lease,
+    )
+
+    websocket_send = AsyncMock()
+    websocket = cast(WebSocket, SimpleNamespace(send_text=websocket_send))
+    selected_account, selected_upstream = await service._connect_proxy_websocket(
+        {},
+        sticky_key=None,
+        sticky_kind=None,
+        prefer_earlier_reset=False,
+        routing_strategy="usage_weighted",
+        model="gpt-5.4",
+        request_state=request_state,
+        api_key=None,
+        client_send_lock=anyio.Lock(),
+        websocket=websocket,
+    )
+
+    assert selected_account == second_account
+    assert selected_upstream is upstream
+    assert selected_accounts == [first_account.id, second_account.id]
+    assert first_create_pressure_on_retry_select == [(0, 0, 0.0)]
+    assert first_create_lease_on_retry_select == [None]
+    assert opened_accounts == [second_account.id]
+    assert permanent_failures == expected_permanent_failures
+    assert request_state.account_response_create_lease is None
+    assert request_state.account_response_create_release is None
+    assert await service._load_balancer.account_pressure_snapshot(first_account.id) == (0, 0, 0.0)
+    # Global create gate and work admission stay attached to the request state.
+    assert request_state.response_create_admission is admission
+    assert request_state.response_create_gate is response_create_gate
+    assert request_state.response_create_gate_acquired is True
+    assert response_create_gate.locked() is True
+    assert admission_gate.locked() is True
+    if refresh_error.is_permanent:
+        assert request_state.force_refresh_account_id is None
+        assert request_state.preferred_account_id is None
+    admission.release()
+    response_create_gate.release()
+    websocket_send.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_connect_proxy_websocket_failover_cancellation_while_releasing_create_lease_preserves_cleanup(
+    monkeypatch,
+):
+    """Cancellation while releasing A's create lease keeps request_state ownership so outer cleanup releases it."""
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    first_account = _make_account("acc_ws_cancel_create_lease_a")
+    create_lease_a = await service._acquire_account_response_create_lease_or_overload(
+        account_id=first_account.id,
+        request_id="ws_req_cancel_create_lease",
+        surface="websocket",
+        concurrency_caps=proxy_service.effective_account_concurrency_caps(),
+    )
+    assert create_lease_a is not None
+    assert await service._load_balancer.account_pressure_snapshot(first_account.id) == (1, 0, 0.0)
+
+    async def fake_select_connect_account(self, deadline, *, request_state, **_rest):
+        del self, deadline, _rest
+        request_state.websocket_stream_lease = await service._load_balancer.acquire_account_lease(
+            first_account.id,
+            kind="stream",
+            concurrency_caps=proxy_service.effective_account_concurrency_caps(),
+        )
+        return first_account
+
+    async def fake_ensure_fresh(account, *, force=False, timeout_seconds=None):
+        del timeout_seconds
+        if account.id == first_account.id and force:
+            raise proxy_service.RefreshError("refresh_token_invalidated", "Refresh token was revoked", True)
+        return account
+
+    original_release = service._load_balancer.release_account_lease
+    release_started = asyncio.Event()
+    allow_release = asyncio.Event()
+
+    async def blocking_release_account_lease(lease):
+        if lease is create_lease_a and not allow_release.is_set():
+            release_started.set()
+            await allow_release.wait()
+        await original_release(lease)
+
+    monkeypatch.setattr(proxy_service.ProxyService, "_select_websocket_connect_account", fake_select_connect_account)
+    monkeypatch.setattr(service, "_ensure_fresh_with_budget", fake_ensure_fresh)
+    monkeypatch.setattr(service._load_balancer, "mark_permanent_failure", AsyncMock())
+    monkeypatch.setattr(service._load_balancer, "release_account_lease", blocking_release_account_lease)
+
+    admission_gate = asyncio.Semaphore(1)
+    await admission_gate.acquire()
+    admission = AdmissionLease(admission_gate, stage="response_create", request_id="ws_req_cancel_create_lease")
+    response_create_gate = asyncio.Semaphore(1)
+    await response_create_gate.acquire()
+
+    request_state = proxy_service._WebSocketRequestState(
+        request_id="ws_req_cancel_create_lease",
+        model="gpt-5.4",
+        service_tier=None,
+        reasoning_effort=None,
+        api_key_reservation=None,
+        started_at=0.0,
+        force_refresh_account_id=first_account.id,
+        preferred_account_id=first_account.id,
+        response_create_admission=admission,
+        response_create_gate=response_create_gate,
+        response_create_gate_acquired=True,
+        account_response_create_lease=create_lease_a,
+        account_response_create_release=service._load_balancer.release_account_lease,
+    )
+
+    websocket = cast(WebSocket, SimpleNamespace(send_text=AsyncMock()))
+    task = asyncio.create_task(
+        service._connect_proxy_websocket(
+            {},
+            sticky_key=None,
+            sticky_kind=None,
+            prefer_earlier_reset=False,
+            routing_strategy="usage_weighted",
+            model="gpt-5.4",
+            request_state=request_state,
+            api_key=None,
+            client_send_lock=anyio.Lock(),
+            websocket=websocket,
+        )
+    )
+    await asyncio.wait_for(release_started.wait(), timeout=1.0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert request_state.account_response_create_lease is create_lease_a
+    assert request_state.account_response_create_release is not None
+    assert await service._load_balancer.account_pressure_snapshot(first_account.id) == (1, 0, 0.0)
+
+    allow_release.set()
+    await websocket_mixin._release_websocket_response_create_ownership_for_cleanup(
+        request_state,
+        response_create_gate,
+    )
+    assert request_state.account_response_create_lease is None
+    assert request_state.account_response_create_release is None
+    assert await service._load_balancer.account_pressure_snapshot(first_account.id) == (0, 0, 0.0)
+    assert response_create_gate.locked() is False
+    assert admission_gate.locked() is False
 
 
 @pytest.mark.asyncio
@@ -63943,6 +64511,247 @@ async def test_compact_responses_native_dispatch_timeout_surfaces_account_neutra
     assert await service.drain_persistence_tasks(timeout_seconds=1)
     assert request_logs.calls[0]["error_code"] == "proxy_network_unavailable"
     assert request_logs.calls[0]["account_id"] == account_one.id
+
+
+@pytest.mark.asyncio
+async def test_compact_api_key_quarantines_before_failover_and_upgrades_stale_snapshot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.unit.test_proxy_load_balancer_refresh import (
+        StubAccountsRepository,
+        StubAdditionalUsageRepository,
+        StubStickySessionsRepository,
+        StubUsageRepository,
+    )
+
+    settings = _make_proxy_settings()
+    request_logs = _RequestLogsRecorder()
+    encryptor = TokenEncryptor()
+    rt_v1 = encryptor.encrypt("compact-rt-v1")
+    at_v1 = encryptor.encrypt("compact-at-v1")
+
+    db_account_a = _make_account("acc_compact_quarantine_a")
+    db_account_a.status = AccountStatus.REAUTH_REQUIRED
+    db_account_a.deactivation_reason = "Refresh token invalidated - re-login required"
+    db_account_a.refresh_token_encrypted = rt_v1
+    db_account_a.access_token_encrypted = at_v1
+
+    stale_account_a = _make_account("acc_compact_quarantine_a")
+    stale_account_a.status = AccountStatus.ACTIVE
+    stale_account_a.deactivation_reason = None
+    stale_account_a.refresh_token_encrypted = rt_v1
+    stale_account_a.access_token_encrypted = at_v1
+
+    account_b = _make_account("acc_compact_quarantine_b")
+    accounts_repo = StubAccountsRepository([db_account_a, account_b])
+
+    @asynccontextmanager
+    async def repo_factory() -> AsyncGenerator[ProxyRepositories]:
+        capability_lineage = AsyncMock(spec=CapabilityLineageRepository)
+        capability_lineage.is_required.return_value = False
+        yield ProxyRepositories(
+            accounts=accounts_repo,
+            usage=cast(UsageRepository, StubUsageRepository(primary={}, secondary={})),
+            request_logs=cast(RequestLogsRepository, request_logs),
+            sticky_sessions=cast(StickySessionsRepository, StubStickySessionsRepository()),
+            api_keys=cast(ApiKeysRepository, AsyncMock()),
+            additional_usage=cast(AdditionalUsageRepository, StubAdditionalUsageRepository()),
+            capability_lineage=capability_lineage,
+        )
+
+    service = proxy_service.ProxyService(repo_factory)
+    api_key = _make_api_key_data("key_compact_quarantine")
+    reservation = proxy_service.ApiKeyUsageReservationData(
+        reservation_id="resv_compact_quarantine",
+        key_id=api_key.id,
+        model="gpt-5.1",
+    )
+
+    timeline: list[str] = []
+    seen_excluded_account_ids: list[set[str]] = []
+    orig_quarantine = proxy_compact_service.quarantine_permanent_failure
+    orig_mark_perm = service._load_balancer.mark_permanent_failure
+
+    async def tracked_quarantine(load_balancer: Any, account: Account, code: str) -> bool:
+        result = await orig_quarantine(load_balancer, account, code)
+        timeline.append(f"quarantine:{account.id}:{code}:{result}")
+        return result
+
+    async def tracked_mark_perm(account: Account, code: str) -> bool:
+        result = await orig_mark_perm(account, code)
+        timeline.append(f"mark:{account.id}:{code}:{result}")
+        return result
+
+    async def settle_compact_api_key_usage(**_kwargs: object) -> None:
+        timeline.append("settle")
+
+    async def ensure_fresh(target: Account, **kwargs: object) -> Account:
+        if target.id == stale_account_a.id and kwargs.get("force"):
+            raise RefreshError("refresh_token_invalidated", "Refresh token was revoked", True)
+        return target
+
+    async def fake_compact(payload: object, headers: object, access_token: object, account_id: str | None) -> Any:
+        del payload, headers, access_token
+        if account_id == stale_account_a.chatgpt_account_id:
+            timeline.append("upstream_a_401")
+            raise proxy_module.ProxyResponseError(
+                401,
+                openai_error("token_expired", "access token expired"),
+                failure_phase="status",
+            )
+        # While replacement compact runs on B (before settlement!), A must already be
+        # locally quarantined AND upgraded in DB so concurrent requests cannot pick A.
+        assert account_cache_module.is_account_routing_unavailable(stale_account_a.id) is True
+        assert db_account_a.deactivation_reason == "Authentication token expired - re-login required"
+        concurrent_pick = await load_balancer_module.LoadBalancer(repo_factory).select_account()
+        assert concurrent_pick.account is not None
+        assert concurrent_pick.account.id == account_b.id
+        timeline.append("upstream_b_ok")
+        return CompactResponsePayload.model_validate({"object": "response.compaction", "output": []})
+
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(proxy_compact_service, "quarantine_permanent_failure", tracked_quarantine)
+    monkeypatch.setattr(service._load_balancer, "mark_permanent_failure", tracked_mark_perm)
+    monkeypatch.setattr(service, "_ensure_fresh_with_budget", AsyncMock(side_effect=ensure_fresh))
+    monkeypatch.setattr(service, "_settle_compact_api_key_usage", AsyncMock(side_effect=settle_compact_api_key_usage))
+    monkeypatch.setattr(proxy_service, "core_compact_responses", fake_compact)
+    _install_two_account_selection(monkeypatch, service, stale_account_a, account_b, seen_excluded_account_ids)
+
+    payload = ResponsesCompactRequest.model_validate({"model": "gpt-5.1", "instructions": "hi", "input": []})
+    try:
+        result = await service.compact_responses(
+            payload,
+            {"session_id": "sid-compact-quarantine"},
+            api_key=api_key,
+            api_key_reservation=reservation,
+        )
+        assert result.object == "response.compaction"
+        assert timeline == [
+            "upstream_a_401",
+            f"quarantine:{stale_account_a.id}:token_expired:True",
+            "upstream_b_ok",
+            "settle",
+            f"mark:{stale_account_a.id}:token_expired:True",
+        ]
+        assert db_account_a.status == AccountStatus.REAUTH_REQUIRED
+        assert db_account_a.deactivation_reason == "Authentication token expired - re-login required"
+        assert account_cache_module.is_account_routing_unavailable(stale_account_a.id) is True
+    finally:
+        account_cache_module.clear_account_routing_unavailable(stale_account_a.id)
+
+
+@pytest.mark.asyncio
+async def test_stream_with_retry_effective_code_upgrades_stale_snapshot_only_for_matching_generation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from tests.unit.test_proxy_load_balancer_refresh import (
+        StubAccountsRepository,
+        StubAdditionalUsageRepository,
+        StubStickySessionsRepository,
+        StubUsageRepository,
+    )
+
+    settings = _make_proxy_settings()
+    encryptor = TokenEncryptor()
+    rt_v1 = encryptor.encrypt("stream-rt-v1")
+    at_v1 = encryptor.encrypt("stream-at-v1")
+
+    for rotate_credentials in (False, True):
+        request_logs = _RequestLogsRecorder()
+        acc_id = f"acc_stream_stale_{'neg' if rotate_credentials else 'pos'}"
+        db_account_a = _make_account(acc_id)
+        db_account_a.status = AccountStatus.ACTIVE if rotate_credentials else AccountStatus.REAUTH_REQUIRED
+        db_account_a.deactivation_reason = (
+            None if rotate_credentials else "Refresh token invalidated - re-login required"
+        )
+        db_account_a.refresh_token_encrypted = encryptor.encrypt("stream-rt-v2") if rotate_credentials else rt_v1
+        db_account_a.access_token_encrypted = encryptor.encrypt("stream-at-v2") if rotate_credentials else at_v1
+
+        stale_account_a = _make_account(acc_id)
+        stale_account_a.status = AccountStatus.ACTIVE
+        stale_account_a.deactivation_reason = None
+        stale_account_a.refresh_token_encrypted = rt_v1
+        stale_account_a.access_token_encrypted = at_v1
+
+        account_b = _make_account(f"{acc_id}_b")
+        accounts_repo = StubAccountsRepository([db_account_a, account_b])
+
+        @asynccontextmanager
+        async def repo_factory() -> AsyncGenerator[ProxyRepositories]:
+            capability_lineage = AsyncMock(spec=CapabilityLineageRepository)
+            capability_lineage.is_required.return_value = False
+            yield ProxyRepositories(
+                accounts=accounts_repo,
+                usage=cast(UsageRepository, StubUsageRepository(primary={}, secondary={})),
+                request_logs=cast(RequestLogsRepository, request_logs),
+                sticky_sessions=cast(StickySessionsRepository, StubStickySessionsRepository()),
+                api_keys=cast(ApiKeysRepository, AsyncMock()),
+                additional_usage=cast(AdditionalUsageRepository, StubAdditionalUsageRepository()),
+                capability_lineage=capability_lineage,
+            )
+
+        service = proxy_service.ProxyService(repo_factory)
+
+        async def select_account(_deadline: float, **kwargs: object) -> AccountSelection:
+            excluded = cast(set[str], kwargs["exclude_account_ids"])
+            return AccountSelection(
+                account=account_b if stale_account_a.id in excluded else stale_account_a,
+                error_message=None,
+            )
+
+        async def ensure_fresh(target: Account, *, force: bool = False, **_kwargs: object) -> Account:
+            if target.id == stale_account_a.id and force:
+                raise RefreshError("refresh_token_invalidated", "Refresh token was revoked", True)
+            return target
+
+        async def fake_stream_once(account: Account, *_args: object, **_kwargs: object):
+            if account.id == stale_account_a.id:
+                raise proxy_module.ProxyResponseError(401, openai_error("token_expired", "expired access token"))
+            yield 'data: {"type":"response.completed","response":{"id":"resp_stream_stale_ok"}}\n\n'
+
+        monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
+        monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+        monkeypatch.setattr(proxy_service, "_STREAM_MAX_ACCOUNT_ATTEMPTS", 2)
+        monkeypatch.setattr(service, "_ensure_fresh_with_budget", ensure_fresh)
+        monkeypatch.setattr(service, "_select_account_with_budget_compatible", select_account)
+        monkeypatch.setattr(service, "_stream_once", fake_stream_once)
+
+        payload = ResponsesRequest.model_validate(
+            {
+                "model": "gpt-5.6-sol",
+                "instructions": "hi",
+                "input": [{"type": "message", "role": "user", "content": "hi"}],
+                "stream": True,
+            }
+        )
+        try:
+            chunks = [
+                chunk
+                async for chunk in service._stream_with_retry(
+                    payload,
+                    {"session_id": f"sid-stream-stale-{rotate_credentials}"},
+                    codex_session_affinity=False,
+                    propagate_http_errors=False,
+                    openai_cache_affinity=False,
+                    api_key=None,
+                    api_key_reservation=None,
+                    suppress_text_done_events=False,
+                    request_transport="http",
+                    upstream_stream_transport_override="http",
+                )
+            ]
+            assert json.loads(chunks[-1].split("data: ", 1)[1])["response"]["id"] == "resp_stream_stale_ok"
+            if rotate_credentials:
+                assert db_account_a.status == AccountStatus.ACTIVE
+                assert db_account_a.deactivation_reason is None
+                assert account_cache_module.is_account_routing_unavailable(acc_id) is False
+            else:
+                assert db_account_a.status == AccountStatus.REAUTH_REQUIRED
+                assert db_account_a.deactivation_reason == "Authentication token expired - re-login required"
+                assert account_cache_module.is_account_routing_unavailable(acc_id) is True
+        finally:
+            account_cache_module.clear_account_routing_unavailable(acc_id)
 
 
 @pytest.mark.asyncio

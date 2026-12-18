@@ -1428,9 +1428,13 @@ class ProxyService(
         request_state: "_WebSocketRequestState",
     ) -> None:
         lease = request_state.account_response_create_lease
-        request_state.account_response_create_lease = None
-        request_state.account_response_create_release = None
+        if lease is None:
+            request_state.account_response_create_release = None
+            return
         await self._load_balancer.release_account_lease(lease)
+        if request_state.account_response_create_lease is lease:
+            request_state.account_response_create_lease = None
+            request_state.account_response_create_release = None
 
     async def _select_account_with_budget_compatible(self, deadline: float, **kwargs: object) -> AccountSelection:
         affinity_policy = kwargs.pop("affinity_policy", None)

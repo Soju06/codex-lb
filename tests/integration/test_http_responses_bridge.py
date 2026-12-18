@@ -5827,7 +5827,7 @@ async def test_v1_responses_http_bridge_lagging_durable_lookup_does_not_roll_bac
     assert next(e["response"]["id"] for e in turn3_events if e["type"] == "response.completed") == "resp_lag_live_3"
     turn3_frame = json.loads(fake_upstream.sent_text[2])
     assert turn3_frame["previous_response_id"] == "resp_lag_live_2"
-    assert len(turn3_frame["input"]) == 2
+    assert turn3_frame["input"] == [{"role": "user", "content": [{"type": "input_text", "text": "t3"}]}]
 
 
 @pytest.mark.asyncio
@@ -10718,10 +10718,18 @@ async def test_v1_responses_http_bridge_resumes_a_thread_whose_owner_was_retired
     assert first.status_code == 200
 
     service = get_proxy_service_for_app(app_instance)
-    # Drop the in-process session so the resume has to go through the durable
-    # row, which is where the weld lives.
+    # Close the in-process session without releasing the durable owner so the
+    # resume has to go through the durable row and no background reader or
+    # cleanup write can refresh last_seen_at after we age it below.
     async with service._http_bridge_lock:
+        live_sessions = list(service._http_bridge_sessions.values())
         service._http_bridge_sessions.clear()
+        service._http_bridge_turn_state_index.clear()
+        service._http_bridge_previous_response_index.clear()
+    for live_session in live_sessions:
+        await service._close_http_bridge_session(live_session, release_durable_session=False)
+    await service._drain_http_bridge_background_cleanup_tasks(reason="test_retired_owner_drop")
+    assert await service.drain_persistence_tasks(timeout_seconds=_TEST_SYNC_TIMEOUT_SECONDS)
 
     # The durable row is persisted off the request path, so wait for it rather
     # than assuming it landed before the response returned.

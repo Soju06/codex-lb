@@ -1,7 +1,9 @@
 import { Flame, Shield, ShieldCheck } from "lucide-react";
+import { useId } from "react";
 import { useTranslation } from "react-i18next";
 
 import { Badge } from "@/components/ui/badge";
+import { AccountSubscriptionInfo } from "./account-subscription-info";
 import { cn } from "@/lib/utils";
 import { isEmailLabel } from "@/components/blur-email";
 import { usePrivacyStore } from "@/hooks/use-privacy";
@@ -39,6 +41,7 @@ export function AccountListItem({
   onSelect,
 }: AccountListItemProps) {
   const { t } = useTranslation();
+  const warmupDescriptionId = useId();
   const blurred = usePrivacyStore((s) => s.blurred);
   const quotaDisplay = useAccountQuotaDisplayStore((s) => s.quotaDisplay);
   const dateDisplayFormat = useDateDisplayFormatStore((s) => s.dateDisplayFormat);
@@ -90,17 +93,21 @@ export function AccountListItem({
   const statusEligibilityHint = status === "active" ? t("accounts.listItem.statusActiveHint") : undefined;
 
   return (
+    <div className={cn(
+      "relative min-w-0 rounded-lg transition-colors",
+      selected ? "bg-primary/8 ring-1 ring-primary/25" : "hover:bg-muted/50",
+    )} onClick={(event) => {
+      if (!(event.target as HTMLElement).closest("button, a")) onSelect(account.accountId);
+    }}>
     <button
       type="button"
       // Native title on the focusable row doubles as the accessible
       // description, so keyboard and screen-reader users get the
       // status-vs-eligibility hint without hovering the badge.
       title={statusEligibilityHint}
+      aria-describedby={warmupDescriptionId}
       onClick={() => onSelect(account.accountId)}
-      className={cn(
-        "relative min-w-0 w-full rounded-lg px-3 py-2.5 text-left transition-colors",
-        selected ? "bg-primary/8 ring-1 ring-primary/25" : "hover:bg-muted/50",
-      )}
+      className="relative min-w-0 w-full rounded-lg px-2.5 pt-1.5 pb-0.5 text-left"
     >
       {showResetCreditBadge && availableResetCredits > 0 ? (
         <span className="absolute -top-1 -right-1 grid h-5 min-w-[1.25rem] place-items-center rounded-full bg-primary px-1 text-[10px] font-medium text-primary-foreground">
@@ -109,14 +116,14 @@ export function AccountListItem({
       ) : null}
       <div className="flex items-start gap-2.5">
         <div className="min-w-0 flex-1">
-          <p className="truncate text-sm font-medium">
+          <p className="truncate text-xs leading-tight font-medium">
             {titleIsEmail && blurred ? (
               <span className="privacy-blur">{title}</span>
             ) : (
               title
             )}
           </p>
-          <p className="truncate text-xs text-muted-foreground" title={showAccountId ? t("accounts.detail.accountIdTitle", { accountId: account.accountId }) : undefined}>
+          <p className="truncate text-[10px] leading-tight text-muted-foreground" title={showAccountId ? t("accounts.detail.accountIdTitle", { accountId: account.accountId }) : undefined}>
             {emailSubtitle ? <><span className={blurred ? "privacy-blur" : undefined}>{emailSubtitle}</span> | {slotSubtitle}{idSuffix}</> : <>{slotSubtitle}{idSuffix}</>}
           </p>
         </div>
@@ -135,7 +142,7 @@ export function AccountListItem({
       </div>
       <div
         className={cn(
-          "mt-2 grid gap-2",
+          "mt-1 grid gap-1.5",
           visibleQuotaRows > 1 ? "grid-cols-1 sm:grid-cols-2" : "grid-cols-1",
         )}
       >
@@ -161,11 +168,15 @@ export function AccountListItem({
           />
         ) : null}
       </div>
-      <div className="mt-2 flex min-w-0 items-center justify-between gap-2 text-[10px] text-muted-foreground">
-        <span className="shrink-0">{warmupLabel}</span>
-        <span className="min-w-0 truncate">{warmupMeta}</span>
-      </div>
     </button>
+      <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-0 px-2.5 pb-1 text-[10px] text-muted-foreground">
+        <AccountSubscriptionInfo compact expiresOn={account.subscriptionExpiresOn} sellerUrl={account.sellerUrl} />
+        <span id={warmupDescriptionId} className="min-w-0 truncate" title={`${warmupLabel} · ${warmupMeta}`}>
+          {warmupLabel} · {warmupMeta}
+          {statusEligibilityHint ? <span className="sr-only"> · {statusEligibilityHint}</span> : null}
+        </span>
+      </div>
+    </div>
   );
 }
 
@@ -218,8 +229,8 @@ function MiniQuotaRow({
 }) {
   const { t } = useTranslation();
   return (
-    <div className="space-y-1">
-      <div className="flex items-center justify-between text-[11px]">
+    <div className="space-y-0.5">
+      <div className="flex items-center justify-between text-[11px] leading-tight">
         <span className="text-muted-foreground">{label}</span>
         <span className="tabular-nums font-medium">
           {formatPercentNullable(percent, 1)}
@@ -230,7 +241,7 @@ function MiniQuotaRow({
         percent={percent}
         testId={`mini-quota-track-${label.toLowerCase()}`}
       />
-      <div className="text-[10px] text-muted-foreground">
+      <div className="text-[10px] leading-tight text-muted-foreground">
         {formatMiniQuotaResetLabel(resetAt ?? null, t)}
       </div>
     </div>

@@ -17,6 +17,16 @@ For low-volume, policy-compliant personal use, start with **Capacity weighted** 
 
 Change the strategy live in the dashboard under **Settings → Routing** — no restart required.
 
+## Subagent account preference
+
+**Settings → Routing → Subagent account preference** can keep a fresh Codex subagent from initially consuming the same account as its parent:
+
+- **Off** preserves normal routing (the default after upgrade).
+- **Only when parent uses previous response IDs** activates the preference only after codex-lb has positively observed that exact parent thread route through account-owned `previous_response_id` continuity. A shared process session or parent header alone is not enough.
+- **Always for fresh subagents** applies whenever the exact parent account can be resolved.
+
+This is a first-placement preference, not per-request alternation. Once the child selects an account, its exact thread remains independently sticky. If no other account satisfies the normal model, API-key, security, quota, health, and concurrency gates, selection falls back to the parent's account. Child requests carrying their own response, conversation, turn-state, file, bridge, or source ownership are never moved by this setting.
+
 ## Inspect affinity decisions
 
 Request logs record `sticky_key_source`, `sticky_kind`, and `sticky_key_hash` for Responses and compact traffic without enabling trace logs. Callers with `conversations:read` permission can read them as `stickyKeySource`, `stickyKind`, and `stickyKeyHash` through `GET /api/request-logs`. Responses without that permission hide these fields.
@@ -66,6 +76,27 @@ Each signal needs at least eight samples on at least three accounts (per model, 
 
 Limit warm-up sends **one small real request** (using the configured warm-up model and prompt) to an opted-in account when one of its quota windows is confirmed to have newly reset, verifying that the account responds. It consumes a small amount of quota. The optional staggered idle mode additionally pre-starts the 5h window of idle opted-in accounts before traffic arrives; the configured cooldown applies to these staggered idle probes, while ordinary reset-confirmed probes fire once per confirmed reset. Accounts opt in individually (`Enable warm-up` in account actions); the last attempt's result, model, and time are shown on the account list entry.
 
+## Direct model-source compaction
+
+For an external model served by an enabled Responses source, set the model's
+`rawMetadataJson` in the model-source management API to include
+`{"supports_compaction": true}` after confirming the provider implements
+`/responses/compact` for that model. Existing metadata keys can stay in the
+same JSON object.
+
+Explicit requests to `/v1/responses/compact` and
+`/backend-api/codex/responses/compact` forward to that source's compact
+endpoint using its configured credential. Native continuation and uploaded-file
+ownership still take precedence. A selected Responses source without the
+capability returns HTTP 400 `compaction_unsupported` before admission. If an
+opted-in source responds with HTTP 404 or 405, the client receives the same
+refusal and the request log records the provider's status. Other provider errors
+retain their status and applicable retry headers. The proxy does not retry on a
+subscription account. The source receives conversation history and the tool definitions
+allowed by the same model capabilities as regular Responses. Terminal
+`compaction_trigger` behavior is unchanged. Owning spec:
+[responses-api-compat](https://github.com/Soju06/codex-lb/tree/main/openspec/specs/responses-api-compat).
+
 ---
 
 *Specs: [account-routing](https://github.com/Soju06/codex-lb/tree/main/openspec/specs/account-routing) · [frontend-architecture](https://github.com/Soju06/codex-lb/tree/main/openspec/specs/frontend-architecture) · [usage-refresh-policy](https://github.com/Soju06/codex-lb/tree/main/openspec/specs/usage-refresh-policy)*
@@ -82,12 +113,37 @@ containing only a user message remains HTTP. Native Codex HTTP callers follow
 this policy too; their User-Agent alone does not indicate a WebSocket failure.
 
 Real recent upstream WS failures temporarily keep requests on HTTP (the existing
-60-second cooldown). Explicit HTTP policy, image-capable requests and oversized
-payloads also bypass the bridge. Bypassing the bridge does not force upstream
+60-second cooldown). Explicit HTTP policy also bypasses the bridge. Bounded
+inline images do not: an all-inline JPEG/PNG/WebP `input_image` within the
+decoded budget rides the bridge together with its history, preserving image
+bytes and prompt-cache identity. External `http(s)` image URLs anywhere in the
+input (at any depth, with case-insensitive schemes), unsupported inline image
+media/shapes, oversized non-inline payloads, and `image_generation` tools still
+bypass the bridge. When
+`CODEX_LB_HTTP_RESPONSES_SESSION_BRIDGE_INLINE_IMAGES_ENABLED=false` disables
+inline-image admission, current-turn images bypass the bridge while replayed
+inline `data:` images from earlier turns (before the last assistant-role message
+or model-output item: `reasoning`, `function_call`, `file_search_call`,
+`custom_tool_call`, `apply_patch_call`, `tool_search_call`, `web_search_call`,
+`mcp_call`, `local_shell_call`, `image_generation_call`, `computer_call`, or
+`code_interpreter_call`) remain bridge-eligible and are forwarded unchanged
+below the size budget. Bypassing the bridge does not force upstream
 HTTP: an `input_image` request keeps upstream HTTP only when its payload exceeds
 the WebSocket frame budget or still carries an external image URL, and otherwise
-follows the ordinary transport precedence. Source-routed Chat requests keep
-their source.
+follows the ordinary transport precedence. Oversize is not a bypass but a
+terminal failure: a shape-valid image over the decoded budget (5,000,000 bytes
+inclusive; 5,000,001 is rejected, as is an encoded segment longer than 6,666,668
+characters) fails before the send with HTTP400 `payload_too_large`
+(`param=input`). When upstream closes an active connection with 1009, the
+outcome depends on dispatch state: for a single pending, unacknowledged
+attributable dispatch, the bridge ends the request the same way (`payload_too_large`,
+HTTP400); after acknowledgement or with multiple pending requests, it ends with
+`stream_incomplete` instead. In both 1009 outcomes, automatic replay and
+account rotation are suppressed. The complete serialized frame, installation
+metadata included, is measured against 67,108,864 bytes (64 MiB). Setting
+`CODEX_LB_HTTP_RESPONSES_SESSION_BRIDGE_INLINE_IMAGES_ENABLED=false` restores
+the previous blanket image bypass. Source-routed Chat requests keep their
+source.
 
 Clients resending full history need not retain response headers to reuse a
 connection. Inferred locality uses complete initial user input and instructions,

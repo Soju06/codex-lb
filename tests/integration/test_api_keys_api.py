@@ -6,14 +6,14 @@ import contextlib
 import json
 import re
 from dataclasses import replace
-from datetime import timedelta
+from datetime import datetime, timedelta
 from types import SimpleNamespace
 from typing import cast
 
 import pytest
 from fastapi.responses import JSONResponse
 from sqlalchemy import exc as sqlalchemy_exc
-from sqlalchemy import select, update
+from sqlalchemy import select, text, update
 
 import app.core.clients.proxy as core_proxy_module
 import app.modules.api_keys.repository as api_keys_repository_module
@@ -812,6 +812,170 @@ async def test_api_key_enforces_model_and_reasoning_for_responses(async_client, 
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("later_effort", [None, "low"])
+async def test_api_key_rejects_disallowed_configuration_update_effort(async_client, monkeypatch, later_effort):
+    enable = await async_client.put(
+        "/api/settings",
+        json={
+            "stickyThreadsEnabled": False,
+            "preferEarlierResetAccounts": False,
+            "totpRequiredOnLogin": False,
+            "apiKeyAuthEnabled": True,
+        },
+    )
+    assert enable.status_code == 200
+
+    created = await async_client.post(
+        "/api/api-keys/",
+        json={"name": "allowlist-update-effort", "allowedReasoningEfforts": ["low", "medium"]},
+    )
+    assert created.status_code == 200
+    key = created.json()["key"]
+
+    await _import_account(async_client, "acc_allowlist_update", "allowlist-update@example.com")
+
+    upstream_calls: list[object] = []
+
+    async def fake_stream(*args, **kwargs):
+        upstream_calls.append(args)
+        if False:
+            yield ""
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+
+    response = await async_client.post(
+        "/backend-api/codex/responses",
+        headers={"Authorization": f"Bearer {key}"},
+        json={
+            "model": "gpt-5.1",
+            "instructions": "hi",
+            "input": [
+                {"role": "user", "content": [{"type": "input_text", "text": "start"}]},
+                {"type": "configuration_update", "reasoning": {"effort": "max"}},
+                *([{"type": "configuration_update", "reasoning": {"effort": later_effort}}] if later_effort else []),
+            ],
+            "stream": False,
+        },
+    )
+
+    assert response.status_code == 403
+    assert response.json()["error"]["code"] == "reasoning_effort_not_allowed"
+    assert upstream_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("later_effort", [None, "low"])
+async def test_api_key_rejects_configuration_update_conflicting_with_enforced_effort(
+    async_client, monkeypatch, later_effort
+):
+    enable = await async_client.put(
+        "/api/settings",
+        json={
+            "stickyThreadsEnabled": False,
+            "preferEarlierResetAccounts": False,
+            "totpRequiredOnLogin": False,
+            "apiKeyAuthEnabled": True,
+        },
+    )
+    assert enable.status_code == 200
+
+    created = await async_client.post(
+        "/api/api-keys/",
+        json={"name": "enforced-conflict-update-effort", "enforcedReasoningEffort": "low"},
+    )
+    assert created.status_code == 200
+    key = created.json()["key"]
+
+    await _import_account(async_client, "acc_enforced_conflict", "enforced-conflict@example.com")
+
+    upstream_calls: list[object] = []
+
+    async def fake_stream(*args, **kwargs):
+        upstream_calls.append(args)
+        if False:
+            yield ""
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+
+    response = await async_client.post(
+        "/backend-api/codex/responses",
+        headers={"Authorization": f"Bearer {key}"},
+        json={
+            "model": "gpt-5.1",
+            "instructions": "hi",
+            "input": [
+                {"role": "user", "content": [{"type": "input_text", "text": "start"}]},
+                {"type": "configuration_update", "reasoning": {"effort": "high"}},
+                *([{"type": "configuration_update", "reasoning": {"effort": later_effort}}] if later_effort else []),
+            ],
+            "stream": False,
+        },
+    )
+
+    assert response.status_code == 403
+    assert response.json()["error"]["code"] == "reasoning_effort_not_allowed"
+    assert upstream_calls == []
+
+
+@pytest.mark.asyncio
+async def test_api_key_allows_and_forwards_configuration_update_effort(async_client, monkeypatch):
+    enable = await async_client.put(
+        "/api/settings",
+        json={
+            "stickyThreadsEnabled": False,
+            "preferEarlierResetAccounts": False,
+            "totpRequiredOnLogin": False,
+            "apiKeyAuthEnabled": True,
+        },
+    )
+    assert enable.status_code == 200
+
+    created = await async_client.post(
+        "/api/api-keys/",
+        json={"name": "allowlist-forward-update-effort", "allowedReasoningEfforts": ["low", "high"]},
+    )
+    assert created.status_code == 200
+    key = created.json()["key"]
+
+    await _import_account(async_client, "acc_allowlist_forward_update", "allowlist-forward-update@example.com")
+
+    seen: dict[str, object] = {}
+
+    async def fake_stream(payload, headers, access_token, account_id, base_url=None, raise_for_status=False, **_kw):
+        seen["input"] = payload.input
+        yield 'data: {"type":"response.completed","response":{"id":"resp_forward_update"}}\n\n'
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+
+    request_input = [
+        {"role": "user", "content": [{"type": "input_text", "text": "start"}]},
+        {"type": "configuration_update", "reasoning": {"effort": "high"}},
+    ]
+    async with async_client.stream(
+        "POST",
+        "/backend-api/codex/responses",
+        headers={"Authorization": f"Bearer {key}"},
+        json={
+            "model": "gpt-5.1",
+            "instructions": "hi",
+            "input": request_input,
+            "reasoning": {"effort": "low"},
+            "stream": True,
+        },
+    ) as response:
+        assert response.status_code == 200
+        _ = [line async for line in response.aiter_lines() if line]
+
+    assert seen["input"] == request_input
+
+    async with SessionLocal() as session:
+        result = await session.execute(select(RequestLog).order_by(RequestLog.requested_at.desc()))
+        latest_log = result.scalars().first()
+    assert latest_log is not None
+    assert latest_log.reasoning_effort == "high"
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("enforced_service_tier", "expected_service_tier"),
     [("fast", "priority"), ("ULTRAFAST", "ultrafast")],
@@ -1571,6 +1735,78 @@ async def test_backend_codex_responses_filters_unsupported_model_source_tools(as
     assert any("resp_source_tools" in line for line in lines)
 
 
+@pytest.mark.parametrize(
+    "path",
+    ["/backend-api/codex/responses", "/backend-api/codex/responses/", "/v1/responses", "/v1/responses/"],
+)
+@pytest.mark.asyncio
+async def test_responses_preserves_collaboration_namespace_for_multi_agent_source(async_client, monkeypatch, path):
+    """The collaboration namespace survives Responses forwarding for multi-agent sources."""
+    model = "external-multi-agent-responses"
+
+    await _create_model_source(
+        async_client,
+        name="multi-agent-responses",
+        model=model,
+        supports_responses=True,
+        raw_metadata_json='{"tool_mode":"code_mode_only","multi_agent_version":"v2"}',
+    )
+
+    observed: dict[str, object] = {}
+
+    async def fake_stream(source, payload, **_kwargs):
+        observed["payload"] = dict(payload)
+
+        usage_holder = SourceUsageHolder()
+
+        async def body():
+            usage_holder.usage = SourceUsage(input_tokens=2, output_tokens=1, cached_input_tokens=0)
+            yield (
+                b'data: {"type":"response.completed","response":{"id":"resp_multi_agent",'
+                b'"usage":{"input_tokens":2,"output_tokens":1,"total_tokens":3}}}\n\n'
+            )
+
+        return SourceResponsesStream(body=body(), usage_holder=usage_holder, upstream_status_code=200)
+
+    monkeypatch.setattr(proxy_api, "stream_source_responses", fake_stream)
+
+    collaboration_tool = {
+        "type": "namespace",
+        "name": "collaboration",
+        "description": "Tools for spawning and managing sub-agents.",
+        "tools": [
+            {
+                "type": "function",
+                "name": "spawn_agent",
+                "parameters": {"type": "object", "properties": {"task": {"type": "string"}}},
+            }
+        ],
+    }
+
+    response = await async_client.post(
+        path,
+        json={
+            "model": model,
+            "instructions": "hi",
+            "input": [],
+            "stream": True,
+            "tools": [collaboration_tool, {"type": "web_search"}],
+            "tool_choice": {"type": "namespace", "name": "collaboration"},
+            "parallel_tool_calls": True,
+        },
+    )
+
+    assert response.status_code == 200
+
+    forwarded_payload = cast("dict[str, object]", observed["payload"])
+
+    assert forwarded_payload["tools"] == [collaboration_tool]
+
+    assert forwarded_payload["tool_choice"] == {"type": "namespace", "name": "collaboration"}
+
+    assert forwarded_payload["parallel_tool_calls"] is True
+
+
 @pytest.mark.asyncio
 async def test_backend_codex_responses_keeps_search_tools_for_capable_model_source(async_client, monkeypatch):
     model = "external-codex-responses-search"
@@ -1923,7 +2159,8 @@ async def test_v1_responses_filters_unsupported_model_source_tools(async_client,
 
 
 @pytest.mark.asyncio
-async def test_backend_codex_responses_compaction_trigger_skips_model_source(async_client, monkeypatch):
+async def test_backend_codex_responses_compaction_trigger_refuses_model_source(async_client, monkeypatch):
+    """A source-owned model has no remote compaction path: refuse before any dispatch."""
     model = "external-codex-responses-compact"
     await _create_model_source(
         async_client,
@@ -1931,21 +2168,17 @@ async def test_backend_codex_responses_compaction_trigger_skips_model_source(asy
         model=model,
         supports_responses=True,
     )
-    observed: dict[str, object] = {}
 
     async def fail_source(*args, **kwargs):
         del args, kwargs
-        pytest.fail("compaction triggers must use the Codex compaction path")
+        pytest.fail("compaction triggers must never reach a model source")
 
-    async def fake_stream_responses(request, payload, context, api_key, **kwargs):
-        del request, context, api_key
-        observed["model"] = payload.model
-        observed["input"] = payload.input
-        observed["codex_session_affinity"] = kwargs.get("codex_session_affinity")
-        return JSONResponse({"ok": True})
+    async def fail_stream_responses(request, payload, context, api_key, **kwargs):
+        del request, payload, context, api_key, kwargs
+        pytest.fail("a source-owned compaction must not enter the subscription compact flow")
 
     monkeypatch.setattr(proxy_api, "stream_source_responses", fail_source)
-    monkeypatch.setattr(proxy_api, "_stream_responses", fake_stream_responses)
+    monkeypatch.setattr(proxy_api, "_stream_responses", fail_stream_responses)
 
     response = await async_client.post(
         "/backend-api/codex/responses",
@@ -1960,13 +2193,10 @@ async def test_backend_codex_responses_compaction_trigger_skips_model_source(asy
         },
     )
 
-    assert response.status_code == 200
-    assert response.json() == {"ok": True}
-    assert observed == {
-        "model": model,
-        "input": [{"role": "user", "content": "hello"}, {"type": "compaction_trigger"}],
-        "codex_session_affinity": True,
-    }
+    assert response.status_code == 400
+    error = response.json()["error"]
+    assert error["code"] == "compaction_unsupported"
+    assert error["type"] == "invalid_request_error"
 
 
 @pytest.mark.asyncio
@@ -2019,7 +2249,10 @@ async def test_backend_codex_responses_file_pinned_payload_skips_model_source(as
 
 
 @pytest.mark.asyncio
-async def test_backend_codex_responses_recorded_previous_response_owner_skips_model_source(async_client, monkeypatch):
+@pytest.mark.parametrize("compact", [False, True])
+async def test_backend_codex_responses_recorded_previous_response_owner_skips_model_source(
+    async_client, monkeypatch, compact
+):
     model = "external-codex-responses-prev-id"
     previous_response_id = "resp_0ba42212936dca97016a0d52aec2588191bc2499d3088e4e3e"
     await _create_model_source(
@@ -2061,7 +2294,10 @@ async def test_backend_codex_responses_recorded_previous_response_owner_skips_mo
         json={
             "model": model,
             "instructions": "continue",
-            "input": [{"role": "user", "content": [{"type": "input_text", "text": "next"}]}],
+            "input": [
+                {"role": "user", "content": [{"type": "input_text", "text": "next"}]},
+                *([{"type": "compaction_trigger"}] if compact else []),
+            ],
             "previous_response_id": previous_response_id,
             "stream": True,
         },
@@ -2074,6 +2310,249 @@ async def test_backend_codex_responses_recorded_previous_response_owner_skips_mo
         "previous_response_id": previous_response_id,
         "codex_session_affinity": True,
     }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["/backend-api/codex/responses", "/v1/responses"])
+async def test_responses_recorded_turn_state_owner_skips_model_source(async_client, monkeypatch, route):
+    model = f"external-responses-turn-state-owner-{route.rsplit('/', 1)[-1]}"
+    turn_state = f"turn_responses_owner_{route.rsplit('/', 1)[-1]}"
+    await _create_model_source(
+        async_client,
+        name=f"turn-state-owner-{route.rsplit('/', 1)[-1]}",
+        model=model,
+        supports_responses=True,
+    )
+    account_id = await _import_account(
+        async_client,
+        f"acct-turn-state-owner-{route.rsplit('/', 1)[-1]}",
+        f"turn-state-owner-{route.rsplit('/', 1)[-1]}@example.com",
+    )
+    observed: dict[str, object] = {}
+    owner_lookups: list[tuple[str, bool]] = []
+
+    async def fail_source(*args, **kwargs):
+        del args, kwargs
+        pytest.fail("recorded subscription-owned turn state must not use source routing")
+
+    async def fake_stream_responses(request, payload, context, api_key, **kwargs):
+        del request, context, api_key, kwargs
+        observed["model"] = payload.model
+        observed["turn_state"] = payload.model_extra.get("x-codex-turn-state") if payload.model_extra else None
+        return JSONResponse({"ok": True})
+
+    async def fake_turn_state_owner(self, *, turn_state, api_key, fail_on_missing):
+        del self
+        assert api_key is None
+        owner_lookups.append((turn_state, fail_on_missing))
+        return account_id
+
+    monkeypatch.setattr(proxy_api, "stream_source_responses", fail_source)
+    monkeypatch.setattr(proxy_api, "_stream_responses", fake_stream_responses)
+    monkeypatch.setattr(proxy_module.ProxyService, "_resolve_compact_turn_state_owner", fake_turn_state_owner)
+
+    payload = {
+        "model": model,
+        "input": [{"role": "user", "content": [{"type": "input_text", "text": "continue"}]}],
+        "stream": True,
+    }
+    if route.startswith("/backend-api"):
+        payload["instructions"] = "continue"
+    response = await async_client.post(route, headers={"x-codex-turn-state": turn_state}, json=payload)
+
+    assert response.status_code == 200
+    assert response.json() == {"ok": True}
+    assert owner_lookups == [(turn_state, False)]
+    assert observed == {"model": model, "turn_state": None}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["/backend-api/codex/responses", "/v1/responses"])
+async def test_responses_recorded_owner_overrides_disabled_model_source(async_client, monkeypatch, route):
+    model = f"external-disabled-source-owner-{route.rsplit('/', 1)[-1]}"
+    previous_response_id = f"resp_disabled_source_owner_{route.rsplit('/', 1)[-1]}"
+    source_id = await _create_model_source(
+        async_client,
+        name=f"disabled-{route.rsplit('/', 1)[-1]}",
+        model=model,
+        supports_responses=True,
+    )
+    disabled = await async_client.patch(f"/api/model-sources/{source_id}", json={"isEnabled": False})
+    assert disabled.status_code == 200
+    assert disabled.json()["isEnabled"] is False
+    account_id = await _import_account(
+        async_client,
+        f"acct-disabled-owner-{route.rsplit('/', 1)[-1]}",
+        f"disabled-owner-{route.rsplit('/', 1)[-1]}@example.com",
+    )
+    competing_account_id = await _import_account(
+        async_client,
+        f"acct-disabled-owner-competing-{route.rsplit('/', 1)[-1]}",
+        f"disabled-owner-competing-{route.rsplit('/', 1)[-1]}@example.com",
+    )
+    assert competing_account_id != account_id
+    async with SessionLocal() as session:
+        await RequestLogsRepository(session).add_log(
+            account_id=account_id,
+            request_id=previous_response_id,
+            model=model,
+            input_tokens=None,
+            output_tokens=None,
+            latency_ms=None,
+            status="success",
+            error_code=None,
+        )
+    observed: dict[str, object] = {}
+
+    async def fail_source(*args, **kwargs):
+        del args, kwargs
+        pytest.fail("a recorded subscription owner must bypass a disabled model source")
+
+    async def fake_stream_responses(payload, _headers, _access_token, _account_id, **kwargs):
+        observed["model"] = payload.model
+        observed["previous_response_id"] = payload.previous_response_id
+        observed["account_id"] = kwargs["codex_lb_account_id"]
+        event = {
+            "type": "response.completed",
+            "response": {"id": "resp_owner", "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}},
+        }
+        yield f"data: {json.dumps(event)}\n\n"
+
+    monkeypatch.setattr(proxy_api, "stream_source_responses", fail_source)
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream_responses)
+
+    payload = {
+        "model": model,
+        "input": [{"role": "user", "content": [{"type": "input_text", "text": "continue"}]}],
+        "previous_response_id": previous_response_id,
+        "stream": True,
+    }
+    if route.startswith("/backend-api"):
+        payload["instructions"] = "continue"
+    async with async_client.stream("POST", route, json=payload) as response:
+        body = [line async for line in response.aiter_lines() if line]
+
+    assert response.status_code == 200
+    assert any("response.completed" in line for line in body)
+    assert observed == {
+        "model": model,
+        "previous_response_id": previous_response_id,
+        "account_id": account_id,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("previous_response_mode", ["recorded_owner", "unrecorded_owner", "none"])
+async def test_backend_codex_responses_disabled_source_compaction_continuity_scoped_key(
+    async_client, monkeypatch, previous_response_mode
+):
+    from app.core.openai.model_registry import get_model_registry
+
+    enable = await async_client.put(
+        "/api/settings",
+        json={
+            "stickyThreadsEnabled": False,
+            "preferEarlierResetAccounts": False,
+            "totpRequiredOnLogin": False,
+            "apiKeyAuthEnabled": True,
+        },
+    )
+    assert enable.status_code == 200
+
+    model = "gpt-5.6-sol"
+    assert model in get_model_registry().get_models_with_fallback()
+    source_id = await _create_model_source(
+        async_client,
+        name=f"codex-disabled-compact-{previous_response_mode}",
+        model=model,
+        supports_responses=True,
+    )
+    created = await async_client.post(
+        "/api/api-keys/",
+        json={
+            "name": f"disabled-source-compact-key-{previous_response_mode}",
+            "assignedSourceIds": [source_id],
+        },
+    )
+    assert created.status_code == 200
+    assert created.json()["sourceAssignmentScopeEnabled"] is True
+    key = created.json()["key"]
+    key_id = created.json()["id"]
+
+    patched = await async_client.patch(
+        f"/api/model-sources/{source_id}",
+        json={"isEnabled": False},
+    )
+    assert patched.status_code == 200
+    assert patched.json()["isEnabled"] is False
+
+    previous_response_id = "resp_0ba42212936dca97016a0d52aec2588191bc2499d3088e4e3f"
+    if previous_response_mode == "recorded_owner":
+        account_id = await _import_account(
+            async_client,
+            "acct-disabled-source-compact",
+            "disabled-source-compact@example.com",
+        )
+        async with SessionLocal() as session:
+            await RequestLogsRepository(session).add_log(
+                account_id=account_id,
+                api_key_id=key_id,
+                request_id=previous_response_id,
+                model=model,
+                input_tokens=None,
+                output_tokens=None,
+                latency_ms=None,
+                status="success",
+                error_code=None,
+            )
+
+    observed: dict[str, object] = {}
+
+    async def fail_source(*args, **kwargs):
+        del args, kwargs
+        pytest.fail("disabled source compaction must never dispatch to a model source")
+
+    async def fake_stream_responses(request, payload, context, api_key, **kwargs):
+        del request, context, api_key
+        if previous_response_mode != "recorded_owner":
+            pytest.fail("unanchored disabled-source compaction must not enter subscription flow")
+        observed["model"] = payload.model
+        observed["previous_response_id"] = payload.previous_response_id
+        observed["codex_session_affinity"] = kwargs.get("codex_session_affinity")
+        return JSONResponse({"ok": True})
+
+    monkeypatch.setattr(proxy_api, "stream_source_responses", fail_source)
+    monkeypatch.setattr(proxy_api, "_stream_responses", fake_stream_responses)
+
+    body: dict[str, object] = {
+        "model": model,
+        "instructions": "continue",
+        "input": [
+            {"role": "user", "content": [{"type": "input_text", "text": "next"}]},
+            {"type": "compaction_trigger"},
+        ],
+        "stream": True,
+    }
+    if previous_response_mode != "none":
+        body["previous_response_id"] = previous_response_id
+
+    response = await async_client.post(
+        "/backend-api/codex/responses",
+        headers={"Authorization": f"Bearer {key}"},
+        json=body,
+    )
+
+    if previous_response_mode == "recorded_owner":
+        assert response.status_code == 200
+        assert response.json() == {"ok": True}
+        assert observed == {
+            "model": model,
+            "previous_response_id": previous_response_id,
+            "codex_session_affinity": True,
+        }
+    else:
+        assert response.status_code == 503
+        assert response.json()["error"]["code"] == "model_source_disabled"
 
 
 @pytest.mark.asyncio
@@ -3298,6 +3777,234 @@ async def test_compact_cost_limit_prefers_response_service_tier_over_request(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True], ids=["nonstream", "stream"])
+@pytest.mark.parametrize("actual_tier", ["ultrafast", "default"])
+@pytest.mark.parametrize(
+    "input_tokens,cached_tokens,output_tokens,ultrafast_costs,standard_costs",
+    [
+        pytest.param(100_000, 0, 10_000, (6.0, 0.0, 3.0), (1.0, 0.0, 0.5), id="uncached-output"),
+        pytest.param(100_000, 100_000, 0, (0.0, 0.6, 0.0), (0.0, 0.1, 0.0), id="cached"),
+        pytest.param(0, 0, 10_000, (0.0, 0.0, 3.0), (0.0, 0.0, 0.5), id="output"),
+        pytest.param(272_000, 20_000, 10_000, (15.12, 0.12, 3.0), (2.52, 0.02, 0.5), id="short-boundary"),
+        pytest.param(272_001, 20_000, 10_000, (30.24012, 0.24, 4.5), (5.04002, 0.04, 0.75), id="long-boundary"),
+        pytest.param(32, 0, 7, (0.00192, 0.0, 0.0021), (0.00032, 0.0, 0.00035), id="microdollar-precision"),
+        pytest.param(
+            40, 3, 3, (0.00222, 0.000018, 0.0009), (0.00037, 0.000003, 0.00015), id="cached-microdollar-precision"
+        ),
+    ],
+)
+async def test_v1_responses_ultrafast_cost_logs_and_settlement(
+    async_client,
+    monkeypatch,
+    stream,
+    actual_tier,
+    input_tokens,
+    cached_tokens,
+    output_tokens,
+    ultrafast_costs,
+    standard_costs,
+):
+    expected_costs = ultrafast_costs if actual_tier == "ultrafast" else standard_costs
+    expected_total = sum(expected_costs)
+    expected_microdollars = round(expected_total * 1_000_000)
+    enabled = await async_client.put("/api/settings", json={"apiKeyAuthEnabled": True})
+    assert enabled.status_code == 200
+    created = await async_client.post(
+        "/api/api-keys/",
+        json={
+            "name": "ultrafast-cost",
+            "limits": [{"limitType": "cost_usd", "limitWindow": "weekly", "maxValue": expected_microdollars - 1}],
+        },
+    )
+    assert created.status_code == 200
+    key = created.json()
+    await _import_account(async_client, "acc_ultrafast_cost", "ultrafast-cost@example.test")
+    seen = {"calls": 0}
+    recorded = asyncio.Event()
+    settled = asyncio.Event()
+    original_add_log = RequestLogsRepository.add_log
+    original_finalize = ApiKeysService.finalize_usage_reservation
+
+    async def observed_add_log(self, *args, **kwargs):
+        result = await original_add_log(self, *args, **kwargs)
+        recorded.set()
+        return result
+
+    async def observed_finalize(self, *args, **kwargs):
+        result = await original_finalize(self, *args, **kwargs)
+        settled.set()
+        return result
+
+    monkeypatch.setattr(RequestLogsRepository, "add_log", observed_add_log)
+    monkeypatch.setattr(ApiKeysService, "finalize_usage_reservation", observed_finalize)
+
+    async def fake_stream(_payload, _headers, _access_token, _account_id, base_url=None, raise_for_status=False):
+        seen["calls"] += 1
+        assert _payload.service_tier == "ultrafast"
+        event = {
+            "type": "response.completed",
+            "response": {
+                "id": "resp_ultrafast_cost",
+                "model": "gpt-6-astra",
+                "status": "completed",
+                "service_tier": actual_tier,
+                "usage": {
+                    "input_tokens": input_tokens,
+                    "output_tokens": output_tokens,
+                    "total_tokens": input_tokens + output_tokens,
+                    "input_tokens_details": {"cached_tokens": cached_tokens},
+                },
+            },
+        }
+        yield f"data: {json.dumps(event)}\n\n"
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+    headers = {"Authorization": f"Bearer {key['key']}"}
+    body = {"model": "gpt-6-astra", "input": "hi", "stream": stream, "service_tier": "ultrafast"}
+    response = await async_client.post("/v1/responses", headers=headers, json=body)
+    assert response.status_code == 200
+    await asyncio.wait_for(recorded.wait(), timeout=10)
+    await asyncio.wait_for(settled.wait(), timeout=10)
+    if stream:
+        events = [
+            json.loads(line.removeprefix("data: ")) for line in response.text.splitlines() if line.startswith("data: {")
+        ]
+        completed = next(event["response"] for event in events if event["type"] == "response.completed")
+    else:
+        completed = response.json()
+    assert completed["service_tier"] == actual_tier
+    async with SessionLocal() as session:
+        log = (await session.scalars(select(RequestLog))).one()
+        assert (log.requested_service_tier, log.actual_service_tier, log.service_tier) == (
+            "ultrafast",
+            actual_tier,
+            actual_tier,
+        )
+        assert log.cost_usd == pytest.approx(expected_total)
+        reservation = (await session.scalars(select(ApiKeyUsageReservation))).one()
+        assert reservation.status == "finalized"
+        assert reservation.cost_microdollars == expected_microdollars
+        repo = ApiKeysRepository(session)
+        limits = await repo.get_limits_by_key(key["id"])
+        assert limits[0].current_value == expected_microdollars
+        await ApiKeysService(repo).finalize_usage_reservation(
+            reservation.id,
+            model="gpt-6-astra",
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cached_input_tokens=cached_tokens,
+            service_tier=actual_tier,
+        )
+        limits = await repo.get_limits_by_key(key["id"])
+        assert limits[0].current_value == expected_microdollars
+
+    logs = await async_client.get("/api/request-logs?limit=1")
+    assert logs.status_code == 200
+    logged = logs.json()["requests"][0]
+    assert logged["costUsd"] == pytest.approx(expected_total)
+    for field, expected in zip(("inputUsd", "cachedInputUsd", "outputUsd"), expected_costs):
+        assert logged["costBreakdown"][field] == pytest.approx(expected)
+    assert logged["costBreakdown"]["totalUsd"] == pytest.approx(expected_total)
+    blocked = await async_client.post("/v1/responses", headers=headers, json=body)
+    assert blocked.status_code == 429
+    assert blocked.json()["error"]["code"] == "rate_limit_exceeded"
+    assert seen["calls"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize("ultrafast", [False, True], ids=["standard", "ultrafast-rates"])
+async def test_v1_responses_cache_writes_charge_logs_and_cost_limit(async_client, monkeypatch, stream, ultrafast):
+    from app.core.usage import pricing
+
+    expected_microdollars = 576 if ultrafast else 1_250_000
+    expected_input_usd = 0.00027 if ultrafast else 1.25
+    input_tokens = 5 if ultrafast else 100_000
+    write_tokens = 2 if ultrafast else input_tokens
+    read_tokens = 1 if ultrafast else 0
+    output_tokens = 1 if ultrafast else 0
+    if ultrafast:
+        # Supply #2547's short-context rates and the 30-minute write rate at
+        # the pricing boundary without activating a new tier in this PR.
+        effective_rates = pricing._effective_rates
+
+        def rates(usage, price, *, service_tier):
+            if service_tier == "ultrafast":
+                return 60.0, 6.0, 300.0, 75.0
+            return effective_rates(usage, price, service_tier=service_tier)
+
+        monkeypatch.setattr(pricing, "_effective_rates", rates)
+
+    enabled = await async_client.put("/api/settings", json={"apiKeyAuthEnabled": True})
+    assert enabled.status_code == 200
+    created = await async_client.post(
+        "/api/api-keys/",
+        json={
+            "name": "cache-write-cost",
+            "limits": [{"limitType": "cost_usd", "limitWindow": "weekly", "maxValue": 1_100_000}],
+        },
+    )
+    assert created.status_code == 200
+    key = created.json()
+    await _import_account(async_client, "acc_cache_write", "cache-write@example.com")
+
+    async def fake_stream(_payload, _headers, _access_token, _account_id, base_url=None, raise_for_status=False):
+        event = {
+            "type": "response.completed",
+            "response": {
+                "id": "resp_cache_write_cost",
+                "model": "gpt-6-astra",
+                "status": "completed",
+                "usage": {
+                    "input_tokens": input_tokens,
+                    "output_tokens": output_tokens,
+                    "input_tokens_details": {"cached_tokens": read_tokens, "cache_write_tokens": write_tokens},
+                },
+            },
+        }
+        if ultrafast:
+            event["response"]["service_tier"] = "ultrafast"
+        yield f"data: {json.dumps(event)}\n\n"
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+    headers = {"Authorization": f"Bearer {key['key']}"}
+    body = {"model": "gpt-6-astra", "input": "hi", "stream": stream}
+    response = await async_client.post("/v1/responses", headers=headers, json=body)
+    assert response.status_code == 200
+
+    async with SessionLocal() as session:
+        log = (await session.scalars(select(RequestLog))).one()
+        assert log.cost_usd == pytest.approx(expected_microdollars / 1_000_000)
+        assert log.cache_write_input_tokens == write_tokens
+        reservation = (await session.scalars(select(ApiKeyUsageReservation))).one()
+        assert reservation.status == "finalized"
+        assert reservation.cache_write_input_tokens == write_tokens
+        assert reservation.cost_microdollars == expected_microdollars
+        service = ApiKeysService(ApiKeysRepository(session))
+        await service.finalize_usage_reservation(
+            reservation.id,
+            model="gpt-6-astra",
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cached_input_tokens=read_tokens,
+            service_tier="ultrafast" if ultrafast else None,
+            cache_write_input_tokens=write_tokens,
+        )
+        limits = await ApiKeysRepository(session).get_limits_by_key(key["id"])
+        assert limits[0].current_value == expected_microdollars
+
+    logs = await async_client.get("/api/request-logs?limit=1")
+    assert logs.status_code == 200
+    assert logs.json()["requests"][0]["costUsd"] == pytest.approx(expected_microdollars / 1_000_000)
+    assert logs.json()["requests"][0]["costBreakdown"]["inputUsd"] == pytest.approx(expected_input_usd)
+    assert logs.json()["requests"][0]["costBreakdown"]["totalUsd"] == pytest.approx(expected_microdollars / 1_000_000)
+    if not ultrafast:
+        blocked = await async_client.post("/v1/responses", headers=headers, json=body)
+        assert blocked.status_code == 429
+        assert blocked.json()["error"]["code"] == "rate_limit_exceeded"
+
+
+@pytest.mark.asyncio
 async def test_v1_responses_non_stream_finalizes_cost_limit(async_client, monkeypatch):
     enable = await async_client.put(
         "/api/settings",
@@ -4056,6 +4763,78 @@ async def test_reset_expired_limits_background_fallback_processes_batches(async_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("batch_size", [1, 2])
+async def test_reset_expired_limits_skips_legacy_sqlite_timestamps(async_client, monkeypatch, batch_size):
+    monkeypatch.setattr(api_keys_repository_module, "_EXPIRED_LIMIT_RESET_BATCH_SIZE", batch_size)
+
+    created = await async_client.post(
+        "/api/api-keys/",
+        json={
+            "name": "legacy-timestamp-reset",
+            "allowedModels": [],
+            "limits": [
+                {"limitType": limit_type, "limitWindow": "daily", "maxValue": 1000}
+                for limit_type in ("total_tokens", "input_tokens", "output_tokens", "cost_usd", "credits")
+            ],
+        },
+    )
+    assert created.status_code == 200
+    key_id = created.json()["id"]
+    now = datetime(2026, 10, 19)
+    expired_at = datetime(2026, 9, 19, 10, 30, 18)
+    future_reset_at = now + timedelta(days=1)
+
+    async with SessionLocal() as session:
+        if session.get_bind().dialect.name != "sqlite":
+            pytest.skip("Second-precision DateTime text comparison is SQLite-specific")
+        repo = ApiKeysRepository(session)
+        limits = sorted(await repo.get_limits_by_key(key_id), key=lambda limit: limit.id)
+        assert len(limits) == 5
+        skipped_ids = [limit.id for limit in limits[:2]]
+        resettable_ids = [limit.id for limit in limits[2:4]]
+        future_id = limits[4].id
+        for limit in limits:
+            limit.current_value = 42
+            limit.reset_at = future_reset_at if limit.id == future_id else expired_at
+        await session.commit()
+        # Bypass SQLAlchemy's datetime binder to reproduce legacy SQLite text.
+        for limit_id in skipped_ids:
+            await session.execute(
+                text("UPDATE api_key_limits SET reset_at = :reset_at WHERE id = :id"),
+                {"reset_at": "2026-09-19 10:30:18", "id": limit_id},
+            )
+        await session.commit()
+
+    async with SessionLocal() as session:
+        select_count = 0
+        expected_selects = 4 // batch_size + 1
+        execute = session.execute
+
+        async def bounded_execute(statement, *args, **kwargs):
+            nonlocal select_count
+            if statement.is_select:
+                select_count += 1
+                assert select_count <= expected_selects, "Expired-limit sweep reselected guarded misses"
+            return await execute(statement, *args, **kwargs)
+
+        monkeypatch.setattr(session, "execute", bounded_execute)
+        reset_count = await ApiKeysRepository(session).reset_expired_limits(now=now)
+        assert reset_count == 2
+        assert select_count == expected_selects
+
+    async with SessionLocal() as session:
+        limits = {limit.id: limit for limit in await ApiKeysRepository(session).get_limits_by_key(key_id)}
+        for limit_id in skipped_ids:
+            assert limits[limit_id].current_value == 42
+            assert limits[limit_id].reset_at == expired_at
+        for limit_id in resettable_ids:
+            assert limits[limit_id].current_value == 0
+            assert limits[limit_id].reset_at == datetime(2026, 10, 19, 10, 30, 18)
+        assert limits[future_id].current_value == 42
+        assert limits[future_id].reset_at == future_reset_at
+
+
+@pytest.mark.asyncio
 async def test_release_stale_usage_reservations_restores_reserved_usage(async_client, monkeypatch):
     del async_client
     now = utcnow()
@@ -4346,6 +5125,32 @@ async def test_release_stale_usage_reservations_uses_sqlite_writer_section(async
 
     assert released_count == 0
     assert entered is True
+
+
+@pytest.mark.asyncio
+async def test_local_models_apply_optional_proxy_key(async_client):
+    registry = get_model_registry()
+    models = [_make_upstream_model(name, supported_in_api=True) for name in _TEST_MODELS[:2]]
+    await registry.update({"plus": models, "pro": models})
+    created = await async_client.post(
+        "/api/api-keys/",
+        json={"name": "optional-scope", "allowedModels": [_TEST_MODELS[0]]},
+    )
+    assert created.status_code == 200
+    key = created.json()["key"]
+
+    for bearer, expected in (
+        (None, set(_TEST_MODELS[:2])),
+        ("native-fixture-token", set(_TEST_MODELS[:2])),
+        (key, {_TEST_MODELS[0]}),
+    ):
+        headers = {"Authorization": f"Bearer {bearer}"} if bearer else {}
+        listed = await async_client.get("/v1/models", headers=headers)
+        assert listed.status_code == 200
+        assert {item["id"] for item in listed.json()["data"]} == expected
+
+    invalid = await async_client.get("/v1/models", headers={"Authorization": "Bearer sk-clb-invalid"})
+    assert invalid.status_code == 401
 
 
 @pytest.mark.asyncio

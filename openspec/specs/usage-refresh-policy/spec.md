@@ -844,7 +844,7 @@ Usage refresh MUST write usage and change account status only for the credential
 
 ### Requirement: Proactive active account credential refresh
 
-Codex-LB SHALL periodically refresh account credentials in the background when an account's last refresh is older than a configured maximum age. Accounts with status `active` or `paused` SHALL be eligible for proactive credential refresh; accounts with status `reauth_required` or `deactivated` SHALL NOT be selected. Proactive credential refresh MUST NOT change a paused account's routing eligibility: a paused account remains excluded from request routing regardless of refresh outcome, except that a permanent refresh failure transitions the account to its documented permanent-failure status the same way it does for active accounts. The proactive refresh scheduler SHALL be enabled by default with zero required configuration. Whether a refresh pass runs SHALL be decided by the dashboard setting `auth_guardian_enabled` (a nullable `dashboard_settings` column; NULL inherits the deprecated `CODEX_LB_AUTH_GUARDIAN_ENABLED` environment variable, then the default `true`), exposed with provenance on `GET`/`PUT /api/settings`. The scheduler loop SHALL always start; each refresh pass SHALL read the effective value from the dashboard-settings snapshot at the start of the pass and SHALL skip the pass while it is `false`, so a change made in the dashboard applies on the next pass on every replica without a restart. The multi-replica leader guard remains a precondition for any refresh work.
+Codex-LB SHALL periodically refresh account credentials in the background when an account's last refresh is older than a configured maximum age. Accounts with status `active` or `paused` SHALL be eligible for proactive credential refresh; accounts with status `reauth_required` or `deactivated` SHALL NOT be selected. Proactive credential refresh MUST NOT change a paused account's status or routing eligibility: a paused account remains in `paused` status and excluded from request routing regardless of refresh outcome, including after a permanent refresh failure. The proactive refresh scheduler SHALL be enabled by default with zero required configuration. Whether a refresh pass runs SHALL be decided by the dashboard setting `auth_guardian_enabled` (a nullable `dashboard_settings` column; NULL inherits the deprecated `CODEX_LB_AUTH_GUARDIAN_ENABLED` environment variable, then the default `true`), exposed with provenance on `GET`/`PUT /api/settings`. The scheduler loop SHALL always start; each refresh pass SHALL read the effective value from the dashboard-settings snapshot at the start of the pass and SHALL skip the pass while it is `false`, so a change made in the dashboard applies on the next pass on every replica without a restart. The multi-replica leader guard remains a precondition for any refresh work.
 
 #### Scenario: Idle active account becomes stale
 
@@ -860,6 +860,14 @@ Codex-LB SHALL periodically refresh account credentials in the background when a
 - **WHEN** Auth Guardian runs on the elected leader
 - **THEN** Codex-LB force-refreshes that account's credentials
 - **AND** the account's status remains `paused`
+- **AND** the account remains excluded from request routing
+
+#### Scenario: Idle paused account stays paused on permanent refresh failure
+
+- **GIVEN** an account has status `paused`
+- **AND** its `last_refresh` is older than the configured Auth Guardian max age
+- **WHEN** Auth Guardian runs on the elected leader and refresh fails permanently
+- **THEN** the account's status remains `paused` without recording a permanent deactivation reason
 - **AND** the account remains excluded from request routing
 
 #### Scenario: Known-bad credentials are not refreshed
@@ -1850,6 +1858,37 @@ Auth Guardian MUST preserve stable account identities while its candidate-query 
 - **THEN** Auth Guardian refreshes the selected account without a detached-instance failure
 - **AND** the refresh worker re-reads the account in its own session before refreshing it
 
+### Requirement: Confirmed usage reset recovery
+
+After an accepted reset-credit redemption, each managed-account path SHALL refresh usage. Only a confirmed reset with a positive reset count permits one account-pinned wake request followed by a second usage refresh when usage still shows exhaustion. The request SHALL retain the resolved per-account proxy binding and SHALL fail closed when that route is unavailable. A fresh sample already proving a reset SHALL avoid the wake request. The original successful redemption SHALL remain successful if recovery fails.
+
+For reset-credit early recovery, the system SHALL clear a previous quota block and its cooldown only when corresponding quota samples prove that usage dropped below exhaustion and reset_at advanced by at least 60 seconds, and every applicable reported window has available quota. Ordinary post-deadline recovery without an earlier primary sample MAY still clear a rate-limited account when fresh long-window usage is available after the deadline. The write SHALL compare the previous status, reset deadline, and block marker so a newer block or hard-disabled state wins. Early release of a rate-limited or quota-exceeded account requires exactly one matching absolute deadline in the last pre-consume snapshot, an unambiguous matching duration in the fresh snapshot, and a block that predates the consume second. The recovery snapshot must still be newest when committed. Weekly-only accounts SHALL be recoverable from their secondary window. Usage still full or a timestamp unchanged SHALL NOT prove a reset.
+
+#### Scenario: Reset credit wakes a stale weekly limiter
+
+- **GIVEN** a rate-limited account with exhausted weekly quota
+- **WHEN** upstream confirms redemption with a positive `windows_reset` count but the first usage fetch remains stale
+- **THEN** one routed wake request and a second fetch are attempted
+- **AND** confirmed reopened quota clears the old block and runtime cooldown
+- **AND** the account summary and standard quota selection agree
+
+#### Scenario: Recovery cannot erase a newer failure
+
+- **GIVEN** a usage reset refresh is in progress
+- **WHEN** a newer rate limit or a pause, reauthentication requirement, or deactivation is recorded
+- **THEN** the older reset result does not clear that state
+
+### Requirement: Bounded stale rollover wake
+
+When account and global warm-up are enabled and usage synchronization observes an exhausted quota window whose absolute reset_at has elapsed, the system SHALL claim one wake attempt per account, window duration and reset boundary before dispatch, regardless of which slot reported it. Claims SHALL survive refresh ticks and concurrent workers. The wake SHALL use the same account proxy contract as explicit reset recovery. Transport failures and unchanged samples SHALL NOT trigger an unbounded retry loop. Hard-disabled accounts SHALL NOT be probed.
+
+#### Scenario: Repeated stale weekly samples
+
+- **GIVEN** upstream repeatedly returns the same exhausted, elapsed weekly window
+- **WHEN** multiple usage synchronization passes or workers observe it
+- **THEN** at most one claimed wake request is sent for that duration and boundary, even if the upstream slot changes
+- **AND** an existing slot-keyed claim without a known duration prevents another wake at that boundary
+- **AND** a later window boundary can have a new attempt
 ### Requirement: Streaming usage-limit failures request an immediate coalesced usage refresh
 
 When an upstream stream fails with the error code `usage_limit_reached`, the proxy
@@ -2226,7 +2265,7 @@ with zero configuration and MUST NOT require an operator setting.
 - **THEN** the recorded observation count reflects both observations rather than one
 
 ### Requirement: Default account probe model selection
-Account probes without an explicit model MUST use the same ordered registry selection as Images: `gpt-5.6-luna`, then `gpt-5.5`, requiring nonempty plan visibility and no suppression, with `gpt-5.6-luna` as fallback. Explicit probe models MUST remain unchanged.
+Account probes without an explicit model MUST use ordered registry selection (`gpt-5.6-luna`, then `gpt-5.5`), separate from Images host selection, requiring nonempty plan visibility and no suppression, with `gpt-5.6-luna` as fallback. Explicit probe models MUST remain unchanged.
 
 #### Scenario: Cold registry prefers the current host
 - **WHEN** the registry uses the bootstrap catalog
@@ -2239,3 +2278,242 @@ Account probes without an explicit model MUST use the same ordered registry sele
 #### Scenario: No candidate qualifies
 - **WHEN** neither candidate has plan visibility without suppression
 - **THEN** the selected host is `gpt-5.6-luna` and existing downstream error handling applies
+
+### Requirement: Persisted current reset evidence survives a skipped poll
+
+A refresh slice MUST recover only a confirmed retained reset after a freshness skip or poll. Restart and same-window snapshots MUST preserve it. The reset MUST be unexpired, match the latest snapshot within 59 seconds (shared with attempt claims), and meet current plan, availability, state and opt-ins. Failed polls and auth cooldown MUST leave the claim open. All claims MUST prevent repeats across workers and restarts. Skips MUST NOT trigger initial-Free, paid-to-Free or staggered-idle warm-ups.
+
+#### Scenario: Live ingestion wins the write race
+
+- **GIVEN** an eligible account has a retained confirmed reset pair written through live usage ingestion
+- **WHEN** the next scheduled poll skips the fresh account
+- **THEN** the scheduler attempts one reset-confirmed warm-up for that current window
+
+#### Scenario: Auth cooldown or failed poll leaves the reset unclaimed
+
+- **GIVEN** an eligible account has a retained current reset pair
+- **WHEN** its usage poll fails or the account is skipped during auth cooldown
+- **THEN** the slice does not create a reset warm-up claim
+- **AND** a later freshness skip can still use the pair
+
+#### Scenario: Duplicate observations and restart preserve consumption
+
+- **GIVEN** a reset-confirmed attempt already exists
+- **WHEN** duplicate live snapshots, a restarted scheduler or a later poll observes the same reset
+- **THEN** no second warm-up attempt or send occurs
+
+#### Scenario: Further live observations preserve the reset pair
+
+- **GIVEN** additional same-window usage snapshots arrive before the scheduler evaluates a confirmed reset
+- **WHEN** the scheduler evaluates the current window, including same-window `reset_at` jitter of 6 to 59 seconds
+- **THEN** it can recover the earlier consecutive pair without relying on a fixed count of newest rows
+- **AND** attempt-claim deduplication applies the same 59-second matching window so later jittered snapshots cannot repeat the warm-up
+
+#### Scenario: Historical evidence does not override current eligibility
+
+- **GIVEN** a retained reset pair exists
+- **WHEN** the latest window supersedes that reset, its deadline has expired, current quota is exhausted or below the configured availability gate, or the account opts out
+- **THEN** no warm-up is sent from that historical pair
+
+#### Scenario: No transition is invented from incomplete history
+
+- **GIVEN** only an available snapshot or a jitter-only pair remains
+- **WHEN** the scheduler evaluates a freshness-skipped account
+- **THEN** no reset-confirmed warm-up is sent
+
+#### Scenario: Scheduled resets tolerate missing duration metadata
+
+- **GIVEN** consecutive retained snapshots cross the previous reset deadline and confirm a new available window
+- **WHEN** the new snapshot omits duration metadata or its deadline exceeds one nominal window from observation
+- **THEN** recovery still evaluates the confirmed pair using the ordinary reset rules
+
+#### Scenario: A delayed deadline stays recoverable after a late restart
+
+- **GIVEN** a confirmed weekly reset has a next deadline one week and 120 seconds after observation
+- **AND** subsequent same-window snapshots preserve that identity
+- **WHEN** the scheduler restarts one week and 10 seconds after the reset and skips a fresh poll
+- **THEN** it still recovers the retained reset pair and attempts one warm-up before the deadline expires
+
+#### Scenario: A live write during a skipped poll does not bootstrap or idle-warm
+
+- **GIVEN** a fresh account has no confirmed reset evidence
+- **AND** its scheduled poll skips without writing usage
+- **WHEN** a live snapshot arrives after that refresh starts
+- **THEN** the snapshot does not trigger initial-Free or staggered-idle warm-up
+### Requirement: Recovery baseline selection uses persisted block timestamp precision
+
+Persisted reset-evidence discovery MUST apply the same whole-second post-block boundary as guarded account recovery. A usage sample whose UTC epoch second is equal to or earlier than the persisted `blocked_at` MUST NOT be selected as a recovery baseline. An ineligible same-second sample MUST NOT shadow a later eligible baseline with the same reset deadline. Fractional block-second samples MUST still count toward uniqueness across slots.
+
+#### Scenario: Fractional same-second baseline does not shadow valid weekly recovery
+- **GIVEN** a rate-limited account has a future reset deadline and an elapsed minimum cooldown
+- **AND** its earliest reset-matching usage sample was recorded fractionally after the start of the `blocked_at` second
+- **AND** a later sample in a strictly later UTC epoch second matches the same reset deadline
+- **AND** a qualifying adjacent reset transition follows that later baseline and latest usage remains available
+- **WHEN** background refresh resolves and reconciles persisted reset evidence
+- **THEN** it ignores the same-second sample and selects the later eligible baseline
+- **AND** it recovers the account through the existing marker-guarded status transition
+
+#### Scenario: A fractional block-second row identifies a competing slot
+- **GIVEN** a strictly later baseline and a qualifying reset transition would otherwise permit recovery
+- **AND** another slot has a sample recorded fractionally after the start of the `blocked_at` second with a reset deadline that matches the persisted deadline within the existing tolerance
+- **WHEN** background refresh resolves persisted reset evidence
+- **THEN** it MUST treat the blocked window as ambiguous and preserve the cooldown
+
+#### Scenario: Same-second evidence alone remains insufficient
+- **GIVEN** every usage sample matching the persisted reset deadline is in or before the `blocked_at` second
+- **WHEN** background refresh resolves persisted reset evidence
+- **THEN** it does not produce recovery evidence for that block
+- **AND** a later available-usage sample alone does not override the persisted cooldown
+
+### Requirement: Routed account probe cleanup is bounded
+
+After a routed Force Probe or quota recovery wake, the shared probe transport MUST independently bound response release and client closure to five seconds each. It MUST attempt client closure even if response release times out. A cleanup deadline MUST preserve the observed upstream status and any caller cancellation.
+
+#### Scenario: Routed response release stalls
+
+- **GIVEN** the routed account probe received upstream status headers
+- **WHEN** response release exceeds its cleanup deadline
+- **THEN** the owning client is still given its own deadline for closure
+- **AND** the probe preserves the upstream status for an active caller and propagates cancellation for a cancelled caller
+
+### Requirement: Ordinary refresh preflight may retain an unexpired access token
+
+When an ordinary non-forced freshness preflight for an active account receives
+a permanent refresh-credential-only error, it MUST re-read the persisted account
+before recovering. It MAY continue the same request using that row's stored
+access token only when the row is `reauth_required` and the access token has a
+known expiry strictly in the future. The persisted warning MUST match the
+refresh error's canonical reason; a synthesized terminal-status error MUST NOT
+mask a different session-invalidated warning. The supported refresh-only errors MUST be
+`refresh_token_expired`, `refresh_token_reused`, `refresh_token_invalidated`,
+`invalid_refresh_token`, and `invalid_grant`.
+
+Recovery MUST NOT clear the refresh warning, rewrite credentials or
+`last_refresh`, make an additional upstream probe, or change account ownership.
+The upstream resource request MUST still authenticate the token normally.
+Forced refresh callers MUST retain the failed refresh result, including when
+they share an exchange with a recovering ordinary caller. Transient failures,
+unknown or elapsed expiry, missing accounts, paused/deactivated state, and
+session/account invalidation MUST NOT qualify for this recovery.
+
+#### Scenario: First request uses the remaining access-token lifetime
+
+- **GIVEN** an active account with stale refresh metadata and an unexpired access token
+- **WHEN** ordinary Responses preflight receives `refresh_token_invalidated`
+- **THEN** the guarded refresh failure persists `reauth_required`
+- **AND** that same request may reach upstream with the stored access token
+- **AND** a successful upstream response is returned without changing credentials
+
+#### Scenario: Forced and ordinary callers share only the refresh result
+
+- **GIVEN** ordinary and forced callers sharing one failing refresh exchange
+- **WHEN** the ordinary caller can retain an unexpired stored access token
+- **THEN** only the ordinary caller recovers
+- **AND** the forced caller still receives the permanent refresh failure
+
+#### Scenario: Dashboard and automation use ordinary freshness preflight
+
+- **WHEN** the dashboard reset-credit read or an automation ping starts with an active account whose refresh credential is rejected
+- **THEN** it may send the retained access token only to the same account's resource request under the ordinary preflight rules
+- **AND** a dashboard reset-credit read whose resource request returns HTTP 401 must surface the forced-refresh failure
+- **AND** an automation whose concurrent account update recorded session invalidation must keep that warning and skip dispatch on that account
+
+#### Scenario: No usable stored access token
+
+- **WHEN** the fresh row is absent, not `reauth_required`, or has unknown or elapsed access-token expiry
+- **THEN** the ordinary preflight propagates its original refresh failure
+
+#### Scenario: Authentication rejection on an ordinary preflight is authoritative
+
+- **WHEN** an ordinary preflight retained the access token and the resource endpoint rejects it
+- **THEN** ordinary preflight recovery MUST NOT return that token as a successful refresh
+- **AND** the existing authentication failure or safe failover path applies
+- **AND** forced callers, which are excluded from recovery, receive the authentication failure directly
+
+#### Scenario: Non-refresh-credential failures do not qualify
+
+- **WHEN** refresh fails transiently or reports account/session invalidation
+- **THEN** the preflight propagates the failure without access-token recovery
+
+### Requirement: Probe completion is opt-in
+
+`POST /api/accounts/{account_id}/probe` MUST accept an optional `mode` restricted
+to `wakeup` and `completion`, defaulting to `wakeup`. Omitted mode and explicit
+`wakeup` MUST preserve the existing limiter-wakeup behavior and snapshots.
+The optional model string MUST be at most 128 characters.
+
+#### Scenario: Legacy wakeup request
+- **WHEN** mode is omitted or is `wakeup`
+- **THEN** the endpoint preserves the existing wakeup request and snapshot contract
+
+#### Scenario: Oversized model is refused before dispatch
+- **WHEN** either mode is requested with a model longer than 128 characters
+- **THEN** the endpoint returns HTTP 422 without invoking the probe service
+
+### Requirement: Completion probes use bounded account-specific execution
+
+Completion mode MUST use the normal `stream_responses` HTTP transport with only
+the named account's credentials and resolved proxy route. It MUST NOT select
+another account. Its fixed minimal request MUST omit unsupported fields and
+reasoning/text overrides. Execution time, SSE event size and total stream size
+MUST be bounded. Success MUST require `response.completed` on a successful HTTP
+response, and resources MUST be closed on every exit.
+
+#### Scenario: Fragmented successful stream
+- **WHEN** a completion-mode stream delivers a `response.completed` event across fragmented reads
+- **THEN** the result has outcome `completed`, the resolved model and measured latency
+- **AND** the upstream stream is closed before the test returns
+
+#### Scenario: HTTP 200 carries a failure
+- **WHEN** upstream returns HTTP 200 and then `response.failed`, `response.incomplete` or `error`
+- **THEN** the result retains `probeStatusCode` 200 and reports an unsuccessful outcome
+- **AND** advisory settlement does not record probe success
+
+#### Scenario: Stream ends or times out
+- **WHEN** the stream closes without a terminal event or exceeds its fixed deadline
+- **THEN** the result has outcome `incomplete` with a content-free error description
+- **AND** resources are released and advisory success is not recorded
+
+#### Scenario: Account proxy route is unavailable
+- **WHEN** the selected account's required proxy route cannot be resolved
+- **THEN** no upstream request or other-account failover occurs
+- **AND** the result reports failure with HTTP status zero
+
+### Requirement: Completion probes expose sanitized diagnostics
+
+Responses MUST retain usage and account snapshots and actual upstream HTTP
+`probeStatusCode` (zero without a response). They MUST add optional, nullable
+`model`, `outcome` (`completed`, `failed`, `incomplete`), `latencyMs`, `errorCode`
+and `errorMessage` fields. Diagnostic fields MUST NOT expose response content,
+credentials, proxy addresses or raw exception text.
+
+#### Scenario: Diagnostic response fields
+- **WHEN** a completion test finishes
+- **THEN** the response includes the resolved model, outcome and measured latency alongside snapshots
+- **AND** terminal error descriptions contain only bounded, sanitized diagnostics
+
+### Requirement: Completion error details preserve safe upstream distinctions
+
+Terminal errors MUST preserve safe upstream error codes and sanitized messages
+bounded to 512 characters. Sanitization MUST remove access tokens, Bearer
+credentials, API keys and JWTs. Non-success HTTP error reads MUST be capped at
+64 KiB and MUST NOT expose unstructured response text.
+
+#### Scenario: HTTP 200 distinguishes auth and quota errors
+- **WHEN** an HTTP 200 terminal contains error code `token_expired` or `usage_limit_reached`
+- **THEN** the result preserves that code and reports outcome `failed`
+- **AND** credential-bearing error messages are redacted before returning
+
+#### Scenario: HTTP errors contain a structured code
+- **WHEN** a non-success HTTP response contains a structured error within the fixed read limit
+- **THEN** the result preserves the actual status and safe upstream error code
+- **AND** oversized, unstructured or unreadable bodies use a fixed diagnostic
+
+### Requirement: Completion probe failures do not settle as successes
+
+Failed or incomplete completion tests MUST NOT be recorded as successful advisory
+probes, including when the observed upstream HTTP status is 200.
+
+#### Scenario: Incomplete HTTP 200 does not recover advisory health
+- **WHEN** an HTTP 200 completion test fails or stops before completion
+- **THEN** the endpoint does not record a successful advisory probe

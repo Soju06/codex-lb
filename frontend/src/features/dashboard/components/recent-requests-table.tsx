@@ -96,6 +96,8 @@ const REQUEST_KIND_LABELS: Record<string, string> = {
 export type RecentRequestsTableProps = {
   requests: RequestLog[];
   accounts: AccountSummary[];
+  /** Upstream filter labels keyed by model-source ID, used for row badges. */
+  modelSourceLabels?: ReadonlyMap<string, string>;
   total: number;
   limit: number;
   offset: number;
@@ -147,7 +149,11 @@ function RequestLogTableHead({
       startX: event.clientX,
       startWidth: measuredWidth && measuredWidth > 0 ? measuredWidth : resolvedWidth,
     };
-    event.currentTarget.setPointerCapture(event.pointerId);
+    try {
+      event.currentTarget.setPointerCapture?.(event.pointerId);
+    } catch {
+      // Synthetic pointer events in tests may not map to an active browser pointer.
+    }
   };
 
   const handlePointerMove = (event: PointerEvent<HTMLDivElement>) => {
@@ -168,8 +174,12 @@ function RequestLogTableHead({
     }
 
     resizeState.current = null;
-    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-      event.currentTarget.releasePointerCapture(event.pointerId);
+    if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+      try {
+        event.currentTarget.releasePointerCapture(event.pointerId);
+      } catch {
+        // Ignore if the pointer capture was already released or synthetic.
+      }
     }
   };
 
@@ -306,6 +316,7 @@ function formatCompactElapsed(ms: number | null | undefined): string | null {
 export function RecentRequestsTable({
   requests,
   accounts,
+  modelSourceLabels,
   total,
   limit,
   offset,
@@ -437,6 +448,19 @@ export function RecentRequestsTable({
                     ) : (
                       accountLabel
                     )}
+                    {request.modelSourceId ? (
+                      <div className="mt-1">
+                        <Badge
+                          variant="outline"
+                          className="max-w-full text-[10px] font-normal"
+                          title={request.modelSourceId}
+                        >
+                          <span className="truncate">
+                            {modelSourceLabels?.get(request.modelSourceId) ?? t("dashboard.requests.modelSourceBadge")}
+                          </span>
+                        </Badge>
+                      </div>
+                    ) : null}
                   </TableCell> : null}
                   {isColumnVisible("plan") ? <TableCell className="align-top">
                     {planType ? (
@@ -594,6 +618,14 @@ export function RecentRequestsTable({
                 copyLabel={t("dashboard.requestDetails.copyRequestId")}
                 compactCopy
               />
+              <RequestDetailField
+                label={t("dashboard.requestDetails.accountId", { defaultValue: "Account ID" })}
+                value={selectedRequest?.accountId ?? "—"}
+                mono
+                copyValue={selectedRequest?.accountId ?? undefined}
+                copyLabel={t("dashboard.requestDetails.copyAccountId", { defaultValue: "Copy account ID" })}
+                compactCopy
+              />
               <div className="grid gap-3 sm:grid-cols-3">
                 <RequestDetailField label={t("dashboard.requests.columns.status")} value={selectedRequest ? t(`dashboard.requestStatus.${selectedRequest.status}`, { defaultValue: REQUEST_STATUS_LABELS[selectedRequest.status] ?? selectedRequest.status }) : "—"} />
                 <RequestDetailField label={t("dashboard.requests.columns.model")} value={selectedRequest ? formatModelLabel(selectedRequest.model, selectedRequest.reasoningEffort, selectedRequest.actualServiceTier ?? selectedRequest.serviceTier) : "—"} mono />
@@ -616,6 +648,12 @@ export function RecentRequestsTable({
                 <RequestDetailField label={t("dashboard.requests.columns.time")} value={selectedRequest ? formatDateTimeInline(selectedRequest.requestedAt, dateDisplayFormat) : "—"} />
                 <RequestDetailField label={t("dashboard.requestDetails.errorCode")} value={selectedRequest?.errorCode ?? "—"} mono />
               </div>
+              {selectedRequest?.modelSourceId ? (
+                <div className="grid gap-3 sm:grid-cols-3">
+                  <RequestDetailField label={t("dashboard.requestDetails.modelSource")} value={selectedRequest.modelSourceId} mono />
+                  <RequestDetailField label={t("dashboard.requestDetails.modelSourceKind")} value={selectedRequest.modelSourceKind ?? "—"} mono />
+                </div>
+              ) : null}
               {selectedRequest?.upstreamProxyRouteMode ||
               selectedRequest?.upstreamProxyPoolId ||
               selectedRequest?.upstreamProxyEndpointId ||
@@ -705,6 +743,41 @@ export function RecentRequestsTable({
                 </div>
               ) : null}
             </div>
+
+            {canReadConversations ? (
+              <div className="space-y-3 rounded-md border bg-muted/30 p-4">
+                <div className="space-y-1">
+                  <h3 className="text-sm font-medium">
+                    {t("dashboard.requestDetails.historicalRouting", { defaultValue: "Historical routing" })}
+                  </h3>
+                  <p className="text-xs text-muted-foreground">
+                    {t("dashboard.requestDetails.historicalRoutingDescription", {
+                      defaultValue: "Routing recorded for this request. Current session ownership may differ.",
+                    })}
+                  </p>
+                </div>
+                <div className="grid gap-3 sm:grid-cols-3">
+                  <RequestDetailField
+                    label={t("dashboard.requestDetails.stickyKeySource", { defaultValue: "Sticky key source" })}
+                    value={selectedRequest?.stickyKeySource ?? "—"}
+                    mono
+                  />
+                  <RequestDetailField
+                    label={t("dashboard.requestDetails.stickyKind", { defaultValue: "Sticky kind" })}
+                    value={selectedRequest?.stickyKind ?? "—"}
+                    mono
+                  />
+                  <RequestDetailField
+                    label={t("dashboard.requestDetails.stickyKeyHash", { defaultValue: "Sticky key hash" })}
+                    value={selectedRequest?.stickyKeyHash ?? "—"}
+                    mono
+                    copyValue={selectedRequest?.stickyKeyHash ?? undefined}
+                    copyLabel={t("dashboard.requestDetails.copyStickyKeyHash", { defaultValue: "Copy sticky key hash" })}
+                    compactCopy
+                  />
+                </div>
+              </div>
+            ) : null}
 
             {canReadConversations ? (
               <RequestArchivePanel

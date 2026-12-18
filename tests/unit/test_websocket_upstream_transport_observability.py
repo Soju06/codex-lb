@@ -116,6 +116,7 @@ async def test_direct_websocket_connect_egress_uses_selected_installation_metada
         route: object,
         allow_direct_egress: bool,
         routing_hint: tuple[str, str | None] | None = None,
+        max_message_bytes: int | None = None,
     ) -> object:
         captured["headers"] = dict(headers)
         captured["access_token"] = access_token
@@ -123,6 +124,7 @@ async def test_direct_websocket_connect_egress_uses_selected_installation_metada
         captured["route"] = route
         captured["allow_direct_egress"] = allow_direct_egress
         captured["routing_hint"] = routing_hint
+        captured["max_message_bytes"] = max_message_bytes
         return expected_upstream
 
     class _DirectWebSocketFacade(_DummyFacade):
@@ -161,6 +163,7 @@ async def test_direct_websocket_connect_egress_uses_selected_installation_metada
     assert captured["route"] is None
     assert captured["allow_direct_egress"] is True
     assert captured["routing_hint"] is None
+    assert captured["max_message_bytes"] is None
     upstream_headers = cast(dict[str, str], captured["headers"])
     assert "x-codex-installation-id" not in upstream_headers
     assert json.loads(upstream_headers["x-codex-turn-metadata"]) == {
@@ -222,6 +225,7 @@ async def test_websocket_finalizer_records_bridge_upstream_transport_and_metric(
             "input_tokens": None,
             "output_tokens": None,
             "cached_input_tokens": None,
+            "cache_write_input_tokens": None,
             "reasoning_tokens": None,
             "reasoning_effort": None,
             "transport": "http",

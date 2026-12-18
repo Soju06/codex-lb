@@ -53,16 +53,27 @@ The proxy account selector SHALL support a `sequential_drain` routing strategy. 
 - **THEN** the selector chooses the next-lowest usable capacity account
 
 ### Requirement: Reset drain routing
-The proxy account selector SHALL support a `reset_drain` routing strategy. The strategy SHALL evaluate only accounts that pass the existing eligibility, model-plan, quota, cooldown, circuit-breaker, and budget-safety gates, then prefer usable accounts whose secondary quota reset is nearest. When secondary reset data is unavailable, it SHALL fall back to the primary reset time. Within the same reset bucket, it SHALL prefer the account with more remaining usable quota.
+The proxy account selector SHALL support `reset_drain` for accounts passing the existing eligibility, model-plan, quota, cooldown, circuit-breaker, and budget-safety gates. It SHALL prefer the earliest whole-hour reset bucket relative to selection time, using the secondary reset or primary reset when secondary reset data is unavailable. Within a bucket it SHALL prefer the account with more remaining usable quota.
 
 #### Scenario: Soonest resetting usable account is selected
 - **GIVEN** multiple healthy eligible accounts with usable quota
-- **AND** their secondary quota windows reset at different times
+- **AND** their secondary quota windows reset in different whole-hour buckets
 - **WHEN** account selection uses `reset_drain`
-- **THEN** the usable account with the nearest secondary reset is selected
+- **THEN** the usable account in the earliest reset bucket is selected
+
+#### Scenario: Earlier same-day reset outranks remaining quota
+- **GIVEN** two healthy eligible accounts reset in 2 hours and 20 hours respectively
+- **AND** the account resetting in 2 hours has less remaining usable quota
+- **WHEN** account selection uses `reset_drain`
+- **THEN** the account resetting in 2 hours is selected
+
+#### Scenario: Whole-hour boundary separates reset buckets
+- **GIVEN** two healthy eligible accounts reset in 3599 seconds and 3600 seconds respectively
+- **WHEN** account selection uses `reset_drain`
+- **THEN** the account resetting in 3599 seconds is selected regardless of the other account's higher remaining quota
 
 #### Scenario: Same-reset accounts drain higher remaining quota first
-- **GIVEN** multiple healthy eligible accounts in the same reset bucket
+- **GIVEN** multiple healthy eligible accounts in the same whole-hour reset bucket
 - **WHEN** account selection uses `reset_drain`
 - **THEN** the account with more remaining usable quota is selected
 
@@ -283,18 +294,18 @@ When a fresh applicable exhausted sample omits reset metadata, an elapsed fallba
 
 ### Requirement: Upstream rejections of the request payload are account neutral
 
-When upstream rejects a request because of the request payload itself, the proxy MUST NOT mutate the selected account's health: it MUST NOT record a transient account error, a rate-limit penalty, a quota penalty, or a permanent failure for that account. An upstream failure qualifies as a payload rejection only when it would reproduce identically on every account. The proxy MUST decide membership from the classified upstream message, never from the `invalid_request_error` code alone, and MUST require the upstream HTTP status to be 400 whenever a status is known. An upstream missing-tool-output rejection — the `invalid_request_error` whose message identifies a tool call with no matching tool output — MUST qualify. The proxy MUST also leave account health untouched for the model-entitlement rejection `The '<model>' model is not supported when using Codex with a ChatGPT account.`: that rejection is scoped to the named model and is not evidence about the account's ability to serve the models it is entitled to. Because upstream delivers that rejection on the streaming path with neither an error `code` nor an error `type`, which normalizes to the `upstream_error` fallback, the proxy MUST decide it from the message and the 400 status alone and MUST NOT require a particular normalized error code. Skipping the penalty MUST be logged so the decision is observable, and MUST NOT change the failure classification, the failover decision, or the status and body returned to the client.
+Payload-wide rejections that would reproduce identically on every account MUST leave account health unchanged. The proxy MUST decide membership from the classified message, not the `invalid_request_error` code alone, and require HTTP 400 when a status is known. Exact `model_not_found` is model-scoped when it reaches health classification, regardless of status. Code-less legacy entitlement messages remain status-scoped; generic HTTP 5xx normalization to `server_error` keeps existing health handling. Neutrality MUST be logged and MUST NOT change failure classification, failover, or client status/body.
 
 #### Scenario: Missing-tool-output rejection leaves account health untouched
 
-- **GIVEN** account A is selected for a request whose input references a tool call with no matching tool output
+- **GIVEN** account A is selected for input with a tool call missing its matching tool output
 - **WHEN** upstream returns HTTP 400 `invalid_request_error` with a missing-tool-output message
-- **THEN** the proxy does not increment account A's transient error count and does not mark it rate-limited, quota-exceeded, or permanently failed
-- **AND** the failure is still classified `non_retryable` and surfaced to the client unchanged
+- **THEN** account A receives no transient error, rate-limit, quota, or permanent-failure update
+- **AND** the original non-retryable error is surfaced unchanged
 
 #### Scenario: Repeated client payload rejection cannot starve unrelated sessions
 
-- **GIVEN** one client repeatedly re-sends the same payload that upstream rejects for a missing tool output
+- **GIVEN** one client repeatedly re-sends the same payload rejected for missing tool output
 - **WHEN** those requests are served by accounts shared with other sessions
 - **THEN** no serving account enters error backoff because of that payload
 - **AND** a session hard-pinned to one of those accounts is not failed with a saturated-hard-affinity selection error caused by that payload
@@ -302,35 +313,59 @@ When upstream rejects a request because of the request payload itself, the proxy
 #### Scenario: Model-entitlement rejection leaves account health untouched
 
 - **GIVEN** account A is selected for a model it is not entitled to use
-- **WHEN** upstream returns HTTP 400 stating the model is not supported when using Codex with a ChatGPT account, with the error code normalized to `upstream_error` or to `invalid_request_error`
-- **THEN** the proxy does not increment account A's transient error count and does not mark it rate-limited, quota-exceeded, or permanently failed
+- **WHEN** upstream returns the legacy message with no upstream code or type and HTTP 400 (locally normalized to `upstream_error` or `invalid_request_error`), or a statusless stream frame
+- **THEN** account A receives no health penalty
 - **AND** the skip is logged
 
 #### Scenario: Model-entitlement rejection still fails over
 
 - **GIVEN** account A returned the model-entitlement rejection for the requested model
 - **WHEN** the proxy classifies that failure
-- **THEN** the classification and failover decision are unchanged, so an account with a different entitlement is still attempted
-- **AND** the status and body returned to the client when every attempt is exhausted are unchanged
+- **THEN** the classification and failover decision remain unchanged, so an account with a different entitlement is still attempted
+- **AND** status and body returned when every attempt is exhausted remain unchanged
 
 #### Scenario: A model no source can serve cannot poison subscription accounts
 
-- **GIVEN** a model that resolves to no enabled model source and therefore reaches subscription account selection
-- **WHEN** a client polls that model repeatedly and every subscription account returns the model-entitlement rejection
+- **GIVEN** a model resolves to no enabled source and therefore reaches subscription account selection
+- **WHEN** a client polls repeatedly and every subscription account returns the legacy entitlement rejection
 - **THEN** no serving account enters error backoff because of those rejections
 - **AND** unrelated traffic hard-pinned to those accounts is not denied with a continuity-owner-unavailable or no-available-accounts selection error caused by them
 
+#### Scenario: Exact model_not_found code is health-neutral
+
+- **GIVEN** account A is selected
+- **WHEN** health classification receives exact code `model_not_found` with a non-400 status
+- **THEN** account A receives no transient error, rate-limit, quota, or permanent-failure update
+
 #### Scenario: Model-entitlement rejection still penalizes the account
 
-- **GIVEN** account A is selected for a request
-- **WHEN** upstream fails with a non-400 status whose message matches the model-entitlement rejection
-- **THEN** the proxy records the account-health penalty for account A as before, because only a genuine HTTP 400 qualifies as the model-scoped rejection
+- **GIVEN** account A is selected and no exact `model_not_found` code is present
+- **WHEN** upstream returns a non-400 failure with the legacy entitlement message
+- **THEN** account A's existing health penalty remains in effect; only HTTP 400 qualifies for legacy message-based neutrality
 
 #### Scenario: A genuine upstream failure still penalizes the account
 
-- **GIVEN** account A is selected for a request
-- **WHEN** upstream fails with an `upstream_error` whose message is not the model-entitlement rejection
-- **THEN** the proxy records the account-health penalty for account A as before
+- **GIVEN** account A is selected
+- **WHEN** upstream returns `upstream_error` with a different message
+- **THEN** account A receives the existing health penalty
+
+### Requirement: Compact model rejection failover preserves payload ownership
+
+Compact `model_not_found` failover MUST require the serialized compact body to pass the account-neutral replay check. Non-neutral compact requests MUST stay on the selected account; the rejection remains health-neutral.
+
+#### Scenario: Non-neutral compact request stays on its account
+
+- **GIVEN** a compact payload contains an account-bound reasoning item
+- **WHEN** the selected account returns `model_not_found` and another account is eligible
+- **THEN** the request is not sent to another account
+- **AND** the original model rejection is returned without an account-health penalty
+
+#### Scenario: Neutral compact request may use another entitlement
+
+- **GIVEN** a compact payload passes the account-neutral replay check
+- **WHEN** the selected account returns `model_not_found` before output and another account is eligible
+- **THEN** bounded failover may select that account without penalizing the rejected account
+
 
 ### Requirement: Stale in-memory account sessions must not stay routable
 
@@ -1231,3 +1266,53 @@ When upstream answers a stream dispatch for a selected account with HTTP 429 who
 - **THEN** the burst cooldown for account A is engaged immediately, before the replacement dispatch or backoff wait
 - **AND** the deferred transient penalty, written after settlement, does not extend the cooldown deadline
 
+### Requirement: Direct WebSocket dispatch respects account availability
+
+Before forwarding each new response.create frame on a direct WebSocket, the service MUST check the cluster-coherent routing-unavailable state after admission and capacity waits. If its socket account is unavailable, it MUST reject that unsent request, release its API-key and response-create reservations, and record the failure. It MUST NOT dispatch it upstream, select another account, discard its context anchors, close the shared socket, or interrupt already dispatched responses. A request whose client supplied previous_response_id MUST receive previous_response_owner_unavailable; other requests MUST receive preferred_account_unavailable. The rejection log MUST survive account deletion and MUST NOT reference an account that did not accept the frame. The check MUST NOT add a per-frame database read. After reactivation, a valid continuation MUST be able to reuse the same open upstream and unchanged previous_response_id without full history retransmission.
+
+#### Scenario: Pause blocks the next continuation
+- **GIVEN** a direct WebSocket has completed a response on account A
+- **AND** A is subsequently paused
+- **WHEN** the client submits a delta referring to that response
+- **THEN** only the new request fails with previous_response_owner_unavailable
+- **AND** the frame is not sent upstream and account A's socket and anchors remain intact
+
+#### Scenario: Reactivation resumes without replay
+- **GIVEN** a continuation was rejected because account A was paused
+- **WHEN** A is reactivated and the client resubmits that continuation on the same socket
+- **THEN** the original upstream receives its unchanged parent and delta only
+- **AND** no alternate account is selected
+
+#### Scenario: Pause during admission
+- **GIVEN** a new response-create waits for capacity on an open socket
+- **WHEN** its account becomes unavailable before dispatch
+- **THEN** the request is rejected and all of its reservations are released
+
+#### Scenario: Existing response drains while new work is rejected
+- **GIVEN** account A already has a response streaming on the socket
+- **WHEN** A is paused and another response-create arrives
+- **THEN** only the unsent request is rejected and the existing response can complete
+
+#### Scenario: Fresh frames are also blocked
+- **GIVEN** an open socket belongs to unavailable account A
+- **WHEN** a response-create without previous_response_id arrives
+- **THEN** it fails with preferred_account_unavailable without dispatch or account switching
+
+### Requirement: New direct WebSockets can use newly imported accounts
+
+On a new socket's first response-create, a missing account in the routing
+snapshot MAY trigger a bounded committed-status read after admission. The
+observation MUST preserve newer pause and removal decisions. A missing or
+unavailable row MUST fail closed. Later frames MUST use the routing cache.
+
+#### Scenario: A fresh import is missing from a stale routing snapshot
+
+- **GIVEN** the socket selected a newly imported account absent from the routing snapshot
+- **WHEN** its first response-create reaches dispatch and the committed row is routable
+- **THEN** the first frame can dispatch and subsequent frames use the cache
+
+#### Scenario: The selected account becomes unavailable before its first send
+
+- **GIVEN** a new socket selected an account absent from the routing snapshot
+- **WHEN** committed status or a newer cache mark indicates unavailability before dispatch
+- **THEN** the unsent request is rejected without sending a frame

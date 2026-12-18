@@ -7,6 +7,7 @@ type RequestOptions = {
   body?: unknown;
   headers?: HeadersInit;
   signal?: AbortSignal;
+  timeoutMs?: number;
   credentials?: RequestCredentials;
   cache?: RequestCache;
   suppressUnauthorizedHandler?: boolean;
@@ -161,6 +162,57 @@ function parseApiErrorPayload(payload: unknown): {
   };
 }
 
+function toRequestFailureError(error: unknown, didTimeOut: boolean): ApiError {
+  if (didTimeOut) {
+    return new ApiError({
+      status: 0,
+      code: "timeout",
+      message: "Request timed out",
+      details: error,
+    });
+  }
+  return new ApiError({
+    status: 0,
+    code: "network_error",
+    message: error instanceof Error ? error.message : "Network request failed",
+    details: error,
+  });
+}
+
+function createRequestAbortState(
+  signal?: AbortSignal,
+  timeoutMs?: number,
+): {
+  signal: AbortSignal | undefined;
+  didTimeOut: () => boolean;
+  cleanup: () => void;
+} {
+  if (signal?.aborted || timeoutMs === undefined || !Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    return { signal, didTimeOut: () => false, cleanup: () => {} };
+  }
+  const controller = new AbortController();
+  let timedOut = false;
+  let onExternalAbort: (() => void) | undefined;
+  if (signal) {
+    onExternalAbort = () => controller.abort(signal.reason);
+    signal.addEventListener("abort", onExternalAbort, { once: true });
+  }
+  const timeoutId = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+  return {
+    signal: controller.signal,
+    didTimeOut: () => timedOut,
+    cleanup: () => {
+      clearTimeout(timeoutId);
+      if (signal && onExternalAbort) {
+        signal.removeEventListener("abort", onExternalAbort);
+      }
+    },
+  };
+}
+
 async function request(
   method: HttpMethod,
   url: string,
@@ -188,30 +240,36 @@ async function request<T>(
     headers.set("Accept", JSON_CONTENT_TYPE);
   }
 
+  const abortState = createRequestAbortState(options?.signal, options?.timeoutMs);
   let response: Response;
+  let payload: unknown;
   try {
-    response = await fetch(url, {
-      method,
-      body: requestBody.body,
-      headers,
-      signal: options?.signal,
-      credentials: options?.credentials ?? "same-origin",
-      cache: options?.cache,
-    });
-  } catch (error) {
-    throw new ApiError({
-      status: 0,
-      code: "network_error",
-      message: error instanceof Error ? error.message : "Network request failed",
-      details: error,
-    });
+    try {
+      response = await fetch(url, {
+        method,
+        body: requestBody.body,
+        headers,
+        signal: abortState.signal,
+        credentials: options?.credentials ?? "same-origin",
+        cache: options?.cache,
+      });
+    } catch (error) {
+      throw toRequestFailureError(error, abortState.didTimeOut());
+    }
+
+    if (response.status === 401 && !options?.suppressUnauthorizedHandler) {
+      unauthorizedHandler?.();
+    }
+
+    try {
+      payload = await readJsonPayload(response);
+    } catch (error) {
+      throw toRequestFailureError(error, abortState.didTimeOut());
+    }
+  } finally {
+    abortState.cleanup();
   }
 
-  if (response.status === 401 && !options?.suppressUnauthorizedHandler) {
-    unauthorizedHandler?.();
-  }
-
-  const payload = await readJsonPayload(response);
   if (!response.ok) {
     const parsedError = parseApiErrorPayload(payload);
     // A sensitive mutation wants a recent re-verification: run the shared
@@ -244,7 +302,7 @@ async function request<T>(
   const parsed = schema.safeParse(payload);
   if (!parsed.success) {
     if (import.meta.env.DEV) {
-      console.error(`Zod schema mismatch for ${method} ${url}`, parsed.error.format(), payload);
+      console.error("Zod schema mismatch for %s %s", method, url, parsed.error.format(), payload);
     }
     throw new ApiError({
       status: response.status,

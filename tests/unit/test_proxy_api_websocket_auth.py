@@ -322,37 +322,58 @@ async def test_websocket_auth_uses_raw_peer_and_identity_consensus(
     assert json.loads(cast(bytes, response.body))["error"]["code"] == "invalid_api_key"
 
 
+@pytest.mark.parametrize("authorization", [None, "Bearer native-token", "Bearer sk-clb-fixture"])
 @pytest.mark.asyncio
-async def test_validate_internal_bridge_api_key_allows_auth_disabled_remote_request(monkeypatch):
-    async def fake_settings():
-        return SimpleNamespace(api_key_auth_enabled=False)
+async def test_websocket_auth_applies_optional_proxy_key(monkeypatch, authorization):
+    _configure_disabled_proxy_auth(monkeypatch, trusted_proxy_cidr="127.0.0.1/32", socket_allowlist_cidr="127.0.0.1/32")
+    key = SimpleNamespace(assigned_account_ids=["fixture-account"])
+    validate = AsyncMock(return_value=key)
+    monkeypatch.setattr(auth_dependencies, "_validate_api_key_token", validate)
+    headers = [(b"host", b"localhost")]
+    if authorization is not None:
+        headers.append((b"authorization", authorization.encode()))
 
+    api_key, response = await _validate_proxy_websocket_through_projection(raw_host="127.0.0.1", headers=headers)
+
+    assert response is None
+    if authorization == "Bearer sk-clb-fixture":
+        assert api_key is key
+        validate.assert_awaited_once_with("sk-clb-fixture")
+    else:
+        assert api_key is None
+        validate.assert_not_awaited()
+
+
+@pytest.mark.parametrize("authorization", [None, "Bearer sk-clb-fixture"])
+@pytest.mark.asyncio
+async def test_validate_internal_bridge_api_key_revalidates_optional_proxy_key(monkeypatch, authorization):
+    _configure_disabled_proxy_auth(monkeypatch, trusted_proxy_cidr="127.0.0.1/32", socket_allowlist_cidr="")
+    key = SimpleNamespace(assigned_account_ids=["fixture-account"])
+    validate = AsyncMock(return_value=key)
+    monkeypatch.setattr(auth_dependencies, "_validate_api_key_token", validate)
     request = Request(
         {
             "type": "http",
             "method": "POST",
             "path": "/internal/bridge/responses",
-            "headers": [],
+            "headers": [(b"authorization", authorization.encode())] if authorization else [],
             "client": ("10.0.0.12", 12345),
         }
     )
 
-    async def pass_auth(authorization: str | None, *, request: Request | None = None):
-        assert authorization is None
-        assert request is not None
-        return None
-
-    monkeypatch.setattr(proxy_api_module, "get_settings_cache", lambda: SimpleNamespace(get=fake_settings))
-    monkeypatch.setattr(proxy_api_module, "validate_proxy_api_key_authorization", pass_auth)
-
     api_key, response = await proxy_api_module._validate_internal_bridge_api_key(request)
 
-    assert api_key is None
     assert response is None
+    if authorization:
+        assert api_key is key
+        validate.assert_awaited_once_with("sk-clb-fixture")
+    else:
+        assert api_key is None
+        validate.assert_not_awaited()
 
 
 @pytest.mark.asyncio
-async def test_validate_internal_bridge_api_key_preserves_local_request_exemption(monkeypatch):
+async def test_validate_internal_bridge_api_key_requires_key_when_global_auth_enabled(monkeypatch):
     async def fake_settings():
         return SimpleNamespace(api_key_auth_enabled=True)
 
@@ -366,18 +387,13 @@ async def test_validate_internal_bridge_api_key_preserves_local_request_exemptio
         }
     )
 
-    async def pass_auth(authorization: str | None, *, request: Request | None = None):
-        assert authorization is None
-        assert request is not None
-        return None
-
-    monkeypatch.setattr(proxy_api_module, "get_settings_cache", lambda: SimpleNamespace(get=fake_settings))
-    monkeypatch.setattr(proxy_api_module, "validate_proxy_api_key_authorization", pass_auth)
+    monkeypatch.setattr(auth_dependencies, "get_settings_cache", lambda: SimpleNamespace(get=fake_settings))
 
     api_key, response = await proxy_api_module._validate_internal_bridge_api_key(request)
 
     assert api_key is None
-    assert response is None
+    assert response is not None
+    assert response.status_code == 401
 
 
 @pytest.mark.asyncio

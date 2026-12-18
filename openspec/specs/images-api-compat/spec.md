@@ -150,7 +150,7 @@ The system SHALL emit structured route-completion logs and Prometheus metrics fo
 
 The system SHALL expose `POST /backend-api/codex/images/generations` and
 `POST /backend-api/codex/images/edits` as Codex-base equivalents of the
-existing `/v1/images/generations` and `/v1/images/edits` handlers. The edit
+existing `/v1/images/generations` and `/v1/images/edits` handlers. Non-streaming `gpt-image-2` requests MUST use the matching native Codex Images POST endpoint, without a Responses host or a second dispatch through Responses. Streaming and legacy models SHALL retain the Responses adapter. The edit
 route MUST accept Codex's JSON `images` array, whose entries contain base64
 `image_url` data URLs, and decode those entries before it delegates to the
 existing edit pipeline. The aliases MUST apply the same authentication,
@@ -158,6 +158,18 @@ validation, account-routing, observability, response-shape, and error-envelope
 behavior as their `/v1` counterparts. The aliases MUST NOT be included in the
 OpenAPI schema because `/v1/images/*` remains the canonical OpenAI-compatible
 surface.
+
+#### Scenario: Native JSON edit or generation
+
+- **WHEN** a scoped key requests a non-streaming GPT Image 2 generation or edit
+- **THEN** the selected account sends the validated JSON to the matching Images endpoint, and the proxy records image usage and settles the reservation once
+- **AND** an upstream failure releases the reservation without replay through Responses
+
+#### Scenario: Native image diagnostics and accounting
+
+- **WHEN** a native image request succeeds or returns an upstream HTTP error
+- **THEN** the proxy SHALL forward a safe `x-codex-imagegen-request-id` when supplied, without replacing the proxy request ID or forwarding unrelated upstream headers
+- **AND** the request log SHALL use the effective image model selected after key enforcement
 
 #### Scenario: Codex-base image generation uses the existing handler
 
@@ -274,16 +286,21 @@ The Codex-base and `/v1` image generation and edit routes MUST require a valid p
 - **THEN** the route retains its existing authentication, validation, account-routing, observability, and response behavior
 
 ### Requirement: Internal host selection
-Images generation and edit routes MUST select the first candidate with nonempty registry plan visibility and no suppression, ordered as `gpt-5.6-luna`, `gpt-5.5`. If none qualifies, they MUST use `gpt-5.6-luna`. Public image model IDs MUST remain unchanged.
+Only routes using the Responses adapter MUST select the first visible, unsuppressed host in this order: `gpt-5.6-sol`, `gpt-6-astra`, `gpt-5.5`. For account-scoped API keys, selection MUST consider only candidates compatible with the key's selectable assigned accounts. If none qualifies, they MUST use `gpt-5.6-sol`. The public image model and default account-probe host order MUST remain unchanged.
 
 #### Scenario: Cold registry prefers the current host
 - **WHEN** the registry uses the bootstrap catalog
-- **THEN** the internal model is `gpt-5.6-luna`
+- **THEN** the resolver applies the same Images candidate order and fallback as for a populated registry
 
 #### Scenario: Preferred model unavailable in registry
 - **WHEN** only `gpt-5.5` has registry plan visibility without suppression
 - **THEN** the internal model is `gpt-5.5`
 
+#### Scenario: Account-scoped API key selects a compatible host
+- **GIVEN** `gpt-5.6-sol` is visible only for `pro` accounts and `gpt-5.5` is visible for `plus` accounts
+- **WHEN** an API key scoped to a `plus` account sends an Images request
+- **THEN** the internal model is `gpt-5.5`
+
 #### Scenario: No candidate qualifies
-- **WHEN** neither candidate has plan visibility without suppression
-- **THEN** the selected host is `gpt-5.6-luna` and existing downstream error handling applies
+- **WHEN** no Images candidate has plan visibility without suppression
+- **THEN** the selected host is `gpt-5.6-sol` and existing downstream error handling applies

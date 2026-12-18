@@ -81,6 +81,27 @@ class TestV1ImageResponse:
         assert dumped["data"][1] == {"b64_json": "d29ybGQ="}
         assert dumped["usage"] == {"input_tokens": 10, "output_tokens": 20, "total_tokens": 30}
 
+    @pytest.mark.parametrize(
+        ("raw_cached_tokens", "expected"),
+        [
+            (12, 12),
+            (12.0, 12),
+            (10**400, 10**400),
+            (True, None),
+            (float("inf"), None),
+            (float("-inf"), None),
+            (float("nan"), None),
+            (1e400, None),
+        ],
+    )
+    def test_usage_cached_tokens_handles_non_finite_and_invalid_values(
+        self,
+        raw_cached_tokens: object,
+        expected: int | None,
+    ) -> None:
+        usage = V1ImageUsage.model_construct(input_tokens_details={"cached_tokens": raw_cached_tokens})
+        assert usage.cached_tokens == expected
+
 
 # ---------------------------------------------------------------------------
 # is_supported_image_model
@@ -216,15 +237,31 @@ class TestValidateImageRequestParameters:
 
     @pytest.mark.parametrize(
         "background,expect_ok",
-        [("auto", True), ("opaque", True), ("transparent", False), ("plaid", False)],
+        [("auto", True), ("opaque", True), ("transparent", True), ("plaid", False)],
     )
-    def test_gpt_image_2_rejects_transparent_background(self, background: str, expect_ok: bool) -> None:
+    def test_gpt_image_2_background_validation(self, background: str, expect_ok: bool) -> None:
+        """Accept supported backgrounds and identify invalid background values."""
         if expect_ok:
             _validate_default(background=background)
         else:
             with pytest.raises(ClientPayloadError) as excinfo:
                 _validate_default(background=background)
             assert excinfo.value.param == "background"
+
+    @pytest.mark.parametrize("is_edit", [False, True])
+    @pytest.mark.parametrize("output_format", ["png", "webp"])
+    def test_gpt_image_2_transparent_formats(self, is_edit: bool, output_format: str) -> None:
+        """Allow alpha-capable PNG and WebP output for both generation and editing."""
+        _validate_default(background="transparent", output_format=output_format, is_edit=is_edit)
+
+    @pytest.mark.parametrize("model", ["gpt-image-2", "gpt-image-1.5", "gpt-image-1", "gpt-image-1-mini"])
+    @pytest.mark.parametrize("is_edit", [False, True])
+    def test_transparent_jpeg_rejected(self, model: str, is_edit: bool) -> None:
+        """Reject transparent JPEG output for every supported model and operation."""
+        with pytest.raises(ClientPayloadError) as excinfo:
+            _validate_default(model=model, background="transparent", output_format="jpeg", is_edit=is_edit)
+        assert excinfo.value.param == "output_format"
+        assert "png or webp" in str(excinfo.value)
 
     def test_gpt_image_2_rejects_input_fidelity(self) -> None:
         with pytest.raises(ClientPayloadError) as excinfo:
@@ -345,6 +382,7 @@ class TestImagePricingPresent:
             input_tokens = 1000
             output_tokens = 500
             cached_input_tokens = None
+            cache_write_input_tokens = None
             reasoning_tokens = None
             cost_usd = None
 

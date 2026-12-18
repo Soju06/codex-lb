@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import AsyncGenerator, Collection
 from contextlib import asynccontextmanager
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock
@@ -11,9 +12,12 @@ from unittest.mock import AsyncMock
 import pytest
 
 import app.modules.proxy.load_balancer as load_balancer_module
+from app.core.balancer import AccountState
 from app.db.models import Account, AccountStatus, StickySession, StickySessionKind, UsageHistory
 from app.modules.accounts.repository import AccountsRepository
 from app.modules.api_keys.repository import ApiKeysRepository
+from app.modules.proxy._load_balancer.quota_selection import weekly_quota
+from app.modules.proxy._load_balancer.sticky_selection import _select_account_preferring_budget_safe
 from app.modules.proxy.account_cache import AccountSelectionCache
 from app.modules.proxy.load_balancer import AccountConcurrencyCaps, AccountSelection, LoadBalancer
 from app.modules.proxy.repo_bundle import ProxyRepositories
@@ -320,6 +324,63 @@ async def test_public_selection_applies_candidate_gates(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("account_ids", "expected_ids"),
+    [(None, ["paused", "unauthorized", "ineligible"]), ([], []), (["ineligible"], ["ineligible"])],
+)
+async def test_list_continuity_owner_candidates_filters_only_assignment(
+    selection_cache: AccountSelectionCache,
+    monkeypatch: pytest.MonkeyPatch,
+    account_ids: list[str] | None,
+    expected_ids: list[str],
+) -> None:
+    paused = _account("paused", security_work_authorized=True)
+    paused.status = AccountStatus.PAUSED
+    unauthorized = _account("unauthorized")
+    ineligible = _account("ineligible")
+    ineligible.plan_type = "free"
+    ineligible.status = AccountStatus.QUOTA_EXCEEDED
+    balancer, accounts_repo, usage_repo, sticky_repo = _balancer([paused, unauthorized, ineligible], selection_cache)
+    load_inputs = AsyncMock(side_effect=AssertionError("Owner lookup must not load routing inputs"))
+    monkeypatch.setattr(balancer, "_load_selection_inputs", load_inputs)
+    acquire_lease = AsyncMock(side_effect=AssertionError("Owner lookup must not acquire leases"))
+    monkeypatch.setattr(balancer, "acquire_account_lease", acquire_lease)
+
+    candidates = await balancer.list_continuity_owner_candidates(account_ids=account_ids)
+
+    assert [account.id for account in candidates] == expected_ids
+    assert all(candidate is not original for candidate in candidates for original in accounts_repo.accounts)
+    load_inputs.assert_not_awaited()
+    acquire_lease.assert_not_awaited()
+    assert usage_repo.calls == {"primary": 0, "secondary": 0, "monthly": 0}
+    assert sticky_repo.get_calls == 0
+
+
+@pytest.mark.asyncio
+async def test_list_continuity_owner_candidates_returns_fresh_detached_snapshots(
+    selection_cache: AccountSelectionCache,
+) -> None:
+    owner = _account("owner")
+    balancer, accounts_repo, _, _ = _balancer([owner], selection_cache)
+
+    first = await balancer.list_continuity_owner_candidates()
+    first[0].status = AccountStatus.DEACTIVATED
+    assert owner.status == AccountStatus.ACTIVE
+
+    owner.status = AccountStatus.PAUSED
+    second_owner = _account("second")
+    accounts_repo.accounts.append(second_owner)
+    second = await balancer.list_continuity_owner_candidates()
+
+    assert accounts_repo.list_calls == 2
+    assert [account.id for account in second] == ["owner", "second"]
+    assert second[0].status == AccountStatus.PAUSED
+    assert first[0].status == AccountStatus.DEACTIVATED
+    assert second[0] is not owner
+    assert second[0] is not first[0]
+
+
+@pytest.mark.asyncio
 async def test_required_continuity_owner_miss_does_not_mark_healthy_pool_degraded(
     selection_cache: AccountSelectionCache,
     monkeypatch: pytest.MonkeyPatch,
@@ -347,6 +408,127 @@ async def test_required_continuity_owner_miss_does_not_mark_healthy_pool_degrade
     assert selection.error_code == load_balancer_module.CONTINUITY_OWNER_UNAVAILABLE
     assert degraded_reasons == []
     assert normal_calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("required_continuity_owner", [False, True], ids=["ownership-constraint", "continuity-owner"])
+@pytest.mark.parametrize("sticky", [False, True], ids=["unbound", "sticky"])
+async def test_required_continuity_owner_in_transient_backoff_is_still_admitted(
+    selection_cache: AccountSelectionCache,
+    required_continuity_owner: bool,
+    sticky: bool,
+) -> None:
+    """The unbound path narrows to the owner, so its backoff must not kill the turn.
+
+    ``run_unbound_selection_path`` calls ``_prepare_sticky_selection_states``
+    with ``required_account_id``, which leaves a pool of exactly one account.
+    A bounded transient backoff on that owner then empties the pool and the
+    turn dies as ``continuity_owner_unavailable`` even though the account is
+    ACTIVE and merely serving a backoff it would leave in seconds.
+    """
+    owner = _account("contract-backoff-owner")
+    available_alternate = _account("contract-backoff-alternate")
+    balancer, _, _, _ = _balancer([owner, available_alternate], selection_cache)
+    balancer._runtime[owner.id] = load_balancer_module.RuntimeState(
+        error_count=5,
+        last_error_at=time.time() - 1.0,
+    )
+
+    selection = await balancer.select_account(
+        "contract-owner-with-soft-key" if sticky else None,
+        sticky_kind=StickySessionKind.PROMPT_CACHE if sticky else None,
+        required_account_id=owner.id,
+        required_account_is_ownership_constraint=not required_continuity_owner,
+        required_continuity_owner=required_continuity_owner,
+        lease_kind="stream",
+    )
+
+    assert selection.account is not None
+    assert selection.account.id == owner.id
+    assert selection.error_code is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sticky", [False, True], ids=["unbound", "soft-sticky"])
+@pytest.mark.parametrize("routing_strategy", ["usage_weighted", "single_account"])
+async def test_non_owner_account_restrictions_respect_transient_backoff(
+    selection_cache: AccountSelectionCache,
+    sticky: bool,
+    routing_strategy: load_balancer_module.RoutingStrategy,
+) -> None:
+    preferred = _account("contract-backed-off-preference")
+    alternate = _account("contract-healthy-alternate")
+    balancer, _, _, sticky_repo = _balancer([preferred, alternate], selection_cache)
+    if sticky:
+        sticky_repo.account_id = preferred.id
+    balancer._runtime[preferred.id] = load_balancer_module.RuntimeState(
+        error_count=5,
+        last_error_at=time.time() - 1.0,
+    )
+    sticky_key = "contract-soft-preference" if sticky else None
+    sticky_kind = StickySessionKind.PROMPT_CACHE if sticky else None
+
+    selected = await balancer.select_account(
+        sticky_key,
+        sticky_kind=sticky_kind,
+        required_account_id=preferred.id,
+        routing_strategy=routing_strategy,
+    )
+    assert selected.account is None
+
+    if routing_strategy == "usage_weighted":
+        fallback = await balancer.select_account(sticky_key, sticky_kind=sticky_kind, routing_strategy=routing_strategy)
+        assert fallback.account is not None and fallback.account.id == alternate.id
+
+
+@pytest.mark.asyncio
+async def test_unbound_sole_account_respects_transient_backoff(selection_cache: AccountSelectionCache) -> None:
+    account = _account("contract-only-backed-off-account")
+    balancer, _, _, _ = _balancer([account], selection_cache)
+    balancer._runtime[account.id] = load_balancer_module.RuntimeState(
+        error_count=5,
+        last_error_at=time.time() - 1.0,
+    )
+
+    selected = await balancer.select_account()
+    assert selected.account is None
+
+
+@pytest.mark.asyncio
+async def test_proven_sticky_owner_in_transient_backoff_is_still_admitted(
+    selection_cache: AccountSelectionCache,
+) -> None:
+    owner = _account("contract-backoff-sticky-owner")
+    alternate = _account("contract-backoff-sticky-alternate")
+    balancer, _, _, sticky_repo = _balancer([owner, alternate], selection_cache)
+    sticky_repo.account_id = owner.id
+    balancer._runtime[owner.id] = load_balancer_module.RuntimeState(
+        error_count=5,
+        last_error_at=time.time() - 1.0,
+    )
+
+    selected = await balancer.select_account("contract-hard-owner", sticky_kind=StickySessionKind.CODEX_SESSION)
+    assert selected.account is not None and selected.account.id == owner.id
+    assert sticky_repo.account_id == owner.id
+
+
+@pytest.mark.asyncio
+async def test_required_continuity_owner_paused_still_fails_closed(
+    selection_cache: AccountSelectionCache,
+) -> None:
+    owner = _account("contract-paused-owner")
+    owner.status = AccountStatus.PAUSED
+    available_alternate = _account("contract-paused-alternate")
+    balancer, _, _, _ = _balancer([owner, available_alternate], selection_cache)
+
+    selection = await balancer.select_account(
+        required_account_id=owner.id,
+        required_continuity_owner=True,
+        lease_kind="stream",
+    )
+
+    assert selection.account is None
+    assert selection.error_code == load_balancer_module.CONTINUITY_OWNER_UNAVAILABLE
 
 
 @pytest.mark.asyncio
@@ -981,3 +1163,104 @@ async def test_non_sticky_cache_generation_change_reselects_and_releases_once(
 
     await balancer.release_account_lease(selection.lease)
     assert await balancer.account_pressure_snapshot(account.id) == (0, 0, 0.0)
+
+
+@pytest.mark.parametrize(("plan", "full"), [("free", False), ("pro", True)])
+def test_weekly_quota_respects_short_window_capacity(plan: str, full: bool) -> None:
+    account = Account(id="acct", plan_type=plan, status=AccountStatus.ACTIVE)
+    recorded_at = datetime.fromtimestamp(1_000, UTC)
+    primary = UsageHistory(
+        recorded_at=recorded_at, account_id="acct", window="primary", window_minutes=300, used_percent=100
+    )
+    weekly = UsageHistory(
+        recorded_at=recorded_at, account_id="acct", window="secondary", window_minutes=10080, used_percent=20
+    )
+
+    quota = weekly_quota(account, primary, weekly, now_epoch=1_000)
+
+    assert quota.used == 20
+    assert quota.short_window_full is full
+
+
+@pytest.mark.parametrize("slot", ["primary", "secondary"])
+@pytest.mark.parametrize(("monthly_delay", "expected_weekly"), [(-30, 100), (5, 100), (6, None)])
+def test_weekly_evidence_survives_only_until_a_later_monthly_snapshot(slot, monthly_delay, expected_weekly):
+    account = Account(id="team", plan_type="team", status=AccountStatus.ACTIVE)
+    recorded_at = datetime.fromtimestamp(1_000, UTC)
+    weekly = UsageHistory(
+        recorded_at=recorded_at, account_id="team", window=slot, window_minutes=10080, used_percent=100
+    )
+    monthly = UsageHistory(
+        recorded_at=recorded_at + timedelta(seconds=monthly_delay),
+        account_id="team",
+        window="monthly",
+        window_minutes=43200,
+        used_percent=10,
+    )
+    primary, secondary = (weekly, None) if slot == "primary" else (None, weekly)
+    quota = weekly_quota(account, primary, secondary, monthly=monthly, now_epoch=1_030)
+    assert quota.used == expected_weekly
+
+
+def test_weekly_first_budget_safe_forwards_virtual_clock_and_hard_owner_pool() -> None:
+    virtual_now = 1_700_000_000.0
+    state_a = AccountState(
+        account_id="a",
+        status=AccountStatus.ACTIVE,
+        used_percent=0.0,
+        weekly_subscription_used=10.0,
+        cooldown_until=virtual_now + 30.0,
+    )
+    state_b = AccountState(
+        account_id="b",
+        status=AccountStatus.ACTIVE,
+        used_percent=0.0,
+        weekly_subscription_used=20.0,
+    )
+
+    clock_result = _select_account_preferring_budget_safe(
+        [state_a, state_b],
+        prefer_earlier_reset=False,
+        routing_strategy="weekly_first",
+        budget_threshold_pct=95.0,
+        now=virtual_now,
+    )
+    assert clock_result.account is not None
+    assert clock_result.account.account_id == "b"
+
+    backed_off_owner = AccountState(
+        account_id="owner",
+        status=AccountStatus.ACTIVE,
+        used_percent=0.0,
+        weekly_subscription_used=20.0,
+        error_count=3,
+        last_error_at=virtual_now - 5.0,
+    )
+    owner_result = _select_account_preferring_budget_safe(
+        [backed_off_owner],
+        prefer_earlier_reset=False,
+        routing_strategy="weekly_first",
+        budget_threshold_pct=95.0,
+        hard_owner_pool=True,
+        now=virtual_now,
+    )
+    assert owner_result.account is not None
+    assert owner_result.account.account_id == "owner"
+
+    paused_owner = AccountState(
+        account_id="paused-owner",
+        status=AccountStatus.PAUSED,
+        used_percent=0.0,
+        weekly_subscription_used=20.0,
+        error_count=3,
+        last_error_at=virtual_now - 5.0,
+    )
+    paused_result = _select_account_preferring_budget_safe(
+        [paused_owner],
+        prefer_earlier_reset=False,
+        routing_strategy="weekly_first",
+        budget_threshold_pct=95.0,
+        hard_owner_pool=True,
+        now=virtual_now,
+    )
+    assert paused_result.account is None

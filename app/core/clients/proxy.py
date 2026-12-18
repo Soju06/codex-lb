@@ -857,6 +857,16 @@ class _CodexSSEResponse:
         await release_codex_response(self._response)
 
 
+IMAGEGEN_REQUEST_ID_HEADER = "x-codex-imagegen-request-id"
+
+
+def imagegen_request_id(headers: Mapping[str, str]) -> str | None:
+    for name, value in headers.items():
+        if name.lower() == IMAGEGEN_REQUEST_ID_HEADER and re.fullmatch(r"[!-~]{1,256}", value):
+            return value
+    return None
+
+
 class ProxyResponseError(Exception):
     status_code: int
     payload: OpenAIErrorEnvelope
@@ -877,6 +887,7 @@ class ProxyResponseError(Exception):
         retry_after_header: str | None = None,
         reservation_released: bool = False,
         local_pre_dispatch_refusal: bool = False,
+        imagegen_request_id: str | None = None,
     ) -> None:
         super().__init__(f"Proxy response error ({status_code})")
         self.status_code = status_code
@@ -899,6 +910,7 @@ class ProxyResponseError(Exception):
         # refusing instance may be another replica: an internal bridge forward
         # carries the provenance back so the origin reaches the same verdict.
         self.local_pre_dispatch_refusal = local_pre_dispatch_refusal
+        self.imagegen_request_id = imagegen_request_id
 
 
 def _safe_retry_after_header(headers: Mapping[str, object] | None) -> str | None:
@@ -5869,8 +5881,9 @@ def _codex_response_headers(response: Any) -> dict[str, str]:
     return {str(key): str(value) for key, value in headers.items()}
 
 
-async def _codex_error_payload_from_response(response: Any) -> OpenAIErrorEnvelope:
-    body = await _codex_response_body(response)
+async def _codex_error_payload_from_response(response: Any, *, body: bytes | None = None) -> OpenAIErrorEnvelope:
+    if body is None:
+        body = await _codex_response_body(response)
     status = _codex_response_status(response)
     try:
         data: object | None = json.loads(body)
@@ -6102,6 +6115,34 @@ async def thread_goal_request(
                 await lease.close()
 
 
+# 8,294,400 RGBA pixels need about 42 MiB as base64; leave room for PNG and JSON overhead.
+_NATIVE_IMAGE_MAX_BYTES = 64 * 1024 * 1024
+
+
+async def _read_native_image_body(response: Any) -> bytes:
+    status = _codex_response_status(response)
+    error_status = status if status >= 400 else 502
+    body = bytearray()
+    try:
+        async for chunk in _CodexSSEContent(response).iter_chunked(_IMAGE_INLINE_CHUNK_SIZE):
+            if len(body) + len(chunk) > _NATIVE_IMAGE_MAX_BYTES:
+                raise ProxyResponseError(
+                    error_status,
+                    openai_error("upstream_response_too_large", "Native image response exceeds size limit"),
+                    failure_phase="body_read",
+                    imagegen_request_id=imagegen_request_id(response.headers),
+                )
+            body.extend(chunk)
+    except (aiohttp.ClientError, TimeoutError, NativeEgressError, CodexTransportError) as exc:
+        raise ProxyResponseError(
+            error_status,
+            openai_error("upstream_unavailable", "Failed to read native image response"),
+            failure_phase="body_read",
+            imagegen_request_id=imagegen_request_id(response.headers),
+        ) from exc
+    return bytes(body)
+
+
 async def codex_control_request(
     path: str,
     *,
@@ -6123,6 +6164,7 @@ async def codex_control_request(
     settings = with_dashboard_overrides(get_settings())
     upstream_base = (base_url or settings.upstream_base_url).rstrip("/")
     normalized_path = path.strip("/")
+    native_image = normalized_path in {"images/generations", "images/edits"}
     effective_privacy_policy = (
         CodexControlRequestPrivacyPolicy.PRIVATE_REALTIME if normalized_path == "realtime/calls" else privacy_policy
     )
@@ -6209,6 +6251,8 @@ async def codex_control_request(
                     "headers": upstream_headers,
                     "timeout": total_timeout,
                 }
+                if native_image:
+                    request_kwargs["buffer_response"] = False
                 request_with_metadata = getattr(active_codex_client, "request_with_route_metadata", None)
                 if callable(request_with_metadata):
                     try:
@@ -6223,17 +6267,27 @@ async def codex_control_request(
                     response = await active_codex_client.request(request_method, url, **request_kwargs)
                     if route_trace is not None:
                         route_trace.record(route=route, fallback_used=False)
+                if native_image:
+                    try:
+                        body = await _read_native_image_body(response)
+                    finally:
+                        await release_codex_response(response)
+                else:
+                    body = await _codex_response_body(response)
             finally:
                 if owns_codex_client:
                     close = getattr(active_codex_client, "close", None)
                     if callable(close):
                         await close()
             status_code = _codex_response_status(response)
-            body = await _codex_response_body(response)
             if status_code >= 400:
-                error_payload = await _codex_error_payload_from_response(response)
+                error_payload = await _codex_error_payload_from_response(response, body=body)
                 error_code, error_message = _error_details_from_envelope(error_payload)
-                raise ProxyResponseError(status_code, error_payload)
+                raise ProxyResponseError(
+                    status_code,
+                    error_payload,
+                    imagegen_request_id=imagegen_request_id(_codex_response_headers(response)),
+                )
             return CodexControlResponse(
                 status_code=status_code,
                 body=body,
@@ -6254,7 +6308,7 @@ async def codex_control_request(
         ) as resp:
             status_code = resp.status
             try:
-                body = await resp.read()
+                body = await _read_native_image_body(resp) if native_image else await resp.read()
             except (aiohttp.ClientError, asyncio.TimeoutError) as exc:
                 message = str(exc) or "Request to upstream timed out"
                 error_code = "upstream_unavailable"
@@ -6267,7 +6321,12 @@ async def codex_control_request(
             if resp.status >= 400:
                 error_payload = await _error_payload_from_raw_body(resp, body)
                 error_code, error_message = _error_details_from_envelope(error_payload)
-                raise ProxyResponseError(resp.status, error_payload, failure_phase="status")
+                raise ProxyResponseError(
+                    resp.status,
+                    error_payload,
+                    failure_phase="status",
+                    imagegen_request_id=imagegen_request_id(resp.headers),
+                )
             return CodexControlResponse(
                 status_code=resp.status,
                 body=body,

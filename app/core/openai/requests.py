@@ -393,7 +393,18 @@ def _normalize_responses_input_instructions_with_positions(
             changed = True
             continue
         role = item_mapping.get("role")
-        if role not in ("system", "developer"):
+        if role == "developer":
+            # Upstream accepts developer messages in ``input`` and carries
+            # ``input`` forward across ``previous_response_id`` chains, whereas
+            # top-level ``instructions`` are per-request and dropped on the
+            # next chained turn (issue #2563). Keep developer messages in
+            # ``input``; default missing ``instructions`` to "" so the request
+            # still validates.
+            input_items.append(item)
+            if not isinstance(data.get("instructions"), str):
+                changed = True
+            continue
+        if role != "system":
             input_items.append(item)
             continue
         instruction_text, preserved_content = _split_responses_instruction_item_content(item_mapping)

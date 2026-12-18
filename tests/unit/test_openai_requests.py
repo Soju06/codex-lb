@@ -872,8 +872,11 @@ def test_responses_input_system_message_moves_to_instructions():
     }
     request = ResponsesRequest.model_validate(payload)
 
-    assert request.instructions == "primary\nsys\ndev"
-    assert request.input == [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}]
+    assert request.instructions == "primary\nsys"
+    assert request.input == [
+        {"type": "message", "role": "developer", "content": "dev"},
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+    ]
 
 
 _JSON_OBJECT_TEXT: JsonValue = {"format": {"type": "json_object"}}
@@ -885,7 +888,8 @@ def test_responses_json_object_keeps_json_instruction_in_input_as_developer():
         "instructions": "primary",
         "input": [
             {"type": "message", "role": "system", "content": [{"type": "input_text", "text": "Answer in JSON."}]},
-            {"type": "message", "role": "developer", "content": "Be brief."},
+            {"type": "message", "role": "system", "content": "Be brief."},
+            {"type": "message", "role": "developer", "content": "Keep formatting strict."},
             {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
         ],
         "text": _JSON_OBJECT_TEXT,
@@ -895,6 +899,7 @@ def test_responses_json_object_keeps_json_instruction_in_input_as_developer():
     assert request.instructions == "primary\nBe brief."
     assert request.input == [
         {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "Answer in JSON."}]},
+        {"type": "message", "role": "developer", "content": "Keep formatting strict."},
         {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
     ]
 
@@ -1056,11 +1061,13 @@ def test_responses_input_non_message_system_and_developer_items_are_preserved(re
         "role": "system",
         "directive": {"mode": "audit"},
     }
+    developer_message = {"type": "message", "role": "developer", "content": "dev"}
     payload = {
         "model": "gpt-5.1",
         "input": [
             developer_directive,
-            {"type": "message", "role": "developer", "content": "dev"},
+            developer_message,
+            {"type": "message", "role": "system", "content": "sys"},
             system_directive,
             {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
         ],
@@ -1068,9 +1075,10 @@ def test_responses_input_non_message_system_and_developer_items_are_preserved(re
 
     request = request_type.model_validate(payload)
 
-    assert request.instructions == "dev"
+    assert request.instructions == "sys"
     assert request.input == [
         developer_directive,
+        developer_message,
         system_directive,
         {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
     ]
@@ -1219,11 +1227,79 @@ def test_responses_input_developer_message_preserves_single_non_text_part():
     assert request.input == [
         {
             "type": "message",
-            "role": "user",
+            "role": "developer",
             "content": {"type": "input_file", "file_id": "file_123"},
         }
     ]
     assert extract_input_file_ids(request.input) == {"file_123"}
+
+
+@pytest.mark.parametrize("request_type", [ResponsesRequest, ResponsesCompactRequest])
+@pytest.mark.parametrize("instructions", ["primary", "", None])
+@pytest.mark.parametrize("previous_response_id", [None, "resp_prev_1"])
+def test_responses_input_developer_message_stays_in_input(
+    request_type,
+    instructions: str | None,
+    previous_response_id: str | None,
+):
+    """Developer messages must stay in input across prewarms and chained turns (#2563)."""
+    developer_message: JsonValue = {
+        "type": "message",
+        "role": "developer",
+        "content": [{"type": "input_text", "text": "AGENTS.md instructions"}],
+    }
+    typeless_developer: JsonValue = {"role": "developer", "content": "skill context"}
+    user_message: JsonValue = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}
+    payload: dict[str, JsonValue] = {
+        "model": "gpt-5.4",
+        "input": [developer_message, typeless_developer, user_message],
+    }
+    if instructions is not None:
+        payload["instructions"] = instructions
+    if previous_response_id is not None and request_type is ResponsesRequest:
+        payload["previous_response_id"] = previous_response_id
+
+    request = request_type.model_validate(payload)
+
+    expected_instructions = instructions if instructions is not None else ""
+    assert request.instructions == expected_instructions
+    assert request.input == [developer_message, typeless_developer, user_message]
+    dumped = request.to_payload()
+    assert dumped["instructions"] == expected_instructions
+    assert dumped["input"] == [developer_message, typeless_developer, user_message]
+    if request_type is ResponsesRequest:
+        assert request._codex_lb_hoisted_instruction_positions == ()
+
+
+def test_responses_input_developer_message_sanitizes_interleaved_fields_and_tracks_system_hoist_positions():
+    """Retained developer message items still undergo input sanitization and anchor system hoist indices."""
+    payload: dict[str, JsonValue] = {
+        "model": "gpt-5.4",
+        "instructions": "primary",
+        "input": [
+            {
+                "type": "message",
+                "role": "developer",
+                "content": [{"type": "input_text", "text": "dev rule"}],
+                "reasoning_content": "strip me",
+                "tool_calls": [{"id": "call_1"}],
+            },
+            {"role": "system", "content": "sys rule"},
+            {"role": "user", "content": "hi"},
+        ],
+    }
+    request = ResponsesRequest.model_validate(payload)
+
+    assert request.instructions == "primary\nsys rule"
+    assert request.input == [
+        {
+            "type": "message",
+            "role": "developer",
+            "content": [{"type": "input_text", "text": "dev rule"}],
+        },
+        {"role": "user", "content": "hi"},
+    ]
+    assert request._codex_lb_hoisted_instruction_positions == (1,)
 
 
 def test_responses_compact_input_system_message_moves_to_instructions():

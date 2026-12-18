@@ -7011,6 +7011,73 @@ async def test_write_request_log_persists_conversation_id_with_useragent_fields(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("cancel_on_release", [False, True])
+async def test_native_image_log_uses_supplied_model_without_catalog_filter(monkeypatch, cancel_on_release) -> None:
+    from dataclasses import replace
+
+    from app.core.openai.images import V1ImageUsage
+
+    settings = _make_proxy_settings()
+    logs = _RequestLogsRecorder()
+    service = proxy_service.ProxyService(_repo_factory(logs))
+    account = _make_account("acc_image_log")
+    key = replace(_make_api_key_data("native-key"), enforced_model="gpt-image-test")
+    lease = AccountLease("image", account.id, "stream", time.monotonic())
+    caller = asyncio.current_task()
+    assert caller is not None
+
+    async def release_slot(_lease):
+        if cancel_on_release:
+            caller.cancel()
+            await asyncio.sleep(0)
+
+    release = AsyncMock(side_effect=release_slot)
+    monkeypatch.setattr(service._load_balancer, "release_account_lease", release)
+    select = AsyncMock(return_value=AccountSelection(account=account, error_message=None, lease=lease))
+    monkeypatch.setattr(proxy_service, "get_settings_cache", lambda: _SettingsCache(settings))
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: settings)
+    monkeypatch.setattr(service, "_select_account_with_budget_compatible", select)
+    fresh = AsyncMock(return_value=account)
+    upstream = AsyncMock(return_value=proxy_module.CodexControlResponse(status_code=200, body=b"{}", headers={}))
+    monkeypatch.setattr(service, "_ensure_fresh_with_budget", fresh)
+    monkeypatch.setattr(proxy_service, "core_codex_control_request", upstream)
+    request = service.codex_control_request(
+        "images/generations",
+        method="POST",
+        payload=b"{}",
+        query_params={},
+        headers={},
+        api_key=key,
+        image_model="gpt-image-test",
+        image_usage=V1ImageUsage(input_tokens=5, output_tokens=7),
+    )
+    if cancel_on_release:
+        with pytest.raises(asyncio.CancelledError):
+            await request
+    else:
+        await request
+    assert await service.drain_persistence_tasks(timeout_seconds=1)
+    assert select.await_args is not None
+    assert select.await_args.kwargs["model"] is None
+    assert len(logs.calls) == 1
+    assert logs.calls[0]["model"] == "gpt-image-test"
+    assert select.await_args.kwargs["lease_kind"] == "stream"
+    release.assert_awaited_once_with(lease)
+    fresh.assert_awaited_once()
+    assert fresh.await_args is not None
+    assert fresh.await_args.args[0] is account
+    upstream.assert_awaited_once()
+    assert upstream.await_args is not None
+    assert upstream.await_args.args == ("images/generations",)
+    assert upstream.await_args.kwargs["method"] == "POST"
+    assert upstream.await_args.kwargs["payload"] == b"{}"
+    assert upstream.await_args.kwargs["access_token"] == "access-token"
+    assert upstream.await_args.kwargs["account_id"] == account.chatgpt_account_id
+    assert logs.calls[0]["input_tokens"] == 5
+    assert logs.calls[0]["output_tokens"] == 7
+
+
+@pytest.mark.asyncio
 async def test_conversation_id_is_null_for_unsupported_useragent_request_path(monkeypatch) -> None:
     settings = _make_proxy_settings()
     request_logs = _RequestLogsRecorder()
@@ -54036,6 +54103,39 @@ async def test_thread_goal_upstream_connection_reset_without_failover_records_on
 
     assert selection_calls == [set(), {account.id}]
     record_error.assert_awaited_once_with(account)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", [401, 502])
+async def test_native_image_retries_auth_but_not_ambiguous_dispatch(monkeypatch, status):
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    account = _make_account("acc_image_a")
+    selections: list[set[str]] = []
+    _install_two_account_selection(monkeypatch, service, account, _make_account("acc_image_b"), selections)
+    fresh = AsyncMock(return_value=account)
+    monkeypatch.setattr(service, "_ensure_fresh", fresh)
+    monkeypatch.setattr(service._load_balancer, "record_error", AsyncMock())
+    failure = proxy_module.ProxyResponseError(
+        status,
+        openai_error("upstream_unavailable", "Server disconnected"),
+        failure_phase="connect" if status == 502 else "status",
+    )
+    success = proxy_module.CodexControlResponse(status_code=200, body=b"ok", headers={})
+    upstream = AsyncMock(side_effect=[failure, success])
+    monkeypatch.setattr(proxy_service, "core_codex_control_request", upstream)
+    request = service.codex_control_request(
+        "images/generations", method="POST", payload=b"{}", query_params={}, headers={}, image_model="gpt-image-2"
+    )
+    if status == 401:
+        assert await request is success
+        assert upstream.await_count == 2
+        assert fresh.await_args_list[-1].kwargs["force"] is True
+    else:
+        with pytest.raises(proxy_module.ProxyResponseError) as error:
+            await request
+        assert error.value is failure
+        upstream.assert_awaited_once()
+    assert selections == [set()]
 
 
 @pytest.mark.asyncio

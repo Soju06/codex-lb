@@ -103,7 +103,7 @@ class TestImagesGenerationToResponsesRequest:
         tool = _tool(responses)
         assert tool["partial_images"] == 2
         # ``n`` is dropped from the tool config; see the docstring on
-        # _build_image_generation_tool. The Images-API layer enforces n bounds.
+        # _image_tool_request. The Images-API layer enforces n bounds.
         assert "n" not in tool
         assert tool["size"] == "1024x1024"
         assert tool["quality"] == "low"
@@ -138,7 +138,7 @@ class TestImagesEditToResponsesRequest:
         responses = images_service.images_edit_to_responses_request(
             form,
             host_model="gpt-5.6-luna",
-            images=[(png_bytes, "image/png")],
+            images=[images_service.image_data_url(png_bytes, "image/png")],
             mask=None,
         )
         # Exactly one input message containing the prompt and one input_image
@@ -158,8 +158,8 @@ class TestImagesEditToResponsesRequest:
         responses = images_service.images_edit_to_responses_request(
             form,
             host_model="gpt-5.6-luna",
-            images=[(b"image-bytes", "image/png")],
-            mask=(b"mask-bytes", "image/png"),
+            images=[images_service.image_data_url(b"image-bytes", "image/png")],
+            mask=images_service.image_data_url(b"mask-bytes", "image/png"),
         )
         content = _content_list(_input_msg(responses))
         # Prompt picks up the mask hint.
@@ -196,7 +196,7 @@ class TestImagesEditToResponsesRequest:
         responses = images_service.images_edit_to_responses_request(
             form,
             host_model="gpt-5.6-luna",
-            images=[(b"data", "image/png")],
+            images=[images_service.image_data_url(b"data", "image/png")],
             mask=None,
         )
         assert _tool(responses)["input_fidelity"] == "high"

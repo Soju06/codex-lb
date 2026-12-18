@@ -22337,6 +22337,38 @@ async def test_clear_revoked_routing_block_if_repaired_snapshots_inside_session(
         assert invalidated == [True]
         assert routing_bumps == [NAMESPACE_ACCOUNT_ROUTING]
         on_exit = None
+
+        # Triggering error_code (e.g. token_expired) preserves its permanent-failure reason in fallback CAS.
+        account_cache.clear_all_account_routing_unavailable()
+        updates.clear()
+        invalidated.clear()
+        routing_bumps.clear()
+        row_expired = _DetachedRow(
+            delete_requested_at=None,
+            status=AccountStatus.REAUTH_REQUIRED,
+            deactivation_reason=PERMANENT_FAILURE_CODES["refresh_token_invalidated"],
+            refresh_token_encrypted=b"rt1",
+            access_token_encrypted=b"at1",
+            reset_at=None,
+            blocked_at=None,
+        )
+        proxy_expired = SimpleNamespace(
+            _encryptor=None,
+            _load_balancer=SimpleNamespace(
+                _repo_factory=make_repo_factory(row_expired),
+                _encryptor=None,
+                _selection_inputs_cache=SimpleNamespace(invalidate=lambda: invalidated.append(True)),
+            ),
+        )
+        await streaming_helpers._clear_revoked_routing_block_if_repaired(
+            proxy_expired,
+            cast(Account, account),
+            error_code="token_expired",
+        )
+        assert updates[0][0][2] == PERMANENT_FAILURE_CODES["token_expired"]
+        assert account_cache.is_account_routing_unavailable("acc_detached_1") is True
+        assert invalidated == [True]
+        assert routing_bumps == [NAMESPACE_ACCOUNT_ROUTING]
     finally:
         account_cache.clear_all_account_routing_unavailable()
 

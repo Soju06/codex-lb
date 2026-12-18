@@ -1282,7 +1282,11 @@ def _credential_rotated(encryptor: Any, previous: bytes | None, current: bytes |
     return previous != current
 
 
-async def _clear_revoked_routing_block_if_repaired(proxy: Any, account: Account) -> None:
+async def _clear_revoked_routing_block_if_repaired(
+    proxy: Any,
+    account: Account,
+    error_code: str = "token_revoked",
+) -> None:
     from app.modules.proxy._load_balancer.quarantine import read_latest_account
     from app.modules.proxy.account_cache import (
         account_routing_block_generation,
@@ -1335,6 +1339,7 @@ async def _clear_revoked_routing_block_if_repaired(proxy: Any, account: Account)
         # stream rejection settles; upgrade unchanged rows to `token_revoked` so
         # subsequent selections stop routing to the dead access token.
         cas_repair_gen = account_routing_repair_generation(account.id)
+        target_reason = PERMANENT_FAILURE_CODES.get(error_code, PERMANENT_FAILURE_CODES["token_revoked"])
         updated = False
         try:
             async with repo_factory() as repos:
@@ -1343,7 +1348,7 @@ async def _clear_revoked_routing_block_if_repaired(proxy: Any, account: Account)
                     updated = await update_if_current(
                         account.id,
                         AccountStatus.REAUTH_REQUIRED,
-                        PERMANENT_FAILURE_CODES["token_revoked"],
+                        target_reason,
                         latest_reset_at,
                         blocked_at=latest_blocked_at,
                         expected_status=latest_status,
@@ -1455,7 +1460,7 @@ async def _handle_stream_error(
     elif code in PERMANENT_FAILURE_CODES:
         downgraded = await proxy._load_balancer.mark_permanent_failure(account, code)
         if permanent_failure_code_blocks_routing(code) and not downgraded:
-            await _clear_revoked_routing_block_if_repaired(proxy, account)
+            await _clear_revoked_routing_block_if_repaired(proxy, account, error_code=code)
     else:
         await proxy._load_balancer.record_error(account)
         _facade().logger.info(

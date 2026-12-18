@@ -18389,3 +18389,394 @@ def test_backend_responses_websocket_precreated_auth_replay_permanent_refresh_fa
         ("acquire", healthy_id),
         ("release", healthy_id),
     ]
+
+
+def test_backend_responses_websocket_preserves_developer_messages_after_prewarm_and_tool_outputs(
+    app_instance,
+    monkeypatch,
+):
+    """Regression for #2563: prewarm + chained turn with developer messages + tool output turn."""
+
+    def _ws_event(payload: dict[str, object]) -> _FakeUpstreamMessage:
+        return _FakeUpstreamMessage("text", text=json.dumps(payload, separators=(",", ":")))
+
+    fake_upstream = _SequencedUpstreamWebSocket(
+        [],
+        deferred_message_batches=[
+            [
+                _ws_event(
+                    {"type": "response.created", "response": {"id": "resp_prewarm_2563", "status": "in_progress"}}
+                ),
+                _ws_event(
+                    {
+                        "type": "response.completed",
+                        "response": {
+                            "id": "resp_prewarm_2563",
+                            "status": "completed",
+                            "usage": {"input_tokens": 10, "output_tokens": 0, "total_tokens": 10},
+                        },
+                    }
+                ),
+            ],
+            [
+                _ws_event({"type": "response.created", "response": {"id": "resp_turn1_2563", "status": "in_progress"}}),
+                _ws_event(
+                    {
+                        "type": "response.output_item.done",
+                        "item": {
+                            "type": "function_call",
+                            "call_id": "call_2563",
+                            "name": "exec",
+                            "arguments": '{"cmd":"pwd"}',
+                        },
+                    }
+                ),
+                _ws_event(
+                    {
+                        "type": "response.completed",
+                        "response": {
+                            "id": "resp_turn1_2563",
+                            "status": "completed",
+                            "usage": {"input_tokens": 50, "output_tokens": 5, "total_tokens": 55},
+                        },
+                    }
+                ),
+            ],
+            [
+                _ws_event({"type": "response.created", "response": {"id": "resp_turn2_2563", "status": "in_progress"}}),
+                _ws_event(
+                    {
+                        "type": "response.output_item.done",
+                        "item": {
+                            "type": "message",
+                            "role": "assistant",
+                            "content": [{"type": "output_text", "text": "OK"}],
+                        },
+                    }
+                ),
+                _ws_event(
+                    {
+                        "type": "response.completed",
+                        "response": {
+                            "id": "resp_turn2_2563",
+                            "status": "completed",
+                            "usage": {"input_tokens": 60, "output_tokens": 2, "total_tokens": 62},
+                        },
+                    }
+                ),
+            ],
+        ],
+    )
+
+    class _FakeSettingsCache:
+        async def get(self):
+            return _websocket_settings()
+
+    async def allow_firewall(_websocket):
+        return None
+
+    async def allow_proxy_api_key(_authorization: str | None, *, request: object | None = None):
+        return None
+
+    async def fake_connect_proxy_websocket(
+        self,
+        headers,
+        *,
+        sticky_key,
+        sticky_kind,
+        reallocate_sticky,
+        sticky_max_age_seconds,
+        prefer_earlier_reset,
+        prefer_earlier_reset_window,
+        routing_strategy,
+        model,
+        request_state,
+        api_key,
+        client_send_lock,
+        websocket,
+    ):
+        del (
+            self,
+            headers,
+            sticky_key,
+            sticky_kind,
+            reallocate_sticky,
+            sticky_max_age_seconds,
+            prefer_earlier_reset,
+            prefer_earlier_reset_window,
+            routing_strategy,
+            model,
+            request_state,
+            api_key,
+            client_send_lock,
+            websocket,
+        )
+        return SimpleNamespace(id="acct_ws_2563"), fake_upstream
+
+    async def fake_write_request_log(self, **kwargs):
+        del self, kwargs
+
+    monkeypatch.setattr(proxy_api_module, "_websocket_firewall_denial_response", allow_firewall)
+    monkeypatch.setattr(proxy_api_module, "validate_proxy_api_key_authorization", allow_proxy_api_key)
+    monkeypatch.setattr(proxy_module, "get_settings_cache", lambda: _FakeSettingsCache())
+    monkeypatch.setattr(proxy_module.ProxyService, "_connect_proxy_websocket", fake_connect_proxy_websocket)
+    monkeypatch.setattr(proxy_module.ProxyService, "_write_request_log", fake_write_request_log)
+
+    marker = "ws_request_header_x_openai_internal_codex_responses_lite"
+    additional_tools = {
+        "type": "additional_tools",
+        "role": "developer",
+        "tools": [{"type": "custom", "name": "exec"}],
+    }
+    base_developer = {
+        "type": "message",
+        "role": "developer",
+        "content": [{"type": "input_text", "text": "Base sandbox instructions"}],
+    }
+    agents_developer = {
+        "type": "message",
+        "role": "developer",
+        "content": [{"type": "input_text", "text": "AGENTS.md: obey project rules"}],
+    }
+    skills_developer = {
+        "type": "message",
+        "role": "developer",
+        "content": [{"type": "input_text", "text": "Available skills: test-runner"}],
+    }
+    user_message = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Run pwd"}]}
+    tool_output = {"type": "function_call_output", "call_id": "call_2563", "output": "/workspace"}
+
+    frames = [
+        {
+            "type": "response.create",
+            "model": "gpt-5.6-sol",
+            "generate": False,
+            "instructions": "",
+            "input": [additional_tools, base_developer],
+            "client_metadata": {marker: "true"},
+            "stream": True,
+        },
+        {
+            "type": "response.create",
+            "model": "gpt-5.6-sol",
+            "instructions": "",
+            "previous_response_id": "resp_prewarm_2563",
+            "input": [agents_developer, skills_developer, user_message],
+            "client_metadata": {marker: "true"},
+            "stream": True,
+        },
+        {
+            "type": "response.create",
+            "model": "gpt-5.6-sol",
+            "instructions": "",
+            "previous_response_id": "resp_turn1_2563",
+            "input": [tool_output],
+            "client_metadata": {marker: "true"},
+            "stream": True,
+        },
+    ]
+
+    with TestClient(app_instance) as client:
+        with client.websocket_connect(
+            "/backend-api/codex/responses",
+            headers={
+                "Authorization": "Bearer external-token",
+                "chatgpt-account-id": "external-account",
+                "session_id": "thread-ws-2563-prewarm-chain",
+                "openai-beta": "responses_websockets=2026-02-06",
+            },
+        ) as websocket:
+            websocket.send_text(json.dumps(frames[0]))
+            prewarm_events = [json.loads(websocket.receive_text()) for _ in range(2)]
+            assert [e["type"] for e in prewarm_events] == ["response.created", "response.completed"]
+
+            websocket.send_text(json.dumps(frames[1]))
+            turn1_events = [json.loads(websocket.receive_text()) for _ in range(3)]
+            assert [e["type"] for e in turn1_events] == [
+                "response.created",
+                "response.output_item.done",
+                "response.completed",
+            ]
+
+            websocket.send_text(json.dumps(frames[2]))
+            turn2_events = [json.loads(websocket.receive_text()) for _ in range(3)]
+            assert [e["type"] for e in turn2_events] == [
+                "response.created",
+                "response.output_item.done",
+                "response.completed",
+            ]
+
+    sent_payloads = [json.loads(text) for text in fake_upstream.sent_text]
+    assert len(sent_payloads) == 3
+
+    assert sent_payloads[0]["instructions"] == ""
+    assert sent_payloads[0]["input"] == [additional_tools, base_developer]
+    assert sent_payloads[0]["generate"] is False
+
+    # Turn 1 has no additional_tools item; both developer messages MUST stay in
+    # input rather than being hoisted into per-request instructions.
+    assert sent_payloads[1]["previous_response_id"] == "resp_prewarm_2563"
+    assert sent_payloads[1]["instructions"] == ""
+    assert sent_payloads[1]["input"] == [agents_developer, skills_developer, user_message]
+
+    assert sent_payloads[2]["previous_response_id"] == "resp_turn1_2563"
+    assert sent_payloads[2]["instructions"] == ""
+    assert sent_payloads[2]["input"] == [tool_output]
+
+
+def test_backend_responses_websocket_preserves_developer_messages_in_non_lite_prewarm_chain(
+    app_instance,
+    monkeypatch,
+):
+    """Regression for #2563: non-Lite prewarm without additional_tools keeps developer message in input."""
+
+    def _ws_event(payload: dict[str, object]) -> _FakeUpstreamMessage:
+        return _FakeUpstreamMessage("text", text=json.dumps(payload, separators=(",", ":")))
+
+    fake_upstream = _SequencedUpstreamWebSocket(
+        [],
+        deferred_message_batches=[
+            [
+                _ws_event(
+                    {"type": "response.created", "response": {"id": "resp_nonlite_prewarm", "status": "in_progress"}}
+                ),
+                _ws_event(
+                    {
+                        "type": "response.completed",
+                        "response": {
+                            "id": "resp_nonlite_prewarm",
+                            "status": "completed",
+                            "usage": {"input_tokens": 20, "output_tokens": 0, "total_tokens": 20},
+                        },
+                    }
+                ),
+            ],
+            [
+                _ws_event(
+                    {"type": "response.created", "response": {"id": "resp_nonlite_turn1", "status": "in_progress"}}
+                ),
+                _ws_event(
+                    {
+                        "type": "response.completed",
+                        "response": {
+                            "id": "resp_nonlite_turn1",
+                            "status": "completed",
+                            "usage": {"input_tokens": 25, "output_tokens": 2, "total_tokens": 27},
+                        },
+                    }
+                ),
+            ],
+        ],
+    )
+
+    class _FakeSettingsCache:
+        async def get(self):
+            return _websocket_settings()
+
+    async def allow_firewall(_websocket):
+        return None
+
+    async def allow_proxy_api_key(_authorization: str | None, *, request: object | None = None):
+        return None
+
+    async def fake_connect_proxy_websocket(
+        self,
+        headers,
+        *,
+        sticky_key,
+        sticky_kind,
+        reallocate_sticky,
+        sticky_max_age_seconds,
+        prefer_earlier_reset,
+        prefer_earlier_reset_window,
+        routing_strategy,
+        model,
+        request_state,
+        api_key,
+        client_send_lock,
+        websocket,
+    ):
+        del (
+            self,
+            headers,
+            sticky_key,
+            sticky_kind,
+            reallocate_sticky,
+            sticky_max_age_seconds,
+            prefer_earlier_reset,
+            prefer_earlier_reset_window,
+            routing_strategy,
+            model,
+            request_state,
+            api_key,
+            client_send_lock,
+            websocket,
+        )
+        return SimpleNamespace(id="acct_ws_nonlite_2563"), fake_upstream
+
+    async def fake_write_request_log(self, **kwargs):
+        del self, kwargs
+
+    monkeypatch.setattr(proxy_api_module, "_websocket_firewall_denial_response", allow_firewall)
+    monkeypatch.setattr(proxy_api_module, "validate_proxy_api_key_authorization", allow_proxy_api_key)
+    monkeypatch.setattr(proxy_module, "get_settings_cache", lambda: _FakeSettingsCache())
+    monkeypatch.setattr(proxy_module.ProxyService, "_connect_proxy_websocket", fake_connect_proxy_websocket)
+    monkeypatch.setattr(proxy_module.ProxyService, "_write_request_log", fake_write_request_log)
+
+    reference_developer = {
+        "type": "message",
+        "role": "developer",
+        "content": [{"type": "input_text", "text": "Reference line 17: key-17 is 34620."}],
+    }
+    question_user = {
+        "type": "message",
+        "role": "user",
+        "content": [{"type": "input_text", "text": "What is the value of key-17?"}],
+    }
+
+    with TestClient(app_instance) as client:
+        with client.websocket_connect(
+            "/backend-api/codex/responses",
+            headers={
+                "Authorization": "Bearer external-token",
+                "chatgpt-account-id": "external-account",
+                "session_id": "thread-ws-2563-nonlite-chain",
+                "openai-beta": "responses_websockets=2026-02-06",
+            },
+        ) as websocket:
+            websocket.send_text(
+                json.dumps(
+                    {
+                        "type": "response.create",
+                        "model": "gpt-5.4",
+                        "generate": False,
+                        "instructions": "Answer using the reference data.",
+                        "input": [reference_developer],
+                        "stream": True,
+                    }
+                )
+            )
+            prewarm_events = [json.loads(websocket.receive_text()) for _ in range(2)]
+            assert [e["type"] for e in prewarm_events] == ["response.created", "response.completed"]
+
+            websocket.send_text(
+                json.dumps(
+                    {
+                        "type": "response.create",
+                        "model": "gpt-5.4",
+                        "instructions": "Answer using the reference data.",
+                        "previous_response_id": "resp_nonlite_prewarm",
+                        "input": [question_user],
+                        "stream": True,
+                    }
+                )
+            )
+            turn1_events = [json.loads(websocket.receive_text()) for _ in range(2)]
+            assert [e["type"] for e in turn1_events] == ["response.created", "response.completed"]
+
+    sent_payloads = [json.loads(text) for text in fake_upstream.sent_text]
+    assert len(sent_payloads) == 2
+    assert sent_payloads[0]["instructions"] == "Answer using the reference data."
+    assert sent_payloads[0]["input"] == [reference_developer]
+    assert sent_payloads[1]["previous_response_id"] == "resp_nonlite_prewarm"
+    assert sent_payloads[1]["input"] == [question_user]

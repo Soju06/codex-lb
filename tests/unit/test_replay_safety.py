@@ -1287,14 +1287,14 @@ def test_exact_manifest_replay_rejects_hoisted_instruction_in_suffix(
     call: dict[str, JsonValue] = {"type": "custom_tool_call", "call_id": "call_1", "name": "shell", "input": "pwd"}
     output: dict[str, JsonValue] = {"type": "custom_tool_call_output", "call_id": "call_1", "output": "/workspace"}
     followup: dict[str, JsonValue] = {"role": "user", "content": [{"type": "input_text", "text": "Continue"}]}
-    late_developer: dict[str, JsonValue] = {"role": "developer", "content": "Follow the late instruction"}
+    late_instruction: dict[str, JsonValue] = {"role": "system", "content": "Follow the late instruction"}
 
     if extra_position == "before-prefix":
-        raw_input: list[JsonValue] = [late_developer, *stored, call, output, followup]
+        raw_input: list[JsonValue] = [late_instruction, *stored, call, output, followup]
     elif extra_position == "before-batch":
-        raw_input = [*stored, late_developer, call, output, followup]
+        raw_input = [*stored, late_instruction, call, output, followup]
     else:
-        raw_input = [*stored, call, output, followup, late_developer]
+        raw_input = [*stored, call, output, followup, late_instruction]
 
     request = ResponsesRequest.model_validate(
         {"model": "gpt-5.4", "instructions": "Base instructions", "input": raw_input}

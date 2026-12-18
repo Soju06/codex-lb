@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from collections.abc import AsyncGenerator, AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
 from tempfile import SpooledTemporaryFile
 from typing import cast
 
@@ -15,6 +15,7 @@ from sqlalchemy import select
 
 from app.core.clients import http as http_module
 from app.core.clients.http import get_http_client
+from app.core.utils.sse import parse_sse_data_json
 from app.core.utils.time import utcnow
 from app.db.models import ApiKeyUsageReservation, RequestLog
 from app.db.session import SessionLocal
@@ -427,6 +428,10 @@ async def _post_source_family_request(async_client, family: str, model: str):
         )
     if family == "embeddings":
         return await async_client.post("/v1/embeddings", json={"model": model, "input": "hello"})
+    if family == "decisions":
+        return await async_client.post("/v1/decisions", json={"model": model, "input": "hello", "questions": []})
+    if family == "systemone":
+        return await async_client.post("/v1/systemone", json={"model": model, "state": "hello", "questions": {}})
     assert family == "transcription"
     return await async_client.post(
         "/v1/audio/transcriptions",
@@ -435,7 +440,7 @@ async def _post_source_family_request(async_client, family: str, model: str):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("family", ["chat_stream", "chat", "embeddings", "transcription"])
+@pytest.mark.parametrize("family", ["chat_stream", "chat", "embeddings", "decisions", "systemone", "transcription"])
 async def test_every_source_route_relays_the_source_retry_after(async_client, source_upstream, family: str) -> None:
     """Honest passthrough (outbound-http-clients): a source ``429`` reaches the client with the source's status, its
     envelope and its ``Retry-After`` on every source route, not only on Responses dispatch."""
@@ -451,6 +456,8 @@ async def test_every_source_route_relays_the_source_retry_after(async_client, so
         model=model,
         base_url=base_url,
         supports_embeddings=family == "embeddings",
+        supports_decisions=family == "decisions",
+        supports_systemone=family == "systemone",
         supports_audio_transcriptions=family == "transcription",
     )
 
@@ -3815,6 +3822,185 @@ async def test_source_stream_success_passes_through_sse(async_client, source_ups
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("responses_api", [False, True])
+@pytest.mark.parametrize("timing_value", [20, 1e308, 2_147_483_647])
+async def test_source_optional_timing_preserves_response_and_reasoning_log(
+    async_client, source_upstream, responses_api: bool, timing_value: int | float
+) -> None:
+    model = "source-optional-timing"
+    body: dict[str, object]
+    if responses_api:
+        body = {
+            "id": "resp_source_timing",
+            "status": "completed",
+            "output": [],
+            "usage": {"input_tokens": 8, "output_tokens": 5, "output_tokens_details": {"reasoning_tokens": 3}},
+        }
+    else:
+        body = _chat_completion_body(model)
+        body["usage"] = {
+            "prompt_tokens": 8,
+            "completion_tokens": 5,
+            "completion_tokens_details": {"reasoning_tokens": 3},
+        }
+    body["metrics"] = {"time_to_first_token_ms": timing_value, "generation_time_ms": timing_value}
+
+    async def completion(_request: web.Request) -> web.Response:
+        return web.json_response(body)
+
+    base_url = await source_upstream(completion)
+    await _create_model_source(
+        async_client, name="optional-timing", model=model, base_url=base_url, supports_responses=responses_api
+    )
+    request_body = (
+        {"model": model, "input": "hi"}
+        if responses_api
+        else {"model": model, "messages": [{"role": "user", "content": "hi"}]}
+    )
+    response = await async_client.post("/v1/responses" if responses_api else "/v1/chat/completions", json=request_body)
+
+    assert response.status_code == 200
+    assert response.json() == body
+    async with SessionLocal() as session:
+        log = (await session.execute(select(RequestLog).where(RequestLog.model == model))).scalar_one()
+    assert log.status == "success"
+    assert log.output_tokens == 5
+    assert log.reasoning_tokens == 3
+    assert log.latency_first_token_ms == (20 if timing_value == 20 else None)
+    assert log.latency_ms == (40 if timing_value == 20 else None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("responses_api", [False, True])
+@pytest.mark.parametrize("limited_key", [False, True])
+async def test_source_oversized_usage_keeps_logging_and_fails_closed_for_limited_keys(
+    async_client, source_upstream, responses_api: bool, limited_key: bool
+) -> None:
+    model = "source-oversized-usage"
+    body: dict[str, object]
+    if responses_api:
+        body = {
+            "id": "resp_oversized_usage",
+            "status": "completed",
+            "output": [],
+            "usage": {"input_tokens": 2**63, "output_tokens": 5},
+        }
+    else:
+        body = _chat_completion_body(model)
+        body["usage"] = {"prompt_tokens": 2**63, "completion_tokens": 5}
+
+    async def completion(_request: web.Request) -> web.Response:
+        return web.json_response(body)
+
+    base_url = await source_upstream(completion)
+    source_id = await _create_model_source(
+        async_client, name="oversized-usage", model=model, base_url=base_url, supports_responses=responses_api
+    )
+    headers = {}
+    if limited_key:
+        await _enable_api_key_auth(async_client)
+        created = await async_client.post(
+            "/api/api-keys/",
+            json={
+                "name": "oversized-usage-key",
+                "assignedSourceIds": [source_id],
+                "limits": [{"limitType": "total_tokens", "limitWindow": "weekly", "maxValue": 1_000}],
+            },
+        )
+        assert created.status_code == 200
+        headers["Authorization"] = f"Bearer {created.json()['key']}"
+    request_body = (
+        {"model": model, "input": "hi"}
+        if responses_api
+        else {"model": model, "messages": [{"role": "user", "content": "hi"}]}
+    )
+    response = await async_client.post(
+        "/v1/responses" if responses_api else "/v1/chat/completions", json=request_body, headers=headers
+    )
+
+    if limited_key:
+        assert response.status_code == 502
+        assert response.json()["error"]["code"] == "usage_unavailable"
+    else:
+        assert response.status_code == 200
+        assert response.json() == body
+    async with SessionLocal() as session:
+        log = (await session.execute(select(RequestLog).where(RequestLog.model == model))).scalar_one()
+        reservations = await session.execute(
+            select(ApiKeyUsageReservation).where(ApiKeyUsageReservation.status == "reserved")
+        )
+        assert reservations.scalars().all() == []
+    assert log.status == ("error" if limited_key else "success")
+    assert log.input_tokens is None
+    assert log.output_tokens is None
+    assert log.reasoning_tokens is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("responses_api", [False, True])
+async def test_source_multiline_stream_preserves_route_framing_usage_and_timings(
+    async_client, source_upstream, responses_api: bool
+) -> None:
+    model = "source-multiline-timing"
+    if responses_api:
+        first = b'data: {"type":"response.completed","response":{\r'
+        remaining = (
+            b'\ndata: "id":"resp_multiline","status":"completed","output":[],\r\n'
+            b'data: "usage":{"input_tokens":8,"output_tokens":5,"output_tokens_details":{"reasoning_tokens":3}},\r\n'
+            b'data: "metrics":{"time_to_first_token_ms":20,"generation_time_ms":180}}}\r\n\r\n'
+        )
+    else:
+        first = b'data: {"id":"chatcmpl_multiline","choices":[],\r'
+        remaining = (
+            b'\ndata: "usage":{"prompt_tokens":8,"completion_tokens":5,'
+            b'"completion_tokens_details":{"reasoning_tokens":3}},\r\n'
+            b'data: "metrics":{"time_to_first_token_ms":20,"generation_time_ms":180}}\r\n\r\n'
+            b"data: [DONE]\r\n\r\n"
+        )
+
+    async def stream_handler(request: web.Request) -> web.StreamResponse:
+        upstream = web.StreamResponse(status=200, headers={"Content-Type": "text/event-stream"})
+        await upstream.prepare(request)
+        await upstream.write(first)
+        await asyncio.sleep(0)
+        await upstream.write(remaining)
+        await upstream.write_eof()
+        return upstream
+
+    base_url = await source_upstream(stream_handler)
+    await _create_model_source(
+        async_client, name="multiline-timing", model=model, base_url=base_url, supports_responses=responses_api
+    )
+    request_body = {"model": model, "stream": True}
+    if responses_api:
+        request_body["input"] = "hi"
+    else:
+        request_body["messages"] = [{"role": "user", "content": "hi"}]
+    response = await async_client.post("/v1/responses" if responses_api else "/v1/chat/completions", json=request_body)
+
+    assert response.status_code == 200
+    if responses_api:
+        # The public Responses wrapper retains its canonical event framing;
+        # raw-byte preservation is tested at the source forwarding stream.
+        expected = parse_sse_data_json((first + remaining).decode())
+        assert expected is not None
+        assert b"event: response.completed\n" in response.content
+        events = [parse_sse_data_json(block) for block in response.text.split("\n\n") if block.strip()]
+        completed = [event for event in events if event is not None and event.get("type") == "response.completed"]
+        assert completed == [expected]
+    else:
+        assert response.content == first + remaining
+    async with SessionLocal() as session:
+        log = (await session.execute(select(RequestLog).where(RequestLog.model == model))).scalar_one()
+    assert log.status == "success"
+    assert log.input_tokens == 8
+    assert log.output_tokens == 5
+    assert log.reasoning_tokens == 3
+    assert log.latency_first_token_ms == 20
+    assert log.latency_ms == 200
+
+
+@pytest.mark.asyncio
 async def test_source_responses_payload_restores_declared_minimal_effort(async_client, source_upstream):
     """The minimal rewrite must be undone for a source that declared the effort.
 
@@ -4323,3 +4509,222 @@ async def test_direct_source_routing_forwards_only_constructed_headers(async_cli
     assert_source_saw_only_constructed_headers(seen_headers[0], source_token="token-header-proof")
     assert "client_metadata" not in seen_bodies[0]
     assert "stream_options" not in seen_bodies[0]
+
+
+def _compaction_refusal_source_upstream() -> tuple[list[str], Callable[[web.Request], Awaitable[web.StreamResponse]]]:
+    """Stub source that records every hit and answers a minimal Responses SSE stream."""
+    hits: list[str] = []
+    frames = b'data: {"type":"response.completed","response":{"id":"resp_source","status":"completed"}}\n\n'
+
+    async def handler(request: web.Request) -> web.StreamResponse:
+        hits.append(request.path)
+        response = web.StreamResponse(status=200, headers={"Content-Type": "text/event-stream"})
+        await response.prepare(request)
+        await response.write(frames)
+        await response.write_eof()
+        return response
+
+    return hits, handler
+
+
+def _forbid_subscription_account_selection(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, object]]:
+    """Fail the test if the subscription compact flow ever selects an account."""
+    import app.modules.proxy.service as proxy_module
+
+    selections: list[dict[str, object]] = []
+
+    async def fake_select_account(self: object, deadline: float, **kwargs: object) -> object:
+        del self, deadline
+        selections.append(kwargs)
+        pytest.fail("subscription account selection must not run for a source-owned compaction")
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_select_account_with_budget_compatible", fake_select_account)
+    return selections
+
+
+async def _assert_no_request_log_rows(model: str) -> None:
+    async with SessionLocal() as session:
+        result = await session.execute(select(RequestLog).where(RequestLog.model == model))
+        assert result.scalars().all() == []
+
+
+@pytest.mark.asyncio
+async def test_source_model_compaction_trigger_is_refused_before_account_selection(
+    async_client, source_upstream, monkeypatch
+):
+    """A source-owned model has no remote compaction path; refuse it up front.
+
+    Live defect: Codex CLI on ``openrouter/auto`` sent its compaction turn as an
+    ordinary ``/backend-api/codex/responses`` request ending in a terminal
+    ``compaction_trigger``. The Codex-only source-route exclusion handed it to
+    the subscription compact flow, which answered ``usage_limit_reached`` for a
+    model that never touches a ChatGPT account, and the client kept retrying.
+    """
+    hits, handler = _compaction_refusal_source_upstream()
+    base_url = await source_upstream(handler)
+    model = "compaction-refused-source-model"
+    await _create_model_source(
+        async_client,
+        name="compaction-refused",
+        model=model,
+        base_url=base_url,
+        supports_responses=True,
+    )
+    _forbid_subscription_account_selection(monkeypatch)
+
+    response = await async_client.post(
+        "/backend-api/codex/responses",
+        json={
+            "model": model,
+            "instructions": "hi",
+            "input": [{"role": "user", "content": "hello"}, {"type": "compaction_trigger"}],
+            "stream": True,
+        },
+    )
+
+    assert response.status_code == 400
+    error = response.json()["error"]
+    assert error["code"] == "compaction_unsupported"
+    assert error["type"] == "invalid_request_error"
+    assert model in error["message"]
+    assert hits == []
+    await _assert_no_request_log_rows(model)
+
+    # Negative control: the same model without a trigger still streams
+    # through the source.
+    async with async_client.stream(
+        "POST",
+        "/backend-api/codex/responses",
+        json={
+            "model": model,
+            "instructions": "hi",
+            "input": [{"role": "user", "content": [{"type": "input_text", "text": "hi"}]}],
+            "stream": True,
+        },
+    ) as streamed:
+        assert streamed.status_code == 200
+        async for _ in streamed.aiter_bytes():
+            pass
+    assert len(hits) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/backend-api/codex/responses/compact", "/v1/responses/compact"])
+async def test_source_model_standalone_compact_is_refused_before_account_selection(
+    async_client, source_upstream, monkeypatch, path
+):
+    hits, handler = _compaction_refusal_source_upstream()
+    base_url = await source_upstream(handler)
+    model = "compaction-refused-standalone-model"
+    await _create_model_source(
+        async_client,
+        name="compaction-refused-standalone",
+        model=model,
+        base_url=base_url,
+        supports_responses=True,
+    )
+    _forbid_subscription_account_selection(monkeypatch)
+
+    response = await async_client.post(
+        path,
+        json={
+            "model": model,
+            "instructions": "hi",
+            "input": [{"role": "user", "content": "hello"}, {"type": "compaction_trigger"}],
+        },
+    )
+
+    assert response.status_code == 400
+    error = response.json()["error"]
+    assert error["code"] == "compaction_unsupported"
+    assert error["type"] == "invalid_request_error"
+    assert hits == []
+    await _assert_no_request_log_rows(model)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("path", "input_items"),
+    [
+        ("/backend-api/codex/responses", [{"role": "user", "content": "hello"}, {"type": "compaction_trigger"}]),
+        ("/backend-api/codex/responses/compact", [{"role": "user", "content": "hello"}]),
+        ("/v1/responses/compact", [{"role": "user", "content": "hello"}]),
+    ],
+)
+async def test_disabled_source_model_compaction_is_refused_as_disabled(
+    async_client, source_upstream, monkeypatch, path, input_items
+):
+    """A disabled source still owns its slug: compaction gets the 503, not an account."""
+    hits, handler = _compaction_refusal_source_upstream()
+    base_url = await source_upstream(handler)
+    model = "compaction-disabled-source-model"
+    source_id = await _create_model_source(
+        async_client,
+        name="compaction-disabled-source",
+        model=model,
+        base_url=base_url,
+        supports_responses=True,
+    )
+    await _set_source_enabled(async_client, source_id, False)
+    _forbid_subscription_account_selection(monkeypatch)
+
+    response = await async_client.post(
+        path,
+        json={"model": model, "instructions": "hi", "input": input_items, "stream": True},
+    )
+
+    assert response.status_code == 503
+    error = response.json()["error"]
+    assert error["code"] == "model_source_disabled"
+    assert model in error["message"]
+    assert hits == []
+    await _assert_no_request_log_rows(model)
+
+
+@pytest.mark.asyncio
+async def test_subscription_model_compaction_keeps_the_compact_flow_despite_a_shadowing_source(
+    async_client, source_upstream, monkeypatch
+):
+    """Negative control: subscription slugs keep winning over source rows.
+
+    An unscoped key never source-routes a slug the subscription registry
+    serves, so an enabled source that happens to list that slug must not
+    start refusing subscription compaction.
+    """
+    import app.modules.proxy.service as proxy_module
+    from app.core.openai.model_registry import get_model_registry
+
+    model = "gpt-5.6-sol"
+    assert model in get_model_registry().get_models_with_fallback()
+    hits, handler = _compaction_refusal_source_upstream()
+    base_url = await source_upstream(handler)
+    await _create_model_source(
+        async_client,
+        name="compaction-shadow-source",
+        model=model,
+        base_url=base_url,
+        supports_responses=True,
+    )
+
+    selections: list[dict[str, object]] = []
+
+    async def fake_select_account(self: object, deadline: float, **kwargs: object) -> proxy_module.AccountSelection:
+        del self, deadline
+        selections.append(kwargs)
+        return proxy_module.AccountSelection(account=None, error_message="no accounts", error_code="no_accounts")
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_select_account_with_budget_compatible", fake_select_account)
+
+    response = await async_client.post(
+        "/backend-api/codex/responses",
+        json={
+            "model": model,
+            "instructions": "hi",
+            "input": [{"role": "user", "content": "hello"}, {"type": "compaction_trigger"}],
+            "stream": True,
+        },
+    )
+
+    assert len(selections) == 1
+    assert b"compaction_unsupported" not in response.content
+    assert hits == []

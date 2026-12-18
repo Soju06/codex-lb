@@ -1,11 +1,30 @@
 from __future__ import annotations
 
+from collections.abc import Iterable
 from dataclasses import dataclass
-from typing import Literal
+from datetime import datetime
+from typing import TYPE_CHECKING, Literal
+
+if TYPE_CHECKING:
+    from app.core.balancer import AccountState
 
 AccountLeaseKind = Literal["response_create", "stream"]
 
 MAX_SELECTION_ATTEMPTS = 4
+
+
+@dataclass(frozen=True, slots=True)
+class AccountRoutingObservation:
+    account_id: str
+    health_tier: int
+    inflight_streams: int
+    inflight_response_creates: int
+    recent_errors: int
+    last_selected_at: datetime | None
+    cooldown_until: datetime | None
+    overload_backoff_until: datetime | None
+    burst_backoff_until: datetime | None
+    scope: Literal["replica_local"] = "replica_local"
 
 
 @dataclass
@@ -15,9 +34,15 @@ class RuntimeState:
     last_error_at: float | None = None
     last_selected_at: float | None = None
     error_count: int = 0
+    quota_error_count: int = 0
+    last_non_quota_error_at: float | None = None
     version: int = 0
     health_version: int = 0
     blocked_at: float | None = None
+    # Quota pool that produced the active runtime hold (``"standard"`` or
+    # ``"additional:<canonical_quota_key>"``). ``None`` when no hold is active;
+    # legacy direct ``RuntimeState(blocked_at=...)`` defaults to ``"standard"``.
+    quota_hold_pool: str | None = None
     health_tier: int = 0
     drain_entered_at: float | None = None
     probe_success_streak: int = 0
@@ -85,6 +110,11 @@ class AccountLease:
     acquired_at: float
     estimated_tokens: float = 0.0
     api_key_id: str | None = None
+    protected_until: float | None = None
+
+    def is_stale(self, *, now: float, ttl_seconds: float) -> bool:
+        """Require both the normal TTL and any pinned monotonic deadline to elapse."""
+        return now - self.acquired_at >= ttl_seconds and (self.protected_until is None or now >= self.protected_until)
 
 
 @dataclass(frozen=True, slots=True)
@@ -94,3 +124,27 @@ class AccountConcurrencyCaps:
     configured_response_create_limit: int | None = None
     configured_stream_limit: int | None = None
     replica_count: int = 1
+
+
+def filter_states_for_account_caps(
+    states: Iterable[AccountState],
+    *,
+    lease_kind: AccountLeaseKind | None,
+    caps: AccountConcurrencyCaps,
+    stream_reserve_slots: int = 0,
+) -> list[AccountState]:
+    if lease_kind is None:
+        return list(states)
+    filtered: list[AccountState] = []
+    for state in states:
+        if lease_kind == "response_create":
+            cap = caps.response_create_limit
+            if cap > 0 and state.inflight_response_creates >= cap:
+                continue
+        else:
+            cap = caps.stream_limit
+            effective_cap = max(1, cap - max(0, stream_reserve_slots))
+            if cap > 0 and state.inflight_streams >= effective_cap:
+                continue
+        filtered.append(state)
+    return filtered

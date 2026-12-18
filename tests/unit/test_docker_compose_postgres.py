@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import subprocess
 from pathlib import Path
 from typing import Any
 
+import pytest
 import yaml
 
 
@@ -42,3 +44,48 @@ def test_postgres18_compose_upgrade_helper_is_digest_pinned() -> None:
     assert upgrade["environment"]["PGAUTO_ONESHOT"] == "yes"
     assert upgrade["volumes"] == ["codex-lb-postgres-data:/var/lib/postgresql"]
     assert upgrade["restart"] == "no"
+
+
+@pytest.mark.parametrize(
+    ("markers", "expected_error"),
+    [
+        ({}, None),
+        ({"18/docker": "18"}, None),
+        ({"19/docker": "19"}, "docs/database.md#postgresql-19-compose-volume-recovery"),
+        ({"18/docker": "18", "19/docker": "19"}, "docs/database.md#postgresql-19-compose-volume-recovery"),
+        ({".": "16"}, "pre-Postgres-18"),
+        ({"data": "17"}, "nested Postgres 17"),
+    ],
+)
+def test_postgres_compose_entrypoint_checks_volume_before_launch(
+    tmp_path: Path, markers: dict[str, str], expected_error: str | None
+) -> None:
+    volume = tmp_path / "volume"
+    for relative_dir, major in markers.items():
+        cluster = volume / relative_dir
+        cluster.mkdir(parents=True)
+        (cluster / "PG_VERSION").write_text(f"{major}\n", encoding="utf-8")
+
+    upstream_entrypoint = tmp_path / "docker-entrypoint.sh"
+    upstream_entrypoint.write_text('#!/bin/sh\nprintf "started %s\\n" "$@"\n', encoding="utf-8")
+    upstream_entrypoint.chmod(0o700)
+
+    shell, flags, guard, arg0 = _compose()["services"]["postgres"]["entrypoint"]
+    guard = guard.replace("$$", "$").replace("/var/lib/postgresql", str(volume))
+    result = subprocess.run(
+        [shell, flags, guard, arg0],
+        capture_output=True,
+        text=True,
+        env={"PATH": f"{tmp_path}:/usr/bin:/bin"},
+        check=False,
+        timeout=5,
+    )
+
+    if expected_error is None:
+        assert result.returncode == 0
+        assert result.stdout == "started postgres\n"
+        assert result.stderr == ""
+    else:
+        assert result.returncode == 1
+        assert result.stdout == ""
+        assert expected_error in result.stderr

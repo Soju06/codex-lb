@@ -17,6 +17,8 @@ from app.core.openai.requests import (
     _UNSUPPORTED_UPSTREAM_FIELDS,
     ResponsesCompactRequest,
     ResponsesRequest,
+    ResponsesTextControls,
+    ResponsesTextFormat,
     _estimated_json_array_item_tokens,
     _estimated_json_tokens,
     _input_image_file_reference,
@@ -25,6 +27,8 @@ from app.core.openai.requests import (
     _trim_compact_input_for_upstream,
     extract_input_file_ids,
     extract_input_image_file_references,
+    hosted_computer_screenshot_count,
+    hosted_computer_screenshot_note,
 )
 from app.core.openai.v1_requests import V1ResponsesCompactRequest, V1ResponsesRequest
 from app.core.types import JsonValue
@@ -772,6 +776,40 @@ def test_responses_accepts_known_include_values():
     assert request.include == ["reasoning.encrypted_content", "web_search_call.action.sources"]
 
 
+@pytest.mark.parametrize("request_class", [ResponsesRequest, V1ResponsesRequest])
+@pytest.mark.parametrize(
+    "include",
+    [
+        ["reasoning.encrypted_content"],
+        ["output.encrypted_content"],
+        ["reasoning.encrypted_content", "output.encrypted_content"],
+    ],
+)
+def test_responses_accepts_encrypted_output_include(
+    request_class: type[ResponsesRequest] | type[V1ResponsesRequest], include: list[str]
+) -> None:
+    request = request_class.model_validate({"model": "gpt-5.1", "instructions": "hi", "input": [], "include": include})
+    native_request = request.to_responses_request() if isinstance(request, V1ResponsesRequest) else request
+    assert native_request.to_payload()["include"] == include
+
+
+@pytest.mark.parametrize("request_class", [ResponsesRequest, V1ResponsesRequest])
+def test_responses_rejects_unknown_include_with_encrypted_output(
+    request_class: type[ResponsesRequest] | type[V1ResponsesRequest],
+) -> None:
+    with pytest.raises(ValidationError, match=r"Unsupported include value: output\.unsupported"):
+        request = request_class.model_validate(
+            {
+                "model": "gpt-5.1",
+                "instructions": "hi",
+                "input": [],
+                "include": ["output.encrypted_content", "output.unsupported"],
+            }
+        )
+        if isinstance(request, V1ResponsesRequest):
+            request.to_responses_request()
+
+
 def test_responses_accepts_previous_response_id_without_conversation():
     payload = {
         "model": "gpt-5.1",
@@ -836,6 +874,124 @@ def test_responses_input_system_message_moves_to_instructions():
 
     assert request.instructions == "primary\nsys\ndev"
     assert request.input == [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}]
+
+
+_JSON_OBJECT_TEXT: JsonValue = {"format": {"type": "json_object"}}
+
+
+def test_responses_json_object_keeps_json_instruction_in_input_as_developer():
+    payload = {
+        "model": "gpt-5.1",
+        "instructions": "primary",
+        "input": [
+            {"type": "message", "role": "system", "content": [{"type": "input_text", "text": "Answer in JSON."}]},
+            {"type": "message", "role": "developer", "content": "Be brief."},
+            {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+        ],
+        "text": _JSON_OBJECT_TEXT,
+    }
+    request = ResponsesRequest.model_validate(payload)
+
+    assert request.instructions == "primary\nBe brief."
+    assert request.input == [
+        {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "Answer in JSON."}]},
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+    ]
+
+
+def test_responses_json_object_developer_json_instruction_stays_in_place():
+    developer: JsonValue = {"role": "developer", "content": "Reply with a JSON object."}
+    user: JsonValue = {"role": "user", "content": "hi"}
+    payload = {"model": "gpt-5.1", "input": [developer, user], "text": _JSON_OBJECT_TEXT}
+    request = ResponsesRequest.model_validate(payload)
+
+    assert request.instructions == ""
+    assert request.input == [developer, user]
+    assert ResponsesRequest.model_validate(request.to_payload()).to_payload() == request.to_payload()
+
+
+def test_responses_json_object_input_is_the_same_on_every_turn():
+    """The kept instruction does not depend on later user turns, so the input
+    prefix, and with it the prompt cache, stays the same as the thread grows."""
+    system: JsonValue = {"role": "system", "content": "Answer in JSON."}
+    first_turn = ResponsesRequest.model_validate(
+        {"model": "gpt-5.1", "input": [system, {"role": "user", "content": "Say hello."}], "text": _JSON_OBJECT_TEXT}
+    )
+    later_turn = ResponsesRequest.model_validate(
+        {
+            "model": "gpt-5.1",
+            "input": [
+                system,
+                {"role": "user", "content": "Say hello."},
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "{}"}]},
+                {"role": "user", "content": "add a date field to that json"},
+            ],
+            "text": _JSON_OBJECT_TEXT,
+        }
+    )
+
+    assert isinstance(first_turn.input, list) and isinstance(later_turn.input, list)
+    assert later_turn.input[: len(first_turn.input)] == first_turn.input
+    assert later_turn.instructions == first_turn.instructions == ""
+
+
+def test_responses_json_object_reads_typed_text_controls():
+    request = ResponsesRequest(
+        model="gpt-5.1",
+        instructions="",
+        input=[{"role": "system", "content": "Answer in JSON."}, {"role": "user", "content": "hi"}],
+        text=ResponsesTextControls(format=ResponsesTextFormat(type="json_object")),
+    )
+
+    assert request.input == [{"role": "developer", "content": "Answer in JSON."}, {"role": "user", "content": "hi"}]
+
+
+@pytest.mark.parametrize("text_format", [None, {"format": {"type": "text"}}])
+def test_responses_json_mention_without_json_object_format_is_hoisted(text_format):
+    payload: dict[str, JsonValue] = {
+        "model": "gpt-5.1",
+        "input": [{"role": "system", "content": "Answer in JSON."}, {"role": "user", "content": "hi"}],
+    }
+    if text_format is not None:
+        payload["text"] = text_format
+    request = ResponsesRequest.model_validate(payload)
+
+    assert request.instructions == "Answer in JSON."
+    assert request.input == [{"role": "user", "content": "hi"}]
+
+
+def test_responses_compact_json_instruction_is_hoisted():
+    request = ResponsesCompactRequest.model_validate(
+        {
+            "model": "gpt-5.1",
+            "instructions": "",
+            "input": [{"role": "system", "content": "Answer in JSON."}, {"role": "user", "content": "hi"}],
+            "text": _JSON_OBJECT_TEXT,
+        }
+    )
+
+    assert request.instructions == "Answer in JSON."
+    assert request.input == [{"role": "user", "content": "hi"}]
+    assert "text" not in request.to_payload()
+
+
+def test_responses_json_object_lite_input_is_unchanged():
+    additional_tools: JsonValue = {"type": "additional_tools", "role": "developer", "tools": []}
+    developer_instructions: JsonValue = {
+        "type": "message",
+        "role": "developer",
+        "content": [{"type": "input_text", "text": "Answer in JSON."}],
+    }
+    user_message: JsonValue = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}
+    payload = {
+        "model": "gpt-5.6-sol",
+        "instructions": "",
+        "input": [additional_tools, developer_instructions, user_message],
+        "text": _JSON_OBJECT_TEXT,
+    }
+    request = ResponsesRequest.model_validate(payload)
+
+    assert request.input == [additional_tools, developer_instructions, user_message]
 
 
 @pytest.mark.parametrize("request_type", [ResponsesRequest, ResponsesCompactRequest])
@@ -1884,6 +2040,81 @@ def test_compact_trimming_keeps_hosted_computer_screenshot_fail_closed():
 
     assert raised.value.code == "responses_compact_input_too_large"
     assert raised.value.param == "input"
+    # The error names the item compaction cannot slim, instead of only the generic size failure (#1950).
+    message = str(raised.value)
+    assert "cannot be trimmed without removing required state anchors" in message
+    assert hosted_computer_screenshot_note(1, slimmer="compaction") in message
+
+
+def test_compact_fail_closed_error_without_hosted_screenshot_keeps_generic_message():
+    payload = {
+        "model": "gpt-5.6-sol",
+        "instructions": "",
+        "input": [
+            {
+                "type": "additional_tools",
+                "role": "developer",
+                "tools": [
+                    {
+                        "type": "custom",
+                        "name": "exec",
+                        "format": {"type": "grammar", "syntax": "lark", "definition": "x" * 500_000},
+                    }
+                ],
+            },
+            {"type": "message", "role": "user", "content": "latest request"},
+        ],
+    }
+
+    with pytest.raises(ClientPayloadError) as raised:
+        ResponsesCompactRequest.model_validate(payload).to_payload()
+
+    assert raised.value.code == "responses_compact_input_too_large"
+    assert str(raised.value) == (
+        "Compact input exceeds the upstream size limit and cannot be trimmed without removing required state anchors."
+    )
+
+
+def test_hosted_computer_screenshot_count_counts_only_inline_hosted_screenshots():
+    inline = "data:image/png;base64,AAAA"
+    items: list[JsonValue] = [
+        {
+            "type": "computer_call_output",
+            "call_id": "a",
+            "output": {"type": "computer_screenshot", "image_url": inline},
+        },
+        {
+            "type": "computer_call_output",
+            "call_id": "b",
+            "output": {"type": "computer_screenshot", "image_url": inline},
+        },
+        {
+            "type": "computer_call_output",
+            "call_id": "c",
+            "output": {"type": "computer_screenshot", "image_url": "https://example.com/shot.png"},
+        },
+        {
+            "type": "computer_call_output",
+            "call_id": "d",
+            "output": {"type": "computer_screenshot", "file_id": "file-1"},
+        },
+        {"type": "function_call_output", "call_id": "e", "output": [{"type": "input_image", "image_url": inline}]},
+        {"type": "computer_call", "call_id": "a", "action": {"type": "screenshot"}},
+        "not an item",
+    ]
+
+    assert hosted_computer_screenshot_count(items) == 2
+    assert hosted_computer_screenshot_count([]) == 0
+
+
+def test_hosted_computer_screenshot_note_names_the_item_type_and_count():
+    single = hosted_computer_screenshot_note(1, slimmer="compaction")
+    plural = hosted_computer_screenshot_note(3, slimmer="codex-lb")
+
+    assert "a hosted computer screenshot (computer_call_output with a computer_screenshot output)" in single
+    assert "that compaction cannot slim; remove the screenshot or start a new thread." in single
+    assert "3 hosted computer screenshots (computer_call_output with a computer_screenshot output)" in plural
+    assert "that codex-lb cannot slim; remove the screenshots or start a new thread." in plural
 
 
 def test_compact_trimming_elides_data_url_inside_string_tool_output():

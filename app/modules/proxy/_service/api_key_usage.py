@@ -161,6 +161,27 @@ class _ApiKeyUsageMixin:
                 service = _service_api_keys_service()(repos.api_keys)
                 await service.release_usage_reservation(reservation.reservation_id)
 
+    async def _extend_websocket_reservation(
+        self,
+        reservation: ApiKeyUsageReservationData | None,
+        *,
+        request_model: str | None,
+        request_service_tier: str | None,
+        request_usage_budget: ApiKeyRequestUsageBudget | None,
+    ) -> None:
+        if reservation is None:
+            return
+        proxy = cast(_ApiKeyUsageServiceProtocol, self)
+        with anyio.CancelScope(shield=True):
+            async with proxy._repo_factory() as repos:
+                service = _service_api_keys_service()(repos.api_keys)
+                await service.extend_usage_reservation(
+                    reservation.reservation_id,
+                    request_model=request_model,
+                    request_service_tier=request_service_tier,
+                    request_usage_budget=request_usage_budget,
+                )
+
     async def _release_websocket_request_state_reservation(
         self,
         request_state: _WebSocketRequestState,
@@ -236,8 +257,11 @@ class _ApiKeyUsageMixin:
         with anyio.CancelScope(shield=True):
             while penalties:
                 penalty = penalties.pop(0)
+                error = penalty.error_at_settlement(clock_for(self).time())
+                if error is None:
+                    continue
                 apply_task = scheduler_for(self).create_task(
-                    proxy._handle_stream_error(penalty.account, penalty.error, penalty.code)
+                    proxy._handle_stream_error(penalty.account, error, penalty.code)
                 )
                 while True:
                     try:
@@ -407,6 +431,9 @@ class _ApiKeyUsageMixin:
         input_tokens = usage.input_tokens if usage else None
         output_tokens = usage.output_tokens if usage else None
         cached_input_tokens = usage.input_tokens_details.cached_tokens if usage and usage.input_tokens_details else 0
+        cache_write_input_tokens = (
+            usage.input_tokens_details.cache_write_tokens if usage and usage.input_tokens_details else 0
+        )
         model_name = api_key_reservation.model or (getattr(response, "model", None) or "")
         response_service_tier = _service_tier_from_response(response)
         service_tier = (
@@ -430,6 +457,7 @@ class _ApiKeyUsageMixin:
                             input_tokens=input_tokens,
                             output_tokens=output_tokens,
                             cached_input_tokens=cached_input_tokens or 0,
+                            cache_write_input_tokens=cache_write_input_tokens or 0,
                             service_tier=service_tier,
                         )
                     else:
@@ -455,6 +483,9 @@ class _ApiKeyUsageMixin:
                         get_request_id(),
                         exc_info=True,
                     )
+
+                    # The durable reservation stays accounted for until stale
+                    # reclamation. Do not retain an endless task per failed request.
                 raise ProxyResponseError(
                     502,
                     openai_error(
@@ -480,6 +511,7 @@ class _ApiKeyUsageMixin:
         output_tokens: int | None,
         cached_input_tokens: int | None,
         request_id: str,
+        wait_for_settlement: bool = False,
     ) -> bool:
         """Transfer captured image usage to tracked reservation settlement."""
         has_usage = input_tokens is not None or output_tokens is not None
@@ -496,6 +528,7 @@ class _ApiKeyUsageMixin:
             reservation,
             settlement,
             request_id=request_id,
+            wait_for_settlement=wait_for_settlement,
         )
 
     async def _settle_stream_api_key_usage(
@@ -550,6 +583,7 @@ class _ApiKeyUsageMixin:
                             input_tokens=settlement.input_tokens,
                             output_tokens=settlement.output_tokens,
                             cached_input_tokens=settlement.cached_input_tokens or 0,
+                            cache_write_input_tokens=settlement.cache_write_input_tokens or 0,
                             service_tier=settlement.service_tier,
                         )
                     else:

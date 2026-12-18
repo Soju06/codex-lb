@@ -92,6 +92,12 @@ class ResponseFailedEvent(TypedDict):
     _codex_lb_synthetic_transport_failure: NotRequired[bool]
 
 
+class TransportRetryExhaustedSse(str):
+    """Internal SSE block produced when the native transport retry policy gives up."""
+
+    __slots__ = ()
+
+
 PREVIOUS_RESPONSE_STREAM_INCOMPLETE_MESSAGE = "Upstream websocket closed before response.completed"
 # Local bridge recovery (fresh replay, context-overflow rollover, previous
 # response rebind) tears down our own upstream session. It is not an upstream
@@ -117,6 +123,7 @@ PREVIOUS_RESPONSE_NOT_FOUND_CODE = "previous_response_not_found"
 PREVIOUS_RESPONSE_NOT_FOUND_MESSAGE = "Previous response was not found; retry without previous_response_id."
 PREVIOUS_RESPONSE_MALFORMED_PARAM_REASON = "previous_response_not_found_malformed_param"
 SYNTHETIC_TRANSPORT_FAILURE_MARKER = "_codex_lb_synthetic_transport_failure"
+TRANSPORT_RETRY_EXHAUSTED_MARKER = "_codex_lb_transport_retry_exhausted"
 SYNTHETIC_TRANSPORT_FAILURE_CODES = frozenset(
     {"stream_incomplete", "stream_idle_timeout", "upstream_request_timeout", "upstream_unavailable"}
 )
@@ -128,13 +135,23 @@ SYNTHETIC_TRANSPORT_FAILURE_CODES = frozenset(
 # from the native client rendering and from the promo text appended to a
 # decline. A table built from one voice is a table that never fires.
 _USAGE_LIMIT_MESSAGE_MARKERS = (
+    "the usage limit has been reached",
     "usage limit has been reached",
     "usage limit reached",
-    "hit your usage limit",
-    "reached your usage limit",
-    "exceeded your usage limit",
+    "you ve hit your usage limit",
+    "you have hit your usage limit",
+    "you hit your usage limit",
+    "you ve reached your usage limit",
+    "you have reached your usage limit",
+    "you reached your usage limit",
+    "you ve exceeded your usage limit",
+    "you have exceeded your usage limit",
+    "you exceeded your usage limit",
 )
+_MESSAGE_SENTENCE_SEPARATOR_RE = re.compile(r"[.!?](?:\s+|$)")
 _MESSAGE_WORD_SEPARATOR_RE = re.compile(r"[^a-z0-9]+")
+PREVIOUS_RESPONSE_OWNER_UNAVAILABLE_CODE = "previous_response_owner_unavailable"
+PREVIOUS_RESPONSE_OWNER_UNAVAILABLE_MESSAGE = "Previous response owner account is unavailable; retry later."
 
 
 def openai_error(
@@ -142,9 +159,12 @@ def openai_error(
     message: str,
     error_type: str = "server_error",
     *,
+    param: JsonValue | None = None,
     resets_at: int | float | None = None,
 ) -> OpenAIErrorEnvelope:
     detail: OpenAIErrorDetail = {"message": message, "type": error_type, "code": code}
+    if param is not None:
+        detail["param"] = param
     if resets_at is not None:
         detail["resets_at"] = int(resets_at)
     return {"error": detail}
@@ -213,8 +233,11 @@ def is_upstream_usage_limit_message(message: str | None) -> bool:
     """
     if message is None:
         return False
-    normalized = _MESSAGE_WORD_SEPARATOR_RE.sub(" ", message.lower()).strip()
-    return any(marker in normalized for marker in _USAGE_LIMIT_MESSAGE_MARKERS)
+    for sentence in _MESSAGE_SENTENCE_SEPARATOR_RE.split(message.lower()):
+        normalized = _MESSAGE_WORD_SEPARATOR_RE.sub(" ", sentence).strip()
+        if any(normalized == marker or normalized.startswith(marker + " ") for marker in _USAGE_LIMIT_MESSAGE_MARKERS):
+            return True
+    return False
 
 
 def is_previous_response_not_found_message(message: str | None) -> bool:

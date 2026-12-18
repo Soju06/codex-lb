@@ -405,6 +405,33 @@ class _FakeApiKeysRepository(ApiKeysRepositoryProtocol):
             ],
         )
 
+    async def update_reservation_item_reserved_delta(
+        self,
+        reservation_id: str,
+        *,
+        limit_id: int,
+        reserved_delta: int,
+    ) -> None:
+        reservation = self._reservations.get(reservation_id)
+        if reservation is None:
+            return
+        self._reservations[reservation_id] = UsageReservationData(
+            reservation_id=reservation.reservation_id,
+            api_key_id=reservation.api_key_id,
+            model=reservation.model,
+            status=reservation.status,
+            items=[
+                UsageReservationItemData(
+                    limit_id=item.limit_id,
+                    limit_type=item.limit_type,
+                    reserved_delta=reserved_delta if item.limit_id == limit_id else item.reserved_delta,
+                    expected_reset_at=item.expected_reset_at,
+                    actual_delta=item.actual_delta,
+                )
+                for item in reservation.items
+            ],
+        )
+
     async def transition_usage_reservation_status(
         self,
         reservation_id: str,
@@ -477,6 +504,7 @@ class _FakeApiKeysRepository(ApiKeysRepositoryProtocol):
         output_tokens: int | None,
         cached_input_tokens: int | None,
         cost_microdollars: int | None,
+        cache_write_input_tokens: int | None = None,
     ) -> None:
         reservation = self._reservations.get(reservation_id)
         if reservation is None:
@@ -2252,16 +2280,19 @@ async def test_record_usage_cost_limit_uses_flex_service_tier_pricing() -> None:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("model", "expected_reserved_microdollars", "expected_final_microdollars"),
+    ("model", "budget_tokens", "expected_reserved_microdollars", "expected_final_microdollars"),
     [
-        ("gpt-5.6", 286_720, 31_000_000),
-        ("gpt-5.6-sol-snapshot", 286_720, 31_000_000),
-        ("gpt-5.6-terra-snapshot", 114_688, 12_400_000),
-        ("gpt-5.6-luna-snapshot", 11_468, 1_240_000),
+        ("gpt-5.6", 8_192, 286_720, 31_000_000),
+        ("gpt-5.6-sol-snapshot", 8_192, 286_720, 31_000_000),
+        ("gpt-5.6-terra-snapshot", 8_192, 114_688, 12_400_000),
+        ("gpt-5.6-luna-snapshot", 8_192, 11_468, 1_240_000),
+        ("gpt-6.2-astra-snapshot", 5_000, 240_000, 41_600_000),
+        ("gpt-6.2-sol-2026-11-21", 5_000, 60_000, 10_400_000),
     ],
 )
-async def test_usage_reservation_uses_gpt_5_6_personality_pricing(
+async def test_usage_reservation_uses_personality_pricing(
     model: str,
+    budget_tokens: int,
     expected_reserved_microdollars: int,
     expected_final_microdollars: int,
     monkeypatch: pytest.MonkeyPatch,
@@ -2284,7 +2315,7 @@ async def test_usage_reservation_uses_gpt_5_6_personality_pricing(
     reservation = await service.enforce_limits_for_request(
         created.id,
         request_model=model,
-        request_usage_budget=ApiKeyRequestUsageBudget(input_tokens=8_192, output_tokens=8_192),
+        request_usage_budget=ApiKeyRequestUsageBudget(input_tokens=budget_tokens, output_tokens=budget_tokens),
     )
     assert reservation is not None
 
@@ -2325,6 +2356,130 @@ async def test_release_usage_reservation_restores_reserved_counter() -> None:
     await service.release_usage_reservation(reservation.reservation_id)
     limits = await repo.get_limits_by_key(created.id)
     assert limits[0].current_value == 0
+
+
+_ANCHORED_BUDGET = ApiKeyRequestUsageBudget(input_tokens=None, output_tokens=None)
+
+
+@pytest.mark.asyncio
+async def test_extend_usage_reservation_grows_items_to_the_new_budget_and_settles_from_them() -> None:
+    repo = _FakeApiKeysRepository()
+    service = ApiKeysService(repo)
+    created = await service.create_key(
+        ApiKeyCreateData(
+            name="extend-grows",
+            allowed_models=None,
+            expires_at=None,
+            limits=[
+                LimitRuleInput(limit_type="input_tokens", limit_window="weekly", max_value=1_000_000),
+                LimitRuleInput(limit_type="total_tokens", limit_window="weekly", max_value=1_000_000),
+            ],
+        )
+    )
+    reservation = await service.enforce_limits_for_request(
+        created.id,
+        request_model="gpt-5.1",
+        request_usage_budget=ApiKeyRequestUsageBudget(input_tokens=128, output_tokens=None),
+    )
+    assert reservation is not None
+
+    await service.extend_usage_reservation(
+        reservation.reservation_id,
+        request_model="gpt-5.1",
+        request_usage_budget=_ANCHORED_BUDGET,
+    )
+
+    by_type = {limit.limit_type: limit.current_value for limit in await repo.get_limits_by_key(created.id)}
+    assert by_type == {LimitType.INPUT_TOKENS: 8_192, LimitType.TOTAL_TOKENS: 10_240}
+    stored = await repo.get_usage_reservation(reservation.reservation_id)
+    assert stored is not None
+    assert sorted(item.reserved_delta for item in stored.items) == [8_192, 10_240]
+
+    await service.finalize_usage_reservation(
+        reservation.reservation_id,
+        model="gpt-5.1",
+        input_tokens=24,
+        output_tokens=2,
+    )
+
+    by_type = {limit.limit_type: limit.current_value for limit in await repo.get_limits_by_key(created.id)}
+    assert by_type == {LimitType.INPUT_TOKENS: 24, LimitType.TOTAL_TOKENS: 26}
+
+
+@pytest.mark.asyncio
+async def test_extend_usage_reservation_stays_within_the_remaining_room() -> None:
+    repo = _FakeApiKeysRepository()
+    service = ApiKeysService(repo)
+    created = await service.create_key(
+        ApiKeyCreateData(
+            name="extend-clamped",
+            allowed_models=None,
+            expires_at=None,
+            limits=[LimitRuleInput(limit_type="total_tokens", limit_window="weekly", max_value=3_000)],
+        )
+    )
+    reservation = await service.enforce_limits_for_request(
+        created.id,
+        request_model="gpt-5.1",
+        request_usage_budget=ApiKeyRequestUsageBudget(input_tokens=128, output_tokens=None),
+    )
+    assert reservation is not None
+
+    await service.extend_usage_reservation(
+        reservation.reservation_id,
+        request_model="gpt-5.1",
+        request_usage_budget=_ANCHORED_BUDGET,
+    )
+
+    limits = await repo.get_limits_by_key(created.id)
+    assert limits[0].current_value == 3_000
+    stored = await repo.get_usage_reservation(reservation.reservation_id)
+    assert stored is not None
+    assert [item.reserved_delta for item in stored.items] == [3_000]
+
+    await service.release_usage_reservation(reservation.reservation_id)
+    limits = await repo.get_limits_by_key(created.id)
+    assert limits[0].current_value == 0
+
+
+@pytest.mark.asyncio
+async def test_extend_usage_reservation_never_shrinks_or_touches_a_settled_reservation() -> None:
+    repo = _FakeApiKeysRepository()
+    service = ApiKeysService(repo)
+    created = await service.create_key(
+        ApiKeyCreateData(
+            name="extend-no-shrink",
+            allowed_models=None,
+            expires_at=None,
+            limits=[LimitRuleInput(limit_type="total_tokens", limit_window="weekly", max_value=1_000_000)],
+        )
+    )
+    reservation = await service.enforce_limits_for_request(
+        created.id,
+        request_model="gpt-5.1",
+        request_usage_budget=_ANCHORED_BUDGET,
+    )
+    assert reservation is not None
+
+    await service.extend_usage_reservation(
+        reservation.reservation_id,
+        request_model="gpt-5.1",
+        request_usage_budget=ApiKeyRequestUsageBudget(input_tokens=10, output_tokens=None),
+    )
+    limits = await repo.get_limits_by_key(created.id)
+    assert limits[0].current_value == 10_240
+
+    await service.release_usage_reservation(reservation.reservation_id)
+    await service.extend_usage_reservation(
+        reservation.reservation_id,
+        request_model="gpt-5.1",
+        request_usage_budget=_ANCHORED_BUDGET,
+    )
+    limits = await repo.get_limits_by_key(created.id)
+    assert limits[0].current_value == 0
+    stored = await repo.get_usage_reservation(reservation.reservation_id)
+    assert stored is not None
+    assert stored.status == "released"
 
 
 @pytest.mark.asyncio

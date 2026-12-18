@@ -4,7 +4,7 @@ import json
 import time
 import uuid
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import date, datetime
 from typing import Any
 
 from sqlalchemy import case, delete, func, or_, select, text, update
@@ -48,6 +48,7 @@ from app.modules.accounts.usage_time_rollup import (
     mirror_account_hard_delete_into_time_rollups,
     mirror_account_soft_delete_into_time_rollups,
 )
+from app.modules.proxy.sticky_repository import is_not_subagent_lineage_key
 from app.modules.usage.additional_quota_keys import normalize_additional_quota_routing_policy_overrides
 from app.modules.usage.plan_downgrade_observations import discard_plan_downgrade_observations
 from app.modules.usage.repository import _clear_bulk_history_since_sqlite_cache
@@ -209,10 +210,10 @@ class AccountsRepository:
         Unlike ``get_by_id`` (``session.get``), this never returns a cached
         identity-map object without hitting the database, so callers checking
         for concurrently rotated token material observe the latest committed
-        row.
+        row. Do not flush pending caller changes before reading it.
         """
         result = await self._session.execute(
-            select(Account).where(Account.id == account_id).execution_options(populate_existing=True)
+            select(Account).where(Account.id == account_id).execution_options(populate_existing=True, autoflush=False)
         )
         return result.scalar_one_or_none()
 
@@ -788,8 +789,25 @@ class AccountsRepository:
         expected_reset_at: int | None = None,
         expected_blocked_at: int | None | object = _UNSET,
         expected_refresh_token_encrypted: bytes | None = None,
+        expected_usage_snapshot: tuple[datetime, tuple[int, ...]] | None = None,
     ) -> bool:
         async with sqlite_writer_section():
+            if expected_usage_snapshot is not None:
+                # Fence usage inserts before taking a fresh read of history.
+                # A status-only update on PostgreSQL does not block FK key-share locks.
+                if self._session.get_bind().dialect.name == "postgresql":
+                    await self._session.execute(select(Account.id).where(Account.id == account_id).with_for_update())
+                else:
+                    await self._session.execute(text("BEGIN IMMEDIATE"))
+                observed_at, row_ids = expected_usage_snapshot
+                latest_ids = await self._session.scalars(
+                    select(UsageHistory.id).where(
+                        UsageHistory.account_id == account_id, UsageHistory.recorded_at >= observed_at
+                    )
+                )
+                if set(latest_ids) != set(row_ids):
+                    await self._session.commit()
+                    return False
             values: dict[str, object | None] = {
                 "status": status,
                 "deactivation_reason": deactivation_reason,
@@ -854,6 +872,7 @@ class AccountsRepository:
             .where(
                 StickySession.account_id == account_id,
                 StickySession.kind == StickySessionKind.CODEX_SESSION,
+                is_not_subagent_lineage_key(),
             )
             .values(updated_at=utcnow())
         )
@@ -953,6 +972,22 @@ class AccountsRepository:
                 latest_pending_tool_calls_json=None,
             )
         )
+
+    async def update_subscription_info(
+        self,
+        account_id: str,
+        subscription_expires_on: date | None,
+        seller_url: str | None,
+    ) -> bool:
+        async with sqlite_writer_section():
+            result = await self._session.execute(
+                update(Account)
+                .where(Account.id == account_id, Account.delete_requested_at.is_(None))
+                .values(subscription_expires_on=subscription_expires_on, seller_url=seller_url)
+                .returning(Account.id)
+            )
+            await self._session.commit()
+            return result.scalar_one_or_none() is not None
 
     async def update_alias(self, account_id: str, alias: str | None) -> bool:
         async with sqlite_writer_section():

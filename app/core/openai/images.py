@@ -18,7 +18,8 @@ request *before* any upstream call is opened):
       3:1, and total pixel count is in ``[655_360, 8_294_400]``.
     * ``input_fidelity`` MUST NOT be sent (rejected on both generations and
       edits).
-    * ``background = "transparent"`` is rejected.
+    * ``background = "transparent"`` is supported with PNG or WebP output.
+      Transparent JPEG is rejected for every image model.
 - ``gpt-image-1.5`` / ``gpt-image-1`` / ``gpt-image-1-mini`` (legacy):
     * ``size`` in ``{1024x1024, 1536x1024, 1024x1536, auto}``.
     * ``input_fidelity`` in ``{low, high}`` is allowed but only on
@@ -30,6 +31,7 @@ request *before* any upstream call is opened):
 
 from __future__ import annotations
 
+import math
 import re
 from typing import Final
 
@@ -212,6 +214,12 @@ def validate_image_request_parameters(
             param="output_format",
         )
 
+    if background == "transparent" and output_format == "jpeg":
+        raise _images_invalid(
+            "background='transparent' requires output_format='png' or 'webp'; use png or webp instead of jpeg",
+            param="output_format",
+        )
+
     if not 0 <= output_compression <= 100:
         raise _images_invalid(
             "output_compression must be between 0 and 100",
@@ -236,11 +244,6 @@ def validate_image_request_parameters(
             raise _images_invalid(
                 f"Invalid quality '{quality}' for gpt-image-2. Expected one of: low, medium, high, auto.",
                 param="quality",
-            )
-        if background == "transparent":
-            raise _images_invalid(
-                "background='transparent' is not supported by gpt-image-2",
-                param="background",
             )
         if input_fidelity is not None:
             raise _images_invalid(
@@ -299,7 +302,7 @@ class V1ImagesGenerationsRequest(BaseModel):
     partial_images: int | None = None
     stream: bool = False
     # ``input_fidelity`` is an edit-only parameter; the field is captured
-    # here so that ``validate_generations_payload`` can reject requests
+    # here so that ``validate_image_payload`` can reject requests
     # that send it (instead of silently dropping it via ``extra=ignore``).
     input_fidelity: str | None = None
     user: str | None = None
@@ -384,6 +387,15 @@ class V1ImageUsage(BaseModel):
     total_tokens: int | None = None
     input_tokens_details: dict[str, JsonValue] | None = None
     output_tokens_details: dict[str, JsonValue] | None = None
+
+    @property
+    def cached_tokens(self) -> int | None:
+        raw = (self.input_tokens_details or {}).get("cached_tokens")
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            return None
+        if isinstance(raw, float) and not math.isfinite(raw):
+            return None
+        return int(raw)
 
 
 class V1ImageResponse(BaseModel):

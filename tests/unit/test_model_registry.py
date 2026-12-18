@@ -23,6 +23,7 @@ EXPECTED_CORE_MODEL_PLANS = {
     "hc",
     "finserv",
     "quorum",
+    "self_serve_business_prolite",
     "self_serve_business_usage_based",
     "enterprise_cbp_usage_based",
 }
@@ -266,7 +267,6 @@ def test_prefers_websockets_uses_bootstrap_fallback_when_uninitialized():
 
 def test_fallback_client_version_covers_every_bootstrap_minimal_client_version(monkeypatch: pytest.MonkeyPatch):
     """Degraded-startup refresh must still request Astra (spec: Fallback client version requirement)."""
-    from app.core.clients.codex_version_snapshot import CODEX_VERSION
 
     def as_tuple(version: str) -> tuple[int, ...]:
         return tuple(int(part) for part in version.split("."))
@@ -274,8 +274,10 @@ def test_fallback_client_version_covers_every_bootstrap_minimal_client_version(m
     monkeypatch.setenv("CODEX_LB_MODEL_REGISTRY_CLIENT_VERSION", "0.144.0")
     shipped_default = Settings.model_fields["model_registry_client_version"].default
     assert isinstance(shipped_default, str)
-    highest = max(as_tuple(v) for v in EXPECTED_BOOTSTRAP_MINIMAL_CLIENT_VERSIONS.values() if v)
-    assert as_tuple(CODEX_VERSION) >= highest
+    bootstrap_models = ModelRegistry(ttl_seconds=60.0).get_models_with_fallback()
+    highest = max(
+        as_tuple(model.minimal_client_version) for model in bootstrap_models.values() if model.minimal_client_version
+    )
     assert as_tuple(shipped_default) >= highest
 
 
@@ -1295,6 +1297,19 @@ def test_is_public_model_requires_supported_in_api_true():
     assert not is_public_model(hidden, {"model-hidden", "model-public"})
 
 
+def test_is_public_model_admits_unsupported_codex_shell_model_only_when_allowlisted():
+    from app.core.openai.model_registry import is_public_model
+
+    shell_only = replace(
+        _model_with_support("model-shell", supported_in_api=False),
+        raw={"shell_type": "shell_command"},
+    )
+
+    assert is_public_model(shell_only, {"model-shell"})
+    assert not is_public_model(shell_only, None)
+    assert not is_public_model(shell_only, {"model-public"})
+
+
 @pytest.mark.asyncio
 async def test_plan_models_reverse_index():
     registry = ModelRegistry(ttl_seconds=60.0)
@@ -1309,3 +1324,40 @@ async def test_plan_models_reverse_index():
     assert snapshot is not None
     assert snapshot.plan_models["plus"] == frozenset({"a", "b"})
     assert snapshot.plan_models["pro"] == frozenset({"b", "c"})
+
+
+@pytest.mark.asyncio
+async def test_persisted_bootstrap_astra_metadata_backfills_model_messages_without_overwriting_live():
+    from dataclasses import replace
+
+    from app.core.openai.model_registry import _ASTRA_MODEL_MESSAGES, ModelRegistryExport
+
+    registry = ModelRegistry(ttl_seconds=60.0)
+    bootstrap_astra = registry.get_models_with_fallback()["gpt-6-astra"]
+    legacy_raw = {k: v for k, v in bootstrap_astra.raw.items() if k != "model_messages"}
+    legacy_astra = replace(bootstrap_astra, base_instructions="", raw=legacy_raw)
+    await registry.update({"pro": [_model("gpt-5.4")]})
+    snapshot = registry.get_snapshot()
+    assert snapshot is not None
+
+    await registry.import_state(
+        ModelRegistryExport(snapshot=snapshot, metadata_models={"gpt-6-astra": legacy_astra}),
+        content_hash="legacy-astra-bootstrap",
+    )
+    restored = registry.get_models_for_metadata()["gpt-6-astra"]
+    assert restored.raw["model_messages"] == _ASTRA_MODEL_MESSAGES
+    assert restored.base_instructions == bootstrap_astra.base_instructions
+
+    await registry.update({"pro": [_model("gpt-5.4")]})
+    refreshed_without_astra = registry.get_models_for_metadata()["gpt-6-astra"]
+    assert refreshed_without_astra.raw["model_messages"] == _ASTRA_MODEL_MESSAGES
+
+    live_messages = {"instructions_template": "live astra prompt"}
+    live_astra = replace(
+        _model("gpt-6-astra"),
+        base_instructions="live astra prompt",
+        raw={"model_messages": live_messages},
+    )
+    await registry.update({"pro": [live_astra]})
+    assert registry.get_models_for_metadata()["gpt-6-astra"].raw["model_messages"] == live_messages
+    assert registry.get_models_for_metadata()["gpt-6-astra"].base_instructions == "live astra prompt"

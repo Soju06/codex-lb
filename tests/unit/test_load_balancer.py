@@ -25,21 +25,21 @@ from app.core.balancer import (
     plausible_rate_limit_reset_at,
     select_account,
 )
-from app.core.balancer.logic import DRAIN_PRIMARY_THRESHOLD_PCT, PROBE_QUIET_SECONDS
+from app.core.balancer.logic import DRAIN_PRIMARY_THRESHOLD_PCT, ERROR_BACKOFF_THRESHOLD, PROBE_QUIET_SECONDS
 from app.core.usage.quota import apply_usage_quota
+from app.core.usage.refresh_policy import usage_freshness_horizon_seconds
 from app.db.models import Account, AccountStatus, UsageHistory
+from app.modules.proxy._load_balancer.quota_selection import extract_credit_status, usage_entry_is_recent_enough
 from app.modules.proxy._load_balancer.tunables import RoutingTunables
 from app.modules.proxy.load_balancer import (
     RuntimeState,
     _additional_quota_applies_to_plan,
     _AdditionalLimitFilterResult,
     _build_states,
-    _extract_credit_status,
     _select_account_preferring_budget_safe,
     _select_long_window_entry,
     _state_above_sticky_budget_threshold,
     _state_from_account,
-    _usage_entry_is_recent_enough,
     background_recovery_state_from_account,
 )
 from tests.simulation.virtual_time import VirtualClock
@@ -1303,6 +1303,30 @@ def test_select_account_reset_drain_skips_exhausted_nearest_reset_account():
     assert result.account.account_id == "next"
 
 
+@pytest.mark.parametrize("soon_seconds,later_seconds", [(2 * 3600, 20 * 3600), (3599, 3600)])
+def test_select_account_reset_drain_prefers_earlier_hour_over_more_remaining_quota(soon_seconds, later_seconds):
+    now = 1_700_000_000.0
+    states = [
+        AccountState(
+            "later-high-left",
+            AccountStatus.ACTIVE,
+            used_percent=10.0,
+            secondary_used_percent=10.0,
+            secondary_reset_at=int(now + later_seconds),
+        ),
+        AccountState(
+            "soon-low-left",
+            AccountStatus.ACTIVE,
+            used_percent=90.0,
+            secondary_used_percent=90.0,
+            secondary_reset_at=int(now + soon_seconds),
+        ),
+    ]
+    result = select_account(states, now=now, routing_strategy="reset_drain")
+    assert result.account is not None
+    assert result.account.account_id == "soon-low-left"
+
+
 def test_select_account_reset_drain_drains_highest_remaining_inside_same_reset_bucket():
     now = 1_700_000_000.0
     reset_at = int(now + 300)
@@ -1327,7 +1351,7 @@ def test_select_account_reset_drain_drains_highest_remaining_inside_same_reset_b
     assert result.account.account_id == "high-left"
 
 
-def test_select_account_reset_drain_uses_bucket_before_exact_reset_time():
+def test_select_account_reset_drain_uses_hour_bucket_before_exact_reset_time():
     now = 1_700_000_000.0
     states = [
         AccountState(
@@ -1363,6 +1387,30 @@ def test_select_account_reset_drain_falls_back_to_primary_reset_when_weekly_unkn
     result = select_account(states, now=now, routing_strategy="reset_drain")
     assert result.account is not None
     assert result.account.account_id == "soon-primary"
+
+
+@pytest.mark.parametrize("reset_offset", [None, 0, -1])
+def test_select_account_reset_drain_prefers_future_reset_over_unknown_or_expired_reset(reset_offset):
+    now = 1_700_000_000.0
+    states = [
+        AccountState(
+            "unknown-high-left",
+            AccountStatus.ACTIVE,
+            used_percent=10.0,
+            secondary_used_percent=10.0,
+            secondary_reset_at=None if reset_offset is None else int(now + reset_offset),
+        ),
+        AccountState(
+            "known-low-left",
+            AccountStatus.ACTIVE,
+            used_percent=90.0,
+            secondary_used_percent=90.0,
+            secondary_reset_at=int(now + 20 * 3600),
+        ),
+    ]
+    result = select_account(states, now=now, routing_strategy="reset_drain")
+    assert result.account is not None
+    assert result.account.account_id == "known-low-left"
 
 
 def test_handle_rate_limit_sets_reset_at_from_message(monkeypatch):
@@ -1701,11 +1749,12 @@ def test_apply_usage_quota_sets_fallback_reset_from_evaluation_time():
 
 def test_usage_recency_uses_injected_evaluation_time() -> None:
     clock = VirtualClock(epoch_value=2_000_000_000.0)
-    recent = datetime.fromtimestamp(clock.time() - 179.0, tz=timezone.utc)
-    stale = datetime.fromtimestamp(clock.time() - 181.0, tz=timezone.utc)
+    recent_window_seconds = usage_freshness_horizon_seconds()
+    recent = datetime.fromtimestamp(clock.time() - recent_window_seconds + 1.0, tz=timezone.utc)
+    stale = datetime.fromtimestamp(clock.time() - recent_window_seconds - 1.0, tz=timezone.utc)
 
-    assert _usage_entry_is_recent_enough(recent, now=clock.time())
-    assert not _usage_entry_is_recent_enough(stale, now=clock.time())
+    assert usage_entry_is_recent_enough(recent, now=clock.time())
+    assert not usage_entry_is_recent_enough(stale, now=clock.time())
 
 
 def test_apply_usage_quota_secondary_exhausted_without_credits_sets_quota_exceeded():
@@ -1798,6 +1847,65 @@ def test_handle_permanent_failure_sets_reauth_required_for_token_invalidated():
     handle_permanent_failure(state, "token_invalidated")
     assert state.status == AccountStatus.REAUTH_REQUIRED
     assert state.deactivation_reason == "Authentication token invalidated - re-login required"
+
+
+def test_handle_permanent_failure_sets_reauth_required_for_token_revoked():
+    state = AccountState("a", AccountStatus.ACTIVE, used_percent=5.0)
+    handle_permanent_failure(state, "token_revoked")
+    assert state.status == AccountStatus.REAUTH_REQUIRED
+    assert state.deactivation_reason == "Authentication token revoked - re-login required"
+
+
+def test_select_account_skips_reauth_account_with_revoked_access_token():
+    revoked = AccountState(
+        "revoked",
+        AccountStatus.REAUTH_REQUIRED,
+        deactivation_reason="Authentication token revoked - re-login required",
+    )
+    healthy = AccountState("healthy", AccountStatus.ACTIVE)
+
+    no_fallback = select_account([revoked])
+    assert no_fallback.account is None
+
+    result = select_account([revoked, healthy])
+
+    assert result.account is not None
+    assert result.account.account_id == "healthy"
+
+
+def test_select_account_admits_backoff_fallback_when_other_account_is_reason_blocked():
+    now = 1_700_000_000.0
+    revoked_active = AccountState(
+        "revoked-active",
+        AccountStatus.ACTIVE,
+        deactivation_reason="Authentication token revoked - re-login required",
+    )
+    backed_off = AccountState(
+        "backed-off",
+        AccountStatus.ACTIVE,
+        error_count=ERROR_BACKOFF_THRESHOLD,
+        last_error_at=now - 5.0,
+    )
+
+    assert select_account([revoked_active], now=now).account is None
+
+    result = select_account([revoked_active, backed_off], now=now)
+
+    assert result.account is not None
+    assert result.account.account_id == "backed-off"
+
+
+def test_select_account_keeps_reauth_account_with_only_revoked_refresh_token():
+    refresh_revoked = AccountState(
+        "refresh-revoked",
+        AccountStatus.REAUTH_REQUIRED,
+        deactivation_reason="Refresh token was revoked - re-login required",
+    )
+
+    result = select_account([refresh_revoked])
+
+    assert result.account is not None
+    assert result.account.account_id == "refresh-revoked"
 
 
 def test_handle_permanent_failure_sets_reason_for_account_deactivated():
@@ -2261,7 +2369,7 @@ def _make_test_account(
 def _make_test_usage(
     account_id: str = "a",
     window: str = "secondary",
-    used_percent: float = 10.0,
+    used_percent: float | None = 10.0,
     reset_at: int | None = None,
     recorded_at: datetime | None = None,
     window_minutes: int | None = None,
@@ -2840,6 +2948,114 @@ def test_state_from_account_ignores_stale_monthly_usage_after_upgrade(monkeypatc
     assert state.capacity_credits == usage_core.capacity_for_plan("plus", "secondary")
 
 
+def test_state_from_account_ignores_stale_monthly_after_newer_primary_only(monkeypatch):
+    now = 1_700_000_000.0
+    monkeypatch.setattr("time.time", lambda: now)
+    monkeypatch.setattr("app.core.usage.quota.time.time", lambda: now)
+    account = _make_test_account(status=AccountStatus.ACTIVE, plan_type="plus")
+    primary = _make_test_usage(
+        window="primary",
+        used_percent=5.0,
+        reset_at=int(now + 3600),
+        recorded_at=_epoch_to_naive_utc(now - 10),
+        window_minutes=300,
+    )
+    monthly = _make_test_usage(
+        window="monthly",
+        used_percent=100.0,
+        reset_at=int(now + 24 * 3600),
+        recorded_at=_epoch_to_naive_utc(now - 120),
+        window_minutes=43800,
+    )
+    states, _ = _build_states(
+        accounts=[account],
+        latest_primary={account.id: primary},
+        latest_secondary={},
+        latest_monthly={account.id: monthly},
+        runtime={},
+        now=now,
+    )
+
+    assert states[0].status == AccountStatus.ACTIVE
+    assert states[0].secondary_used_percent is None
+
+
+def test_state_from_account_keeps_observed_monthly_exhaustion_without_monthly_capacity(monkeypatch):
+    now = 1_700_000_000.0
+    monthly_reset = int(now + 30 * 24 * 3600)
+    monkeypatch.setattr("time.time", lambda: now)
+    monkeypatch.setattr("app.core.usage.quota.time.time", lambda: now)
+
+    account = _make_test_account(status=AccountStatus.ACTIVE, plan_type="plus")
+    # Paid plans report observed monthly usage after duration reclassification
+    # (e.g. 43,800 minutes) but have no monthly credit-capacity estimate.
+    assert usage_core.capacity_for_plan(account.plan_type, "monthly") is None
+
+    monthly_entry = _make_test_usage(
+        window="monthly",
+        used_percent=100.0,
+        reset_at=monthly_reset,
+        recorded_at=_epoch_to_naive_utc(now - 30),
+        window_minutes=43200,
+    )
+
+    # The observed monthly row is the current long-window signal and must stay
+    # routing-relevant without any monthly credit-capacity estimate.
+    selected_entry = _select_long_window_entry(
+        account=account,
+        monthly_entry=monthly_entry,
+        secondary_entry=None,
+    )
+    assert selected_entry is monthly_entry
+
+    state = _state_from_account(
+        account=account,
+        primary_entry=None,
+        secondary_entry=monthly_entry,
+        runtime=RuntimeState(),
+    )
+
+    # A 100%-used account must keep its routing quota signal instead of
+    # losing it and remaining selectable.
+    assert state.secondary_used_percent == 100.0
+    assert state.secondary_reset_at == monthly_reset
+
+
+@pytest.mark.parametrize(
+    ("primary_minutes", "primary_age", "expected_primary_used"),
+    [(43800, 120, None), (300, 120, None), (300, 12, 100.0)],
+)
+def test_state_from_account_uses_only_current_primary_with_observed_monthly(
+    primary_minutes, primary_age, expected_primary_used
+):
+    now = 1_700_000_000.0
+    account = _make_test_account(status=AccountStatus.ACTIVE, plan_type="team")
+    primary = _make_test_usage(
+        window="primary",
+        used_percent=100.0,
+        reset_at=int(now + 24 * 3600),
+        recorded_at=_epoch_to_naive_utc(now - primary_age),
+        window_minutes=primary_minutes,
+    )
+    monthly = _make_test_usage(
+        window="monthly",
+        used_percent=5.0,
+        reset_at=int(now + 30 * 24 * 3600),
+        recorded_at=_epoch_to_naive_utc(now - 10),
+        window_minutes=43800,
+    )
+    state = _state_from_account(
+        account=account,
+        primary_entry=primary,
+        secondary_entry=monthly,
+        runtime=RuntimeState(),
+        now=now,
+    )
+
+    assert state.used_percent == expected_primary_used
+    assert state.secondary_used_percent == 5.0
+
+
 def test_state_from_account_ignores_zero_capacity_monthly_primary_window(monkeypatch):
     now = 1_700_000_000.0
     future_reset = int(now + 14 * 24 * 3600)
@@ -3091,11 +3307,11 @@ def test_state_from_account_zero_capacity_recovery_respects_recent_blocked_at_fl
     assert state.reset_at == pytest.approx(blocked_at + RATE_LIMITED_MIN_COOLDOWN_SECONDS)
 
 
-def test_state_from_account_marking_replica_recovers_free_plan_on_fresh_post_block_usage(monkeypatch):
-    # The marking replica's early-recovery gate is unchanged: once its local
-    # cooldown elapsed and a usage snapshot recorded after the block shows
-    # quota, the zero-primary recovery may proceed before the persisted
-    # deadline.
+@pytest.mark.parametrize("primary_used", [None, 100.0], ids=["missing-primary", "synthetic-exhausted-primary"])
+def test_state_from_account_marking_replica_recovers_free_plan_on_fresh_post_block_usage(monkeypatch, primary_used):
+    # Once the local cooldown elapsed, fresh applicable quota may recover the
+    # marking replica early. A synthetic primary row must not block a plan
+    # with zero primary-window capacity.
     now = 1_700_000_000.0
     blocked_at = now - 10.0
     monkeypatch.setattr("time.time", lambda: now)
@@ -3118,12 +3334,62 @@ def test_state_from_account_marking_replica_recovers_free_plan_on_fresh_post_blo
 
     state = _state_from_account(
         account=account,
-        primary_entry=None,
+        primary_entry=(
+            _make_test_usage(
+                window="primary",
+                used_percent=primary_used,
+                reset_at=int(now + 3600),
+                recorded_at=_epoch_to_naive_utc(now - 2),
+                window_minutes=43200,
+            )
+            if primary_used is not None
+            else None
+        ),
         secondary_entry=monthly_entry,
         runtime=RuntimeState(cooldown_until=now - 1, blocked_at=blocked_at),
     )
 
     assert state.status == AccountStatus.ACTIVE
+
+
+def test_state_from_account_unknown_plan_keeps_primary_exhaustion_during_recovery(monkeypatch):
+    # An unrecognized plan is not evidence of a zero-primary-capacity account.
+    # Preserve primary exhaustion until the persisted rate-limit deadline is
+    # known to have elapsed rather than treating unknown as a Free alias.
+    now = 1_700_000_000.0
+    blocked_at = now - 10.0
+    persisted_reset = int(now + 20)
+    monkeypatch.setattr("time.time", lambda: now)
+    monkeypatch.setattr("app.core.usage.quota.time.time", lambda: now)
+    monkeypatch.setattr("app.modules.proxy.load_balancer.utcnow", lambda: _epoch_to_naive_utc(now))
+
+    account = _make_test_account(
+        status=AccountStatus.RATE_LIMITED,
+        reset_at=persisted_reset,
+        blocked_at=int(blocked_at),
+        plan_type="unknown",
+    )
+    state = _state_from_account(
+        account=account,
+        primary_entry=_make_test_usage(
+            window="primary",
+            used_percent=100.0,
+            reset_at=int(now + 3600),
+            recorded_at=_epoch_to_naive_utc(now - 2),
+            window_minutes=43200,
+        ),
+        secondary_entry=_make_test_usage(
+            window="monthly",
+            used_percent=10.0,
+            reset_at=int(now + 30 * 24 * 3600),
+            recorded_at=_epoch_to_naive_utc(now - 2),
+            window_minutes=43200,
+        ),
+        runtime=RuntimeState(cooldown_until=now - 1, blocked_at=blocked_at),
+    )
+
+    assert state.status == AccountStatus.RATE_LIMITED
+    assert state.reset_at == persisted_reset
 
 
 @pytest.mark.parametrize("long_reset_offset", [None, 3600, 0, -1])
@@ -3407,7 +3673,7 @@ def test_state_from_account_uses_freshest_credit_snapshot(monkeypatch):
     )
 
     assert state.status == AccountStatus.QUOTA_EXCEEDED
-    assert _extract_credit_status(stale_primary_with_credits, fresh_secondary_without_credits) == (
+    assert extract_credit_status(stale_primary_with_credits, fresh_secondary_without_credits) == (
         False,
         False,
         0.0,
@@ -3700,6 +3966,206 @@ def test_state_from_account_rate_limited_checks_primary_freshness(monkeypatch):
     assert state.status == AccountStatus.RATE_LIMITED
 
 
+@pytest.mark.parametrize(
+    "primary_used,secondary_used,secondary_age",
+    [
+        (10.0, 100.0, 10),
+        (100.0, 10.0, 10),
+        (100.0, 100.0, 10),
+        pytest.param(None, 10.0, 140, id="null-primary-stale-secondary"),
+    ],
+)
+def test_state_from_account_keeps_rate_limit_without_available_fresh_usage(
+    monkeypatch, primary_used, secondary_used, secondary_age
+):
+    now = 1_700_000_000.0
+    blocked = now - 130.0
+    future_reset = int(now + 3600)
+    monkeypatch.setattr("time.time", lambda: now)
+    monkeypatch.setattr("app.modules.proxy.load_balancer.utcnow", lambda: _epoch_to_naive_utc(now))
+    account = _make_test_account(
+        status=AccountStatus.RATE_LIMITED,
+        reset_at=future_reset,
+        blocked_at=int(blocked),
+    )
+    primary = _make_test_usage(
+        window="primary",
+        used_percent=primary_used,
+        reset_at=future_reset,
+        recorded_at=_epoch_to_naive_utc(now - 10),
+    )
+    secondary = _make_test_usage(
+        window="secondary",
+        used_percent=secondary_used,
+        reset_at=int(now + 5 * 24 * 3600),
+        recorded_at=_epoch_to_naive_utc(now - secondary_age),
+    )
+
+    state = _state_from_account(
+        account=account,
+        primary_entry=primary,
+        secondary_entry=secondary,
+        runtime=RuntimeState(cooldown_until=now - 1, blocked_at=blocked),
+    )
+
+    assert state.status == AccountStatus.RATE_LIMITED
+    assert state.reset_at == future_reset
+    assert state.blocked_at == blocked
+
+
+@pytest.mark.parametrize("secondary_used,credits_balance", [(None, None), (10.0, None), (100.0, 25.0)])
+def test_state_from_account_rate_limited_clears_with_fresh_primary(monkeypatch, secondary_used, credits_balance):
+    now = 1_700_000_000.0
+    blocked = now - 130.0
+    future_reset = int(now + 3600)
+    monkeypatch.setattr("time.time", lambda: now)
+    monkeypatch.setattr("app.core.usage.quota.time.time", lambda: now)
+
+    account = _make_test_account(status=AccountStatus.RATE_LIMITED, reset_at=future_reset)
+    fresh_primary = _make_test_usage(
+        window="primary",
+        used_percent=10.0,
+        reset_at=future_reset,
+        recorded_at=_epoch_to_naive_utc(now - 10),
+        credits_balance=credits_balance,
+    )
+
+    runtime = RuntimeState()
+    runtime.cooldown_until = now - 1.0
+    runtime.blocked_at = blocked
+
+    state = _state_from_account(
+        account=account,
+        primary_entry=fresh_primary,
+        secondary_entry=(
+            _make_test_usage(
+                window="secondary",
+                used_percent=secondary_used,
+                reset_at=int(now + 5 * 24 * 3600),
+                recorded_at=_epoch_to_naive_utc(now - 10),
+            )
+            if secondary_used is not None
+            else None
+        ),
+        runtime=runtime,
+    )
+    assert state.status == AccountStatus.ACTIVE
+
+
+def test_state_from_account_rate_limited_ignores_pre_block_credit_snapshot(monkeypatch):
+    now = 1_700_000_000.0
+    blocked = now - 130.0
+    future_reset = int(now + 3600)
+    monkeypatch.setattr("time.time", lambda: now)
+    monkeypatch.setattr("app.core.usage.quota.time.time", lambda: now)
+
+    account = _make_test_account(
+        status=AccountStatus.RATE_LIMITED,
+        reset_at=future_reset,
+        blocked_at=int(blocked),
+    )
+    stale_primary_with_credits = _make_test_usage(
+        window="primary",
+        used_percent=10.0,
+        reset_at=int(now - 1),
+        recorded_at=_epoch_to_naive_utc(now - 300),
+        credits_has=True,
+        credits_unlimited=False,
+        credits_balance=25.0,
+    )
+    fresh_exhausted_secondary = _make_test_usage(
+        window="secondary",
+        used_percent=100.0,
+        reset_at=future_reset,
+        recorded_at=_epoch_to_naive_utc(now - 10),
+    )
+
+    state = _state_from_account(
+        account=account,
+        primary_entry=stale_primary_with_credits,
+        secondary_entry=fresh_exhausted_secondary,
+        runtime=RuntimeState(cooldown_until=now - 1, blocked_at=blocked),
+    )
+
+    assert state.status == AccountStatus.RATE_LIMITED
+    assert state.reset_at == future_reset
+
+
+def test_state_from_account_free_plan_recovers_after_expired_long_window(monkeypatch):
+    now = 1_700_000_000.0
+    blocked = now - 130.0
+    monkeypatch.setattr("time.time", lambda: now)
+    monkeypatch.setattr("app.core.usage.quota.time.time", lambda: now)
+    monkeypatch.setattr("app.modules.proxy.load_balancer.utcnow", lambda: _epoch_to_naive_utc(now))
+
+    account = _make_test_account(
+        status=AccountStatus.RATE_LIMITED,
+        reset_at=int(now - 1),
+        blocked_at=int(blocked),
+        plan_type="free",
+    )
+    synthetic_primary = _make_test_usage(
+        window="primary",
+        used_percent=100.0,
+        reset_at=int(now + 3600),
+        recorded_at=_epoch_to_naive_utc(now - 10),
+        window_minutes=43200,
+    )
+    expired_monthly = _make_test_usage(
+        window="monthly",
+        used_percent=100.0,
+        reset_at=int(now - 1),
+        recorded_at=_epoch_to_naive_utc(now - 10),
+        window_minutes=43200,
+    )
+
+    state = _state_from_account(
+        account=account,
+        primary_entry=synthetic_primary,
+        secondary_entry=expired_monthly,
+        runtime=RuntimeState(cooldown_until=now - 1, blocked_at=blocked),
+    )
+
+    assert state.status == AccountStatus.ACTIVE
+    assert state.used_percent is None
+
+
+def test_state_from_account_free_plan_weekly_primary_at_100_with_credits_keeps_rate_limit_reset(monkeypatch):
+    now = 1_700_000_000.0
+    blocked = now - 130.0
+    future_reset = int(now + 3600)
+    monkeypatch.setattr("time.time", lambda: now)
+    monkeypatch.setattr("app.core.usage.quota.time.time", lambda: now)
+
+    account = _make_test_account(
+        status=AccountStatus.RATE_LIMITED,
+        reset_at=future_reset,
+        blocked_at=int(blocked),
+        plan_type="free",
+    )
+    weekly_in_primary_slot = _make_test_usage(
+        window="primary",
+        used_percent=100.0,
+        reset_at=int(now + 5 * 24 * 3600),
+        recorded_at=_epoch_to_naive_utc(now - 10),
+        window_minutes=10080,
+        credits_has=True,
+        credits_unlimited=False,
+        credits_balance=25.0,
+    )
+
+    state = _state_from_account(
+        account=account,
+        primary_entry=weekly_in_primary_slot,
+        secondary_entry=None,
+        runtime=RuntimeState(cooldown_until=now - 1.0, blocked_at=blocked, reset_at=future_reset),
+    )
+
+    assert state.status == AccountStatus.RATE_LIMITED
+    assert state.reset_at == future_reset
+    assert state.blocked_at == blocked
+
+
 @pytest.mark.parametrize("primary_used", [10.0, 100.0])
 def test_state_from_account_rate_limited_requires_available_primary(monkeypatch, primary_used):
     now = 1_700_000_000.0
@@ -3862,6 +4328,55 @@ def test_state_from_account_rejected_reset_requires_all_quota_windows_available(
     assert state.reset_at == 15_023_672_358.0
 
 
+@pytest.mark.parametrize(
+    "plan_type, primary_used, secondary_used, credits_balance",
+    [
+        ("free", 100.0, 10.0, None),
+        (None, 10.0, 100.0, 25.0),
+    ],
+    ids=["free-synthetic-primary", "credits-available-secondary"],
+)
+def test_state_from_account_rejected_reset_uses_credit_aware_quota_availability(
+    monkeypatch, plan_type, primary_used, secondary_used, credits_balance
+):
+    now = 1_700_000_000.0
+    blocked = now - 130.0
+    monkeypatch.setattr("time.time", lambda: now)
+    monkeypatch.setattr("app.core.usage.quota.time.time", lambda: now)
+    monkeypatch.setattr("app.modules.proxy.load_balancer.utcnow", lambda: _epoch_to_naive_utc(now))
+
+    account = _make_test_account(
+        status=AccountStatus.RATE_LIMITED,
+        reset_at=15_023_672_358,
+        blocked_at=int(blocked),
+        plan_type=plan_type,
+    )
+    primary = _make_test_usage(
+        window="primary",
+        used_percent=primary_used,
+        reset_at=int(now + 3600),
+        recorded_at=_epoch_to_naive_utc(now - 10),
+        credits_balance=credits_balance,
+    )
+    secondary = _make_test_usage(
+        window="monthly" if plan_type == "free" else "secondary",
+        used_percent=secondary_used,
+        reset_at=int(now + 7 * 24 * 3600),
+        recorded_at=_epoch_to_naive_utc(now - 10),
+        window_minutes=43200 if plan_type == "free" else 10080,
+    )
+
+    state = _state_from_account(
+        account=account,
+        primary_entry=primary,
+        secondary_entry=secondary,
+        runtime=RuntimeState(),
+    )
+
+    assert state.status == AccountStatus.ACTIVE
+    assert state.reset_at is None
+
+
 def test_state_from_account_rejected_reset_without_block_recovers_from_fresh_usage(monkeypatch):
     now = 1_700_000_000.0
     monkeypatch.setattr("time.time", lambda: now)
@@ -4011,14 +4526,12 @@ def test_background_recovery_state_ignores_only_unsupported_monthly_exhaustion(
         secondary_entry=monthly,
     )
 
-    if usage_core.capacity_for_plan(plan_type, "monthly") is None:
-        assert state.status == AccountStatus.ACTIVE
-        assert state.reset_at is None
-        assert state.blocked_at is None
-    else:
-        assert state.status == AccountStatus.RATE_LIMITED
-        assert state.reset_at == account.reset_at
-        assert state.blocked_at == account.blocked_at
+    # Observed monthly exhaustion (used_percent set) is routing-relevant on
+    # every plan per the review requirement; only unsupported (unobserved)
+    # monthly rows may be ignored when monthly capacity is unknown.
+    assert state.status == AccountStatus.RATE_LIMITED
+    assert state.reset_at == account.reset_at
+    assert state.blocked_at == account.blocked_at
 
 
 def test_background_recovery_state_recovers_monthly_only_rate_limited_after_reset_elapses(monkeypatch):
@@ -4256,6 +4769,147 @@ def test_background_recovery_state_keeps_rate_limited_when_long_window_exhausted
     assert state.status == AccountStatus.RATE_LIMITED
 
 
+def test_background_recovery_state_uses_shared_freshness_horizon(monkeypatch):
+    now = 1_700_000_000.0
+    monkeypatch.setattr("time.time", lambda: now)
+    monkeypatch.setattr("app.core.usage.quota.time.time", lambda: now)
+    monkeypatch.setattr("app.core.usage.refresh_policy.USAGE_REFRESH_INTERVAL_SECONDS", 600)
+
+    account = _make_test_account(
+        status=AccountStatus.RATE_LIMITED,
+        reset_at=int(now - 300),
+        blocked_at=None,
+        plan_type="plus",
+    )
+    primary = _make_test_usage(
+        window="primary",
+        used_percent=10.0,
+        reset_at=int(now + 3600),
+        recorded_at=_epoch_to_naive_utc(now - 500),
+    )
+    secondary = _make_test_usage(
+        window="secondary",
+        used_percent=10.0,
+        reset_at=int(now + 5 * 24 * 3600),
+        recorded_at=_epoch_to_naive_utc(now - 500),
+    )
+
+    state = background_recovery_state_from_account(
+        account=account,
+        primary_entry=primary,
+        secondary_entry=secondary,
+    )
+
+    assert state.status == AccountStatus.ACTIVE
+
+
+def test_background_recovery_state_ignores_pre_block_credit_snapshot(monkeypatch):
+    now = 1_700_000_000.0
+    blocked = now - 7200.0
+    past_reset = int(now - 300)
+    monkeypatch.setattr("time.time", lambda: now)
+    monkeypatch.setattr("app.core.usage.quota.time.time", lambda: now)
+
+    account = _make_test_account(
+        status=AccountStatus.RATE_LIMITED,
+        reset_at=past_reset,
+        blocked_at=int(blocked),
+        plan_type="plus",
+    )
+    stale_primary_with_credits = _make_test_usage(
+        window="primary",
+        used_percent=10.0,
+        reset_at=past_reset,
+        recorded_at=_epoch_to_naive_utc(blocked - 30),
+        credits_has=True,
+        credits_unlimited=False,
+        credits_balance=25.0,
+    )
+    fresh_exhausted_secondary = _make_test_usage(
+        window="secondary",
+        used_percent=100.0,
+        reset_at=int(now + 5 * 24 * 3600),
+        recorded_at=_epoch_to_naive_utc(now - 30),
+    )
+
+    state = background_recovery_state_from_account(
+        account=account,
+        primary_entry=stale_primary_with_credits,
+        secondary_entry=fresh_exhausted_secondary,
+    )
+
+    assert state.status == AccountStatus.RATE_LIMITED
+
+
+def test_background_recovery_state_requires_fresh_long_window_for_zero_primary_plan(monkeypatch):
+    now = 1_700_000_000.0
+    blocked = now - 7200.0
+    past_reset = int(now - 300)
+    monkeypatch.setattr("time.time", lambda: now)
+    monkeypatch.setattr("app.core.usage.quota.time.time", lambda: now)
+
+    account = _make_test_account(
+        status=AccountStatus.RATE_LIMITED,
+        reset_at=past_reset,
+        blocked_at=int(blocked),
+        plan_type="free",
+    )
+    synthetic_primary = _make_test_usage(
+        window="primary",
+        used_percent=100.0,
+        reset_at=int(now + 3600),
+        recorded_at=_epoch_to_naive_utc(now - 30),
+        window_minutes=43200,
+    )
+    stale_weekly = _make_test_usage(
+        window="secondary",
+        used_percent=40.0,
+        reset_at=int(now + 5 * 24 * 3600),
+        recorded_at=_epoch_to_naive_utc(blocked - 30),
+    )
+
+    state = background_recovery_state_from_account(
+        account=account,
+        primary_entry=synthetic_primary,
+        secondary_entry=stale_weekly,
+    )
+
+    assert state.status == AccountStatus.RATE_LIMITED
+
+
+def test_background_recovery_state_uses_fresh_weekly_primary_for_zero_primary_plan(monkeypatch):
+    now = 1_700_000_000.0
+    blocked = now - 7200.0
+    past_reset = int(now - 300)
+    monkeypatch.setattr("time.time", lambda: now)
+    monkeypatch.setattr("app.core.usage.quota.time.time", lambda: now)
+    monkeypatch.setattr("app.modules.proxy.load_balancer.utcnow", lambda: _epoch_to_naive_utc(now))
+
+    account = _make_test_account(
+        status=AccountStatus.RATE_LIMITED,
+        reset_at=past_reset,
+        blocked_at=int(blocked),
+        plan_type="free",
+    )
+    fresh_weekly_primary = _make_test_usage(
+        window="primary",
+        used_percent=40.0,
+        reset_at=int(now + 5 * 24 * 3600),
+        recorded_at=_epoch_to_naive_utc(now - 30),
+        window_minutes=10_080,
+    )
+
+    state = background_recovery_state_from_account(
+        account=account,
+        primary_entry=fresh_weekly_primary,
+        secondary_entry=None,
+    )
+
+    assert state.status == AccountStatus.ACTIVE
+    assert state.reset_at is None
+    assert state.blocked_at is None
+
+
 def test_background_recovery_state_keeps_rate_limited_when_primary_reset_metadata_missing(monkeypatch):
     now = 1_700_000_000.0
     blocked = now - 7200.0
@@ -4480,6 +5134,66 @@ def test_error_backoff_does_not_reset_when_still_active():
     result = select_account([state], now=now)
     assert result.account is None
     assert state.error_count == 5
+
+
+def test_hard_owner_pool_admits_sole_backed_off_owner():
+    """A hard continuity owner has no sibling to fail over to.
+
+    Both existing fallback clauses ask whether the pool is empty for a reason
+    other than the backoff, and both answer by inspecting the *other*
+    accounts. A pool narrowed to the resolved owner has none, so without
+    ``hard_owner_pool`` the owner's own transient backoff fails the turn.
+    """
+    now = 1_700_000_000.0
+    owner = AccountState(
+        "owner",
+        AccountStatus.ACTIVE,
+        used_percent=5.0,
+        error_count=5,
+        last_error_at=now - 60,
+    )
+
+    result = select_account([owner], now=now, hard_owner_pool=True)
+
+    assert result.account is not None
+    assert result.account.account_id == "owner"
+    # The backoff is honoured rather than cleared: the owner is admitted
+    # because it is the only candidate, and its counters survive for the next
+    # selection.
+    assert owner.error_count == 5
+    assert owner.last_error_at == now - 60
+
+
+def test_hard_owner_pool_still_fails_closed_on_persisted_unavailability():
+    now = 1_700_000_000.0
+    owner = AccountState(
+        "owner",
+        AccountStatus.PAUSED,
+        used_percent=5.0,
+        error_count=5,
+        last_error_at=now - 60,
+    )
+
+    result = select_account([owner], now=now, hard_owner_pool=True)
+
+    assert result.account is None
+
+
+def test_hard_owner_pool_does_not_change_multi_account_selection():
+    now = 1_700_000_000.0
+    backed_off = AccountState(
+        "backed_off",
+        AccountStatus.ACTIVE,
+        used_percent=5.0,
+        error_count=5,
+        last_error_at=now - 60,
+    )
+    healthy = AccountState("healthy", AccountStatus.ACTIVE, used_percent=50.0)
+
+    result = select_account([backed_off, healthy], now=now, hard_owner_pool=True)
+
+    assert result.account is not None
+    assert result.account.account_id == "healthy"
 
 
 def test_error_backoff_expired_account_does_not_immediately_relock():
@@ -5028,7 +5742,7 @@ def test_select_account_capacity_weighted_unknown_plan_uses_conservative_fallbac
     assert counts["plus"] > counts["unknown-plan"]
 
 
-@pytest.mark.parametrize("plan_type", ["pro", "prolite", "team", "business", "enterprise"])
+@pytest.mark.parametrize("plan_type", ["pro", "prolite", "promax", "team", "business", "enterprise"])
 def test_additional_quota_applies_to_quota_enforced_and_unmapped_plans(plan_type):
     assert _additional_quota_applies_to_plan(quota_key="codex_spark", plan_type=plan_type) is True
 
@@ -5074,6 +5788,37 @@ def test_select_account_capacity_weighted_education_alias_uses_edu_capacity():
 
     education_ratio = counts["education"] / n
     assert 0.45 <= education_ratio <= 0.55
+
+
+@pytest.mark.parametrize("routing_strategy", ["capacity_weighted", "relative_availability"])
+def test_select_account_promax_uses_pro_capacity_not_unknown_plan_fallback(routing_strategy):
+    random.seed(36)
+    n = 2000
+    promax = AccountState(
+        "promax",
+        AccountStatus.ACTIVE,
+        used_percent=0.0,
+        secondary_used_percent=0.0,
+        plan_type="promax",
+        capacity_credits=None,
+    )
+    pro = AccountState(
+        "pro",
+        AccountStatus.ACTIVE,
+        used_percent=0.0,
+        secondary_used_percent=0.0,
+        plan_type="pro",
+        capacity_credits=50400.0,
+    )
+
+    counts = {"promax": 0, "pro": 0}
+    for _ in range(n):
+        result = select_account([promax, pro], routing_strategy=routing_strategy)
+        assert result.account is not None
+        counts[result.account.account_id] += 1
+
+    promax_ratio = counts["promax"] / n
+    assert 0.45 <= promax_ratio <= 0.55
 
 
 def test_select_account_capacity_weighted_three_tiers_distribution_matches_capacity():

@@ -93,8 +93,12 @@ class SqliteRunStateRecord:
 
 
 @contextmanager
-def sqlite_connection(path: str | Path) -> Generator[sqlite3.Connection]:
-    connection = sqlite3.connect(str(path))
+def sqlite_connection(path: str | Path, *, require_existing: bool = False) -> Generator[sqlite3.Connection]:
+    if require_existing:
+        encoded_path = urllib.parse.quote(str(path), safe="/:")
+        connection = sqlite3.connect(f"file:{encoded_path}?mode=rw", uri=True)
+    else:
+        connection = sqlite3.connect(str(path))
     try:
         with connection:
             yield connection
@@ -164,6 +168,10 @@ def _sqlite_uri_is_memory(url: str, path_start: int, path: str) -> bool:
     return urllib.parse.unquote(path) == "file::memory:"
 
 
+def _is_windows_platform() -> bool:
+    return os.name == "nt"
+
+
 def _sqlite_uri_file_path(path: str) -> str | None:
     """Resolve a supported file-backed SQLite URI to its filesystem path."""
     parsed = urllib.parse.urlsplit(path)
@@ -175,8 +183,15 @@ def _sqlite_uri_file_path(path: str) -> str | None:
     # SQLite treats the tilde in ``file:~/store.db`` literally; unlike a
     # normal application path it is not a shell shorthand for the home
     # directory. Likewise, ``file:///C:/...`` uses one leading slash for the
-    # authority-less URI syntax rather than as part of the Windows drive path.
-    if len(resolved) >= 4 and resolved[0] == "/" and resolved[1].isalpha() and resolved[2] == ":":
+    # authority-less URI syntax rather than as part of the Windows drive path,
+    # so only strip it where Windows drive paths are native.
+    if (
+        _is_windows_platform()
+        and len(resolved) >= 4
+        and resolved[0] == "/"
+        and resolved[1].isalpha()
+        and resolved[2] == ":"
+    ):
         resolved = resolved[1:]
     return resolved
 
@@ -346,12 +361,13 @@ def check_sqlite_integrity(
     path: Path,
     *,
     mode: SqliteIntegrityCheckMode = SqliteIntegrityCheckMode.FULL,
+    require_existing: bool = False,
 ) -> IntegrityCheck:
-    if not path.exists():
+    if not path.exists() and not require_existing:
         return IntegrityCheck(ok=True, details=None)
 
     try:
-        with sqlite_connection(path) as conn:
+        with sqlite_connection(path, require_existing=require_existing) as conn:
             cursor = conn.execute(_integrity_check_pragma(mode))
             rows = [row[0] for row in cursor.fetchall()]
     except sqlite3.DatabaseError as exc:

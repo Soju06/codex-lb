@@ -169,3 +169,62 @@ async def test_concurrent_setters_are_serialized_under_lock() -> None:
 
 def test_module_singleton_accessor_returns_shared_instance() -> None:
     assert get_rate_limit_reset_credits_store() is get_rate_limit_reset_credits_store()
+
+
+@pytest.mark.asyncio
+async def test_seed_available_count_rejects_stale_expected_generation() -> None:
+    store = RateLimitResetCreditsStore()
+    expected_gen = store.generation("acc_a")
+
+    await store.invalidate("acc_a")
+
+    assert not await store.seed_available_count("acc_a", 1, expected_generation=expected_gen)
+    assert store.get("acc_a") is None
+
+
+@pytest.mark.asyncio
+async def test_set_if_generation_accepts_compatible_count_seed_and_rejects_incompatible() -> None:
+    store = RateLimitResetCreditsStore()
+    scheduler_gen = store.generation("acc_a")
+
+    assert await store.seed_available_count("acc_a", 1, expected_generation=scheduler_gen)
+    detailed = RateLimitResetCreditsSnapshot(
+        available_count=1,
+        nearest_expires_at=datetime.fromisoformat("2026-06-20T00:00:00+00:00"),
+        credits=[_credit("soon", expires_at="2026-06-20T00:00:00Z")],
+    )
+    assert await store.set_if_generation("acc_a", detailed, scheduler_gen)
+    assert store.get("acc_a") is detailed
+
+    # An incompatible count change (e.g. seeded 0 while detailed fetch saw 1) stays rejected.
+    gen2 = store.generation("acc_b")
+    assert await store.seed_available_count("acc_b", 0, expected_generation=gen2)
+    assert not await store.set_if_generation("acc_b", detailed, gen2)
+    seeded_b = store.get("acc_b")
+    assert seeded_b is not None
+    assert seeded_b.available_count == 0
+
+    # Real invalidation still blocks stale detailed writes even after seeding.
+    gen3 = store.generation("acc_c")
+    assert await store.seed_available_count("acc_c", 1, expected_generation=gen3)
+    await store.invalidate("acc_c")
+    assert not await store.set_if_generation("acc_c", detailed, gen3)
+    assert store.get("acc_c") is None
+
+
+@pytest.mark.asyncio
+async def test_seed_available_count_clears_stale_non_available_credits_when_positive() -> None:
+    store = RateLimitResetCreditsStore()
+    await store.set(
+        "acc_a",
+        RateLimitResetCreditsSnapshot(
+            available_count=0,
+            credits=[_credit("old_redeemed", expires_at="2026-06-20T00:00:00Z", status="redeemed")],
+        ),
+    )
+
+    assert await store.seed_available_count("acc_a", 1)
+    seeded = store.get("acc_a")
+    assert seeded is not None
+    assert seeded.available_count == 1
+    assert seeded.credits == []

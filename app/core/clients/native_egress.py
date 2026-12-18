@@ -56,6 +56,19 @@ _NATIVE_STREAM_QUEUE_LIMIT = 4096
 _NATIVE_STREAM_QUEUE_BYTES_LIMIT = 32 * 1024 * 1024
 _NATIVE_CANCEL_TIMEOUT_SECONDS = 2.0
 _NATIVE_WEBSOCKET_COMMAND_TIMEOUT_SECONDS = 30.0
+_NATIVE_WEBSOCKET_MAX_SEND_TIMEOUT_SECONDS = 180.0
+_NATIVE_WEBSOCKET_SEND_SIZE_FLOOR_BYTES = 64 * 1024
+_NATIVE_WEBSOCKET_SEND_MIN_BYTES_PER_SECOND = 128 * 1024
+
+
+def _websocket_send_timeout_seconds(payload_bytes: int) -> float:
+    """Compute the send acknowledgement deadline for a WebSocket frame."""
+
+    base = _NATIVE_WEBSOCKET_COMMAND_TIMEOUT_SECONDS
+    if payload_bytes <= _NATIVE_WEBSOCKET_SEND_SIZE_FLOOR_BYTES:
+        return base
+    extra = (payload_bytes - _NATIVE_WEBSOCKET_SEND_SIZE_FLOOR_BYTES) / _NATIVE_WEBSOCKET_SEND_MIN_BYTES_PER_SECOND
+    return min(max(base, _NATIVE_WEBSOCKET_MAX_SEND_TIMEOUT_SECONDS), base + extra)
 
 
 def _event_payload_size(item: object) -> int:
@@ -488,6 +501,8 @@ class NativeEgressWebSocket:
         self._completed = False
         self._closing = False
         self._remote_closed = False
+        self._cancel_in_progress = False
+        self._send_unacknowledged = False
         self._terminal_failure: BaseException | None = None
         self._pump_task = asyncio.create_task(
             self._pump(),
@@ -495,11 +510,17 @@ class NativeEgressWebSocket:
         )
 
     async def send_text(self, text: str) -> None:
-        await self._send("websocket_send_text", text=text)
+        payload_bytes = len(text.encode("utf-8"))
+        await self._send(
+            "websocket_send_text",
+            timeout_seconds=_websocket_send_timeout_seconds(payload_bytes),
+            text=text,
+        )
 
     async def send_bytes(self, data: bytes) -> None:
         await self._send(
             "websocket_send_binary",
+            timeout_seconds=_websocket_send_timeout_seconds(len(data)),
             data=base64.b64encode(data).decode("ascii"),
         )
 
@@ -514,15 +535,48 @@ class NativeEgressWebSocket:
             raise item
         return item
 
+    async def _abort_transport(self, terminal_failure: BaseException | None = None) -> None:
+        """Cancel the helper-side WebSocket task and unregister its stream."""
+
+        self._closing = True
+        self._cancel_in_progress = True
+
+        async def abort_cleanup() -> None:
+            try:
+                if terminal_failure is not None:
+                    self._fail_pending(terminal_failure)
+                    if self._terminal_failure is None:
+                        self._queue_terminal(terminal_failure)
+                if not self._pump_task.done():
+                    self._pump_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await self._pump_task
+                await self._client._cancel_request(
+                    self._request_id,
+                    self._generation,
+                    self._events,
+                )
+            finally:
+                self._cancel_in_progress = False
+                self._finish()
+
+        cancellation = await _await_cleanup_deferring_cancellation(abort_cleanup())
+        if cancellation is not None:
+            raise cancellation
+
     async def close(self, code: int = 1000, reason: str = "") -> None:
         if self._completed or self._closing:
             return
         self._closing = True
+        if self._send_unacknowledged:
+            await self._abort_transport()
+            return
         try:
             try:
                 await self._send(
                     "websocket_close",
                     allow_closing=True,
+                    timeout_seconds=_NATIVE_CANCEL_TIMEOUT_SECONDS,
                     code=code,
                     reason=reason,
                 )
@@ -537,26 +591,10 @@ class NativeEgressWebSocket:
                 # though the connection already ended cleanly.
                 if self._remote_closed:
                     return
-                if not self._pump_task.done():
-                    self._pump_task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await self._pump_task
-                await self._client._cancel_request(
-                    self._request_id,
-                    self._generation,
-                    self._events,
-                )
+                await self._abort_transport()
                 raise
             except BaseException:
-                if not self._pump_task.done():
-                    self._pump_task.cancel()
-                    with contextlib.suppress(asyncio.CancelledError):
-                        await self._pump_task
-                await self._client._cancel_request(
-                    self._request_id,
-                    self._generation,
-                    self._events,
-                )
+                await self._abort_transport()
                 raise
         finally:
             if not self._pump_task.done():
@@ -568,7 +606,14 @@ class NativeEgressWebSocket:
     def response_header(self, name: str) -> str | None:
         return self.headers.get(name)
 
-    async def _send(self, event_type: str, *, allow_closing: bool = False, **payload: object) -> None:
+    async def _send(
+        self,
+        event_type: str,
+        *,
+        allow_closing: bool = False,
+        timeout_seconds: float | None = None,
+        **payload: object,
+    ) -> None:
         if self._completed or (self._closing and not allow_closing):
             raise NativeEgressTransportError(
                 "native websocket is closed",
@@ -578,6 +623,7 @@ class NativeEgressWebSocket:
         command_id = f"{self._request_id}:{self._command_sequence}"
         future = asyncio.get_running_loop().create_future()
         self._pending[command_id] = future
+        effective_timeout = _NATIVE_WEBSOCKET_COMMAND_TIMEOUT_SECONDS if timeout_seconds is None else timeout_seconds
         try:
             await self._client._send_command(
                 self._process,
@@ -591,13 +637,22 @@ class NativeEgressWebSocket:
             )
             await asyncio.wait_for(
                 asyncio.shield(future),
-                timeout=_NATIVE_WEBSOCKET_COMMAND_TIMEOUT_SECONDS,
+                timeout=effective_timeout,
             )
         except TimeoutError as exc:
-            raise NativeEgressTransportError(
+            error = NativeEgressTransportError(
                 "native websocket send acknowledgement timed out",
                 failure_phase="websocket_send",
-            ) from exc
+            )
+            self._pending.pop(command_id, None)
+            if not allow_closing:
+                self._send_unacknowledged = True
+                await self._abort_transport(error)
+            raise error from exc
+        except asyncio.CancelledError:
+            if not allow_closing and not future.done():
+                self._send_unacknowledged = True
+            raise
         finally:
             self._pending.pop(command_id, None)
 
@@ -720,8 +775,10 @@ class NativeEgressWebSocket:
                 )
             if terminal_failure is not None:
                 self._fail_pending(terminal_failure)
-                self._queue_terminal(terminal_failure)
-            self._finish()
+                if self._terminal_failure is None:
+                    self._queue_terminal(terminal_failure)
+            if not self._cancel_in_progress:
+                self._finish()
 
     def _queue_message(self, message: NativeWebSocketMessage) -> None:
         try:

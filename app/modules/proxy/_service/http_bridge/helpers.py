@@ -2166,9 +2166,11 @@ def _has_http_bridge_replacement_capacity_locked(
 async def _await_http_bridge_replacement_handoffs(session: "_HTTPBridgeSession | None") -> None:
     if session is None:
         return
-    while session.pending_replacement_handoff_events:
-        pending_events = list(session.pending_replacement_handoff_events)
-        await asyncio.gather(*(event.wait() for event in pending_events))
+    while True:
+        handoff_events = getattr(session, "pending_replacement_handoff_events", None)
+        if not handoff_events:
+            return
+        await asyncio.gather(*(event.wait() for event in list(handoff_events)))
 
 
 def _plan_http_bridge_lru_capacity_closes(
@@ -3161,7 +3163,7 @@ async def _close_http_bridge_session_resources(
             predecessor.durable_operation_promoted_epoch = promoted_epoch
     elif successor is not None and not successor.closed:
         successor.durable_operation_predecessor_ref = None
-    for handoff_event in list(session.pending_replacement_handoff_events):
+    for handoff_event in list(getattr(session, "pending_replacement_handoff_events", None) or ()):
         handoff_event.set()
     session.durable_operation_predecessor_ref = None
     session.durable_operation_successor = None

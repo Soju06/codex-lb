@@ -71,6 +71,7 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _active_http_bridge_instance_ring,
     _alias_fallback_key,
     _claim_durable_http_bridge_session_for_marker,
+    _detach_http_bridge_session_retiring_locked,
     _durable_bridge_lookup_active_owner,
     _durable_bridge_lookup_allows_local_reuse,
     _fail_http_bridge_owner_unavailable_after_probe,
@@ -110,7 +111,6 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _http_bridge_reconnect_turn_state,
     _http_bridge_request_budget_seconds,
     _http_bridge_request_needs_unanchored_handoff,
-    _http_bridge_retiring_on_detach,
     _http_bridge_session_account_active,
     _http_bridge_session_allows_api_key,
     _http_bridge_session_generation_count,
@@ -127,6 +127,7 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _mark_http_bridge_inflight_creation_owner,
     _mark_http_bridge_reader_handoff_reconnect_failed,
     _observe_http_bridge_retained_inflight_marker,
+    _open_http_bridge_upstream_with_budget,
     _persist_http_bridge_replacement_account,
     _persistent_http_bridge_affinity,
     _plan_http_bridge_lru_capacity_closes,
@@ -159,7 +160,6 @@ from app.modules.proxy._service.http_bridge.quarantine import (
 )
 from app.modules.proxy._service.http_bridge.request_submit import _HTTPBridgeRequestSubmitMixin
 from app.modules.proxy._service.http_bridge.service_stubs import (
-    _call_with_supported_optional_kwargs,
     _estimated_lease_tokens_from_request_usage_budget,
     _prefer_earlier_reset_window,
     _proxy_admission_wait_timeout_seconds,
@@ -733,11 +733,10 @@ class _HTTPBridgeMixin(
                     or (not existing.closed and existing.account.status in ROUTABLE_STATUSES)
                 ):
                     old_account_id = existing.account.id
-                    retiring_with_visible_requests = _http_bridge_retiring_on_detach(existing)
-                    detached = self._detach_http_bridge_session_locked(
+                    detached, retiring_with_visible_requests = _detach_http_bridge_session_retiring_locked(
+                        self,
                         key,
                         expected_session=existing,
-                        mark_closed=not retiring_with_visible_requests,
                     )
                     if detached is not None:
                         force_durable_takeover = True
@@ -1471,12 +1470,11 @@ class _HTTPBridgeMixin(
                     not session.closed and session.account.status in ROUTABLE_STATUSES
                 ):
                     old_account_id = session.account.id
-                    retiring_with_visible_requests = _http_bridge_retiring_on_detach(session)
                     async with self._http_bridge_lock:
-                        detached = self._detach_http_bridge_session_locked(
+                        detached, retiring_with_visible_requests = _detach_http_bridge_session_retiring_locked(
+                            self,
                             key,
                             expected_session=session,
-                            mark_closed=not retiring_with_visible_requests,
                         )
                     if detached is not None:
                         force_durable_takeover_after_detach = True
@@ -1762,11 +1760,11 @@ class _HTTPBridgeMixin(
                     connect_headers = _websocket_safe_headers_with_turn_state(
                         headers, _sticky_key_from_turn_state_header(headers)
                     )
-                    upstream = await _call_with_supported_optional_kwargs(
-                        self._open_upstream_websocket_with_budget,
+                    upstream = await _open_http_bridge_upstream_with_budget(
+                        self,
                         account,
                         connect_headers,
-                        optional_kwargs={"request_state": request_state},
+                        request_state=request_state,
                         timeout_seconds=self._remaining_budget_seconds(deadline),
                     )
                     _record_same_account_takeover(
@@ -1799,7 +1797,8 @@ class _HTTPBridgeMixin(
                         connect_headers = _websocket_safe_headers_with_turn_state(
                             headers, _sticky_key_from_turn_state_header(headers)
                         )
-                        upstream = await self._open_upstream_websocket_with_budget(
+                        upstream = await _open_http_bridge_upstream_with_budget(
+                            self,
                             account,
                             connect_headers,
                             timeout_seconds=self._remaining_budget_seconds(deadline),
@@ -1842,7 +1841,8 @@ class _HTTPBridgeMixin(
                         if require_preferred_account and selected_is_preferred:
                             await self._load_balancer.release_account_lease(selected_account_lease)
                             selected_account_lease = None
-                            raise
+                            # Preserve the owner's 401 rather than exposing the internal refresh failure.
+                            raise exc from refresh_exc
                         excluded_account_ids.add(account.id)
                         proxy_connect_failover.preferred_account_id = None
                         await self._load_balancer.release_account_lease(selected_account_lease)
@@ -1969,6 +1969,7 @@ class _HTTPBridgeMixin(
         selection_affinity: _AffinityPolicy | None = None,
         dashboard_settings: DashboardSettings | None = None,
     ) -> None:
+        session.require_send_settled()
         request_state.response_create_sent_at = None
         goal_restart = request_state.affinity_policy.abandon_unavailable_legacy_owner
         if selection_affinity is None and goal_restart:
@@ -2124,7 +2125,8 @@ class _HTTPBridgeMixin(
 
         async def open_replacement_upstream(selected_account: Any, selected_headers: dict[str, str]) -> Any:
             try:
-                return await self._open_upstream_websocket_with_budget(
+                return await _open_http_bridge_upstream_with_budget(
+                    self,
                     selected_account,
                     selected_headers,
                     timeout_seconds=self._remaining_budget_seconds(deadline),
@@ -2398,7 +2400,6 @@ class _HTTPBridgeMixin(
                 if old_lease is not None:
                     await self._load_balancer.release_account_lease(old_lease)
                     session.account_lease = None
-            session.account_lease = selected_account_lease
             session.replace_connection(
                 account,
                 connect_headers,
@@ -2406,6 +2407,7 @@ class _HTTPBridgeMixin(
                 _token_expiry(account, self._encryptor),
                 connected_at=clock_for(self).monotonic(),
             )
+            session.account_lease = selected_account_lease
             session.catalog_omission_quota_admission = selection.catalog_omission_quota_admission
             session.upstream_control = _WebSocketUpstreamControl()
             session.closed = False

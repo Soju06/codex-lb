@@ -12,6 +12,7 @@ from typing import Any, cast
 from unittest.mock import AsyncMock
 
 import pytest
+from aiohttp import web
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 
@@ -22,7 +23,7 @@ import app.modules.proxy.service as proxy_module
 from app.core.auth import generate_unique_account_id
 from app.core.auth.refresh import RefreshError, TokenRefreshResult
 from app.core.clients.http import get_http_client
-from app.core.config.settings import Settings
+from app.core.config.settings import Settings, get_settings
 from app.core.crypto import TokenEncryptor
 from app.core.http_protocol import HTTP_DISCONNECTED_STATE
 from app.core.openai.models import CompactResponsePayload
@@ -45,6 +46,7 @@ from app.modules.proxy.downstream_delivery import (
 )
 from app.modules.request_logs.repository import RequestLogsRepository
 from app.modules.usage.repository import AdditionalUsageRepository
+from tests.integration.model_source_helpers import stub_source_upstreams
 from tests.simulation.virtual_time import VirtualClock
 
 pytestmark = pytest.mark.integration
@@ -481,6 +483,51 @@ async def test_proxy_responses_no_accounts(async_client):
     assert event["response"]["status"] == "failed"
     assert event["response"]["id"] == request_id
     assert event["response"]["error"]["code"] == "no_accounts"
+
+
+@pytest.mark.parametrize(
+    ("alias", "effort", "tier"),
+    [
+        ("gpt-6-astra-extra-high-fast", "high", "priority"),
+        ("gpt-6-astra-medium", "medium", None),
+    ],
+)
+@pytest.mark.asyncio
+async def test_v1_responses_forwards_astra_alias_on_subscription_wire(async_client, monkeypatch, alias, effort, tier):
+    account_id = "acc_astra_alias"
+    auth_json = _make_auth_json(account_id, "astra-alias@example.com")
+    imported = await async_client.post(
+        "/api/accounts/import", files={"auth_json": ("auth.json", json.dumps(auth_json), "application/json")}
+    )
+    assert imported.status_code == 200
+    dashboard_settings = await proxy_module.get_settings_cache().get()
+    dashboard_settings.upstream_stream_transport = "http"
+    forwarded = []
+
+    async def upstream(request: web.Request) -> web.Response:
+        payload = await request.json()
+        forwarded.append((request.method, request.path, request.headers.get("chatgpt-account-id"), payload))
+        return web.Response(
+            text='data: {"type":"response.completed","response":{"id":"resp_astra_alias",'
+            '"object":"response","status":"completed","output":[]}}\n\n',
+            content_type="text/event-stream",
+        )
+
+    async with stub_source_upstreams() as start:
+        base_url = (await start(upstream)).removesuffix("/v1")
+        monkeypatch.setattr(get_settings(), "upstream_base_url", base_url)
+        response = await async_client.post("/v1/responses", json={"model": alias, "input": "hi", "stream": True})
+
+    assert response.status_code == 200
+    assert _extract_first_event(response.text.splitlines())["response"]["id"] == "resp_astra_alias"
+    [(method, path, upstream_account_id, payload)] = forwarded
+    assert (method, path, upstream_account_id) == ("POST", "/codex/responses", account_id)
+    assert payload["model"] == "gpt-6-astra"
+    assert payload["reasoning"]["effort"] == effort
+    if tier is None:
+        assert "service_tier" not in payload
+    else:
+        assert payload["service_tier"] == tier
 
 
 @pytest.mark.asyncio
@@ -1413,8 +1460,13 @@ async def test_backend_responses_image_bypass_accepts_echoed_proxy_turn_state(as
     response = await async_client.post("/api/accounts/import", files=files)
     assert response.status_code == 200
 
+    # Under allow-bounded-inline-images-on-bridge (default ON), bounded inline
+    # images ride the bridge; pin inline_images_enabled=False so this
+    # bypass-contract test keeps exercising the image-bypass path.
     app_settings = Settings(
+        _env_file=None,
         http_responses_session_bridge_enabled=True,
+        http_responses_session_bridge_inline_images_enabled=False,
         proxy_request_budget_seconds=75.0,
         compact_request_budget_seconds=75.0,
         transcription_request_budget_seconds=120.0,

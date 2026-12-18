@@ -158,6 +158,16 @@
       ]
     },
     {
+      "login": "627444640",
+      "name": "Vaughn",
+      "avatar_url": "https://avatars.githubusercontent.com/u/59245770?v=4",
+      "profile": "https://github.com/627444640",
+      "contributions": [
+        "code",
+        "test"
+      ]
+    },
+    {
       "login": "Quack6765",
       "name": "Quack",
       "avatar_url": "https://avatars.githubusercontent.com/u/5446230?v=4",
@@ -797,6 +807,17 @@
       ]
     },
     {
+      "login": "codex",
+      "name": "Codex",
+      "avatar_url": "https://avatars.githubusercontent.com/u/267193182?v=4",
+      "profile": "https://github.com/codex",
+      "contributions": [
+        "code",
+        "test",
+        "doc"
+      ]
+    },
+    {
       "login": "onlysdesign-ui",
       "name": "onlysdesign-ui",
       "avatar_url": "https://avatars.githubusercontent.com/u/251030415?v=4",
@@ -1120,6 +1141,15 @@
       "contributions": [
         "code",
         "test"
+      ]
+    },
+    {
+      "login": "DZamataev",
+      "name": "Denis",
+      "avatar_url": "https://avatars.githubusercontent.com/u/2046717?v=4",
+      "profile": "https://github.com/DZamataev",
+      "contributions": [
+        "code"
       ]
     },
     {
@@ -1727,6 +1757,15 @@
       ]
     },
     {
+      "login": "gcs8",
+      "name": "gcs8",
+      "avatar_url": "https://avatars.githubusercontent.com/u/64696803?v=4",
+      "profile": "https://github.com/gcs8",
+      "contributions": [
+        "infra"
+      ]
+    },
+    {
       "login": "VictorStatko",
       "name": "Victor Statko",
       "avatar_url": "https://avatars.githubusercontent.com/u/34319599?v=4",
@@ -2054,6 +2093,26 @@
       "profile": "https://github.com/ashishdhillon",
       "contributions": [
         "code"
+      ]
+    },
+    {
+      "login": "Lyedok",
+      "name": "Alexander Nefedov",
+      "avatar_url": "https://avatars.githubusercontent.com/u/37242252?v=4",
+      "profile": "https://github.com/Lyedok",
+      "contributions": [
+        "code",
+        "test"
+      ]
+    },
+    {
+      "login": "0x932b",
+      "name": "Cheng-Hsi Chao",
+      "avatar_url": "https://avatars.githubusercontent.com/u/5295608?v=4",
+      "profile": "https://github.com/0x932b",
+      "contributions": [
+        "code",
+        "test"
       ]
     }
   ],

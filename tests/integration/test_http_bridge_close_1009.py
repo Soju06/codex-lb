@@ -106,9 +106,14 @@ async def test_close_1009_is_terminal_and_same_account_can_recover(
         if after_output:
             assert [e["delta"] for e in events if e["type"] == "response.output_text.delta"] == ["partial"]
     assert isinstance(error, dict)
-    assert error["code"] == "payload_too_large"
-    assert error["type"] == "invalid_request_error"
-    assert error["param"] == "input"
+    if after_output:
+        assert error["code"] == "stream_incomplete"
+        assert error["type"] == "server_error"
+        assert error.get("param") is None
+    else:
+        assert error["code"] == "payload_too_large"
+        assert error["type"] == "invalid_request_error"
+        assert error["param"] == "input"
     assert len(rejected.sent_text) == 1
     connect.assert_awaited_once()
     health.assert_not_awaited()

@@ -1999,7 +1999,7 @@ class _CompactMixin:
                             error.code if error else None,
                             error.type if error else None,
                         )
-                        if exc.status_code == 500:
+                        if exc.status_code == 500 and code != "model_not_found":
                             classified = classify_upstream_failure(
                                 error_code=code,
                                 error=_upstream_error_from_openai(error),
@@ -2165,7 +2165,11 @@ class _CompactMixin:
                             http_status=exc.status_code,
                             phase="first_event",
                         )
-                        if resilience.deterministic_failover_enabled:
+                        if code == "model_not_found" and not responses_payload_is_account_neutral_fresh_replay(
+                            payload.to_payload()
+                        ):
+                            action = "surface"
+                        elif resilience.deterministic_failover_enabled:
                             action = failover_decision(
                                 failure_class=classified["failure_class"],
                                 downstream_visible=False,

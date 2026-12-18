@@ -20,7 +20,9 @@ CURRENT_UPSTREAM = "20260913_000000_add_oidc_provider_flow"
 PREVIOUS_OIDC_MERGE = "20260916_000000_merge_context_oidc_heads"
 SCIM_HEAD = "20260914_000000_add_scim_tokens"
 OVERFLOW_WITHDRAWAL_HEAD = "20260914_000000_drop_subscription_overflow_schema"
-CURRENT_HEAD = "20261213_000000_merge_context_and_telemetry_heads"
+PREVIOUS_TELEMETRY_MERGE = "20261213_000000_merge_context_and_telemetry_heads"
+SUBSCRIPTION_INFO_HEAD = "20261214_010000_add_account_subscription_info"
+CURRENT_HEAD = "20261218_000000_merge_context_and_subscription_heads"
 
 
 @pytest.mark.parametrize(
@@ -37,6 +39,8 @@ CURRENT_HEAD = "20261213_000000_merge_context_and_telemetry_heads"
         PREVIOUS_OIDC_MERGE,
         SCIM_HEAD,
         OVERFLOW_WITHDRAWAL_HEAD,
+        PREVIOUS_TELEMETRY_MERGE,
+        SUBSCRIPTION_INFO_HEAD,
     ],
 )
 async def test_deployed_context_and_fresh_upstream_upgrade_to_single_head(tmp_path, starting_revision):
@@ -57,6 +61,7 @@ async def test_deployed_context_and_fresh_upstream_upgrade_to_single_head(tmp_pa
             DEPLOYED_HEAD,
             PREVIOUS_AUTH_MERGE,
             PREVIOUS_OIDC_MERGE,
+            PREVIOUS_TELEMETRY_MERGE,
         }:
             db.execute(
                 "INSERT INTO codex_context_sessions VALUES ('00000000-0000-4000-8000-000000000011','key','owner')"
@@ -72,7 +77,14 @@ async def test_deployed_context_and_fresh_upstream_upgrade_to_single_head(tmp_pa
             owners, participants = [], []
 
         credentials = ("retained-password-hash", b"retained-encrypted-totp", 123)
-        if starting_revision not in {CURRENT_UPSTREAM, PREVIOUS_OIDC_MERGE, SCIM_HEAD, OVERFLOW_WITHDRAWAL_HEAD}:
+        if starting_revision not in {
+            CURRENT_UPSTREAM,
+            PREVIOUS_OIDC_MERGE,
+            SCIM_HEAD,
+            OVERFLOW_WITHDRAWAL_HEAD,
+            PREVIOUS_TELEMETRY_MERGE,
+            SUBSCRIPTION_INFO_HEAD,
+        }:
             db.execute(
                 "UPDATE dashboard_settings SET password_hash = ?, totp_secret_encrypted = ?, "
                 "totp_last_verified_step = ? WHERE id = 1",
@@ -87,6 +99,8 @@ async def test_deployed_context_and_fresh_upstream_upgrade_to_single_head(tmp_pa
             PREVIOUS_OIDC_MERGE,
             SCIM_HEAD,
             OVERFLOW_WITHDRAWAL_HEAD,
+            PREVIOUS_TELEMETRY_MERGE,
+            SUBSCRIPTION_INFO_HEAD,
         }:
             db.execute(
                 "INSERT INTO dashboard_users "
@@ -119,6 +133,8 @@ async def test_deployed_context_and_fresh_upstream_upgrade_to_single_head(tmp_pa
             PREVIOUS_OIDC_MERGE,
             SCIM_HEAD,
             OVERFLOW_WITHDRAWAL_HEAD,
+            PREVIOUS_TELEMETRY_MERGE,
+            SUBSCRIPTION_INFO_HEAD,
         }:
             assert db.execute("SELECT id FROM dashboard_users WHERE username = 'admin'").fetchone() == (
                 "existing-admin",

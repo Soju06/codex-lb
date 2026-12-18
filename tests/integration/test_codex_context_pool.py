@@ -594,11 +594,12 @@ async def test_http_startup_failure_keeps_key_fence_without_history_participant(
 
     monkeypatch.setattr(proxy_module, "core_stream_responses", stream)
     response = await async_client.post("/backend-api/codex/responses", headers=headers, json=envelope())
-    if startup_failure == "error" and not keepalive:
+    if startup_failure == "error":
         assert response.status_code == 400
+        assert "invalid_request_error" in response.text
     else:
         assert response.status_code == 200
-        assert ("invalid_request_error" if startup_failure == "error" else "stream_incomplete") in response.text
+        assert "stream_incomplete" in response.text
     assert calls
     async with SessionLocal() as session:
         binding = await session.get(CodexContextSession, SID)

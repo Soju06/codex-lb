@@ -413,6 +413,9 @@ Thanks goes to these wonderful people ([emoji key](https://allcontributors.org/e
       <td align="center" valign="top" width="14.28%"><a href="https://www.mintme.com/"><img src="https://avatars.githubusercontent.com/u/366956201?v=4?s=100" width="100px;" alt="MintMe Listings"/><br /><sub><b>MintMe Listings</b></sub></a><br /><a href="https://github.com/Soju06/codex-lb/commits?author=mintme-listings" title="Code">💻</a> <a href="https://github.com/Soju06/codex-lb/commits?author=mintme-listings" title="Tests">⚠️</a> <a href="https://github.com/Soju06/codex-lb/commits?author=mintme-listings" title="Documentation">📖</a></td>
       <td align="center" valign="top" width="14.28%"><a href="https://github.com/Lyedok"><img src="https://avatars.githubusercontent.com/u/37242252?v=4?s=100" width="100px;" alt="Alexander Nefedov"/><br /><sub><b>Alexander Nefedov</b></sub></a><br /><a href="https://github.com/Soju06/codex-lb/commits?author=Lyedok" title="Code">💻</a> <a href="https://github.com/Soju06/codex-lb/commits?author=Lyedok" title="Tests">⚠️</a></td>
     </tr>
+    <tr>
+      <td align="center" valign="top" width="14.28%"><a href="https://github.com/gimgiwer"><img src="https://avatars.githubusercontent.com/u/80977714?v=4?s=100" width="100px;" alt="gimgiwer"/><br /><sub><b>gimgiwer</b></sub></a><br /><a href="https://github.com/Soju06/codex-lb/commits?author=gimgiwer" title="Code">💻</a> <a href="https://github.com/Soju06/codex-lb/commits?author=gimgiwer" title="Tests">⚠️</a></td>
+    </tr>
   </tbody>
 </table>
 

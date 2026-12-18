@@ -3516,6 +3516,23 @@ When an upstream Responses request fails because the work requires cybersecurity
 - **THEN** codex-lb emits a non-terminal `codex_lb.warning` with `code="no_security_work_authorized_accounts"`
 - **AND** codex-lb either continues normal account failover when safe or returns the original security-work authorization error when normal failover is exhausted or unsafe
 
+#### Scenario: WebSocket authorized retry pool is exhausted after an account failure
+
+- **GIVEN** a safely replayable downstream WebSocket request received a security-work authorization error and retried in the authorized account pool
+- **WHEN** authorized accounts fail before response creation, including authentication events or connection failures, and selection exhausts that pool
+- **THEN** codex-lb emits a non-terminal `codex_lb.warning` with `code="no_security_work_authorized_accounts"` and returns the original security-work authorization error exactly once
+- **AND** the client MUST NOT receive the internal `security_work_authorized_accounts_exhausted` selection error
+- **AND** a later independent request on the same WebSocket can acquire the response-create gate and complete
+- **AND** this handling MUST NOT replace an account-model rejection fallback or relax owner-pinning and output-exposure replay guards
+
+#### Scenario: HTTP bridge authorized retry pool is exhausted before dispatch
+
+- **GIVEN** a safely replayable HTTP bridge request received a security-work authorization error
+- **WHEN** the last authorized replacement is excluded after a transient credential-refresh failure or repeated upstream authentication failure before retry dispatch
+- **THEN** codex-lb MUST emit a non-terminal `codex_lb.warning` with `code="no_security_work_authorized_accounts"` and `action="forward_original_security_work_error"` before returning the original security-work authorization error exactly once
+- **AND** the client MUST NOT receive the internal `security_work_authorized_accounts_exhausted` selection error
+- **AND** the retry MUST preserve the existing owner-pinning and output-exposure replay guards and complete request cleanup
+
 #### Scenario: Pinned requests are not moved to another account
 
 - **WHEN** a security-work authorization error occurs for a request pinned by file ownership or previous-response ownership
@@ -5400,9 +5417,92 @@ Explicit compact requests selected for a Responses model source MUST retain thei
 
 ### Requirement: Previous-response source routing follows proven ownership
 
-When a Responses request targets a configured Responses-compatible model source and carries `previous_response_id`, the proxy MUST use recorded subscription-account ownership as the veto for model-source routing. The proxy MUST NOT infer ownership from the response identifier's syntax. A recorded subscription owner MUST keep the request on subscription routing. When no subscription owner is recorded, the configured model source MUST remain authoritative, including when the identifier uses the canonical OpenAI `resp_` hexadecimal shape.
+When a Responses request carries `previous_response_id`, the proxy MUST resolve
+recorded subscription-account ownership independently from model-source catalog
+ownership. The proxy MUST NOT infer either outcome from the response identifier's
+syntax. A recorded subscription owner MUST keep the request on subscription
+routing. A missing subscription owner MUST first be evaluated against the
+model-source catalog. If the source catalog confirms source ownership, the
+configured model source remains authoritative even when exactly one subscription
+account is in scope; the request MUST NOT use subscription candidate fallback.
+For HTTP and compact subscription routing, possible-owner counting is
+permitted only after the source catalog lookup succeeds without confirming
+source ownership, applying API-key account-assignment scoping. Exactly one
+possible owner MUST be allowed to proceed through normal subscription
+selection; zero or multiple possible owners MUST fail closed with the sanitized
+`previous_response_owner_unavailable` error. Account-pinned file requests remain
+strict and do not use the sole-candidate fallback. Codex compaction remains
+subscription-only; its dedicated compact HTTP selection uses the same
+sole-candidate compatibility fallback. The direct Responses WebSocket transport
+MUST retain its `model_source_requires_http_transport` fallback for confirmed
+source ownership. An unavailable source-catalog lookup is distinct from an owner
+miss: the direct WebSocket path MUST preserve its existing subscription fallback
+instead of applying the successful-catalog precondition or converting the lookup
+failure into `previous_response_owner_unavailable`.
+A client-supplied nonblank `x-codex-turn-state` that does not match the
+proxy-synthesized marker shapes is hard continuity evidence. When that token
+cannot be resolved to an owner in the requesting API-key scope, the proxy MUST
+fail closed and MUST NOT apply the sole-candidate fallback, even when exactly
+one subscription account is in scope. Proxy-synthesized first-turn
+placeholders (`turn_*` / `http_turn_*`) are compatibility markers rather than
+hard account ownership. In an owner-miss continuation, when a marker alias is
+unavailable, a value matching either shape MUST use the same sole-candidate
+compatibility rule without requiring exact server-side issuance provenance; a
+registered marker MUST still resolve to its recorded owner.
+Whenever previous-response or unregistered synthesized-marker sole-candidate
+fallback is applicable, possible owners MUST be counted from the account collection
+visible under the existing deletion lifecycle, restricted only by API-key account-assignment
+scope. Model and service-tier support, catalog omissions, account health/status,
+quota or capacity availability, security authorization, and retry exclusions MUST
+NOT remove possible owners from this count. Exactly one possible owner permits
+normal selection to attempt that account; zero or multiple possible owners MUST
+fail closed. Subsequent selection and socket reuse MUST still enforce all routing
+constraints, including security authorization. This owner-miss count MUST NOT
+change the separate model/API-key/security-scoped conversation ambiguity contract.
+Direct WebSocket requests MUST reconcile registered turn-state ownership with
+previous-response and file ownership before either initial-connect or socket-reuse
+model-source guards. A resolved turn-state subscription owner MUST veto source
+HTTP fallback, including synthetic-shaped aliases and requests without a
+previous response. Conflicting independent owners MUST fail closed before
+upstream dispatch; an unregistered marker or a socket-local injected anchor
+MUST NOT by itself establish registered turn-state ownership.
+HTTP turn-state lookup MUST NOT be skipped merely because there is no
+`previous_response_id` and enabled-source selection found no match. A failed
+disabled-source subscription-owner lookup MUST retain the resolver's sanitized
+HTTP 502 status and error payload at both HTTP route boundaries.
+A resolved previous-response owner and an account-pinned file owner remain independent
+hard constraints, and marker shape
+MUST NOT override either owner or relax strict file routing. For the same
+fail-closed decision, an empty or whitespace-only `x-codex-turn-state` value
+MUST normalize to blank client input while preserving physical-header presence.
+Such a value MUST NOT establish ownership, be treated as an omitted header,
+or authorize synthesized-marker compatibility or sole-candidate
+fallback. Shape-based marker compatibility applies across HTTP bridge forwards,
+direct Responses WebSocket reconnects, and compact request echoes when local
+marker aliases are unavailable; exact process-local issuance provenance is not
+required.
+When an authenticated internal owner forward carries a synthesized marker, the
+`x-codex-bridge-synthesized-turn-state-signature` MUST bind that marker to the
+posted body and context. The existing `x-codex-bridge-signature-v2`
+tools-bound signature MUST retain its pre-marker field shape so an older owner
+can verify marker-bearing forwards, including forwards carrying file-owner
+proof. When no synthesized marker is present, the marker field MUST be omitted
+from every signing shape and the marker-proof header MUST NOT be emitted, preserving
+pre-marker v2 owner verification.
 
-For the direct Responses WebSocket transport, a recorded subscription owner MUST keep the request on the owner-bound subscription path. A configured source model without a recorded subscription owner MUST retain the existing `model_source_requires_http_transport` fallback behavior.
+#### Scenario: Marker provenance stays compatible during owner forwarding
+
+- **GIVEN** an updated origin forwards a request with a synthesized marker and a file-owner proof
+- **WHEN** a pre-marker owner verifies the `x-codex-bridge-signature-v2` header
+- **THEN** that header matches the pre-marker signing shape and the owner accepts the forward
+- **WHEN** an updated owner verifies the same forward
+- **THEN** the additive `x-codex-bridge-synthesized-turn-state-signature` proves the marker and the owner accepts it
+
+#### Scenario: Marker-free owner forwarding keeps the pre-marker signing shape
+
+- **GIVEN** an owner forward carries no synthesized marker
+- **WHEN** the origin emits the tools-bound v2 signature
+- **THEN** the signing shape omits the marker field and the marker-proof header is absent
 
 #### Scenario: Recorded subscription owner overrides an HTTP model source
 
@@ -5412,13 +5512,171 @@ For the direct Responses WebSocket transport, a recorded subscription owner MUST
 - **THEN** the request is not forwarded to the model source
 - **AND** subscription routing preserves the recorded account owner
 
+#### Scenario: Recorded subscription owner overrides a disabled HTTP model source
+
+- **GIVEN** a Responses-compatible source is configured but disabled for the requested model
+- **AND** request logs record a subscription account as the owner of `previous_response_id`
+- **WHEN** the client calls `/backend-api/codex/responses` or `/v1/responses`
+- **THEN** the request is not rejected as `model_source_disabled`
+- **AND** subscription routing preserves the recorded account owner
+
+#### Scenario: Registered marker-only ownership survives an enabled-source miss
+
+- **GIVEN** an HTTP Responses request has no `previous_response_id`
+- **AND** its `turn_*` or `http_turn_*` marker is registered to a subscription account in the requesting API-key scope
+- **AND** enabled-source lookup finds no match
+- **WHEN** the client calls `/backend-api/codex/responses` or `/v1/responses`
+- **THEN** the proxy resolves that registered marker before treating the request as ownerless
+- **AND** subscription routing preserves the registered owner even if a disabled source also claims the model
+
+#### Scenario: Disabled-source owner lookup failure keeps its sanitized error
+
+- **GIVEN** a disabled source claims the requested model
+- **AND** the subscription previous-response owner resolver raises a sanitized HTTP 502 error
+- **WHEN** the client calls `/backend-api/codex/responses` or `/v1/responses`
+- **THEN** the route returns that status and sanitized error payload
+- **AND** it does not replace the failure with a generic HTTP 500 or dispatch to an upstream
+
 #### Scenario: Canonical source response ID remains source-routed over HTTP
 
 - **GIVEN** a Responses-compatible source is configured for the requested model
 - **AND** no subscription account is recorded as owner of `previous_response_id`
+- **AND** the source catalog confirms that the requested model is source-owned
 - **AND** `previous_response_id` uses a canonical OpenAI-compatible `resp_` hexadecimal shape
 - **WHEN** the client calls `/backend-api/codex/responses` or `/v1/responses`
 - **THEN** the request is forwarded to the configured model source
+
+#### Scenario: Opaque source response ID remains source-routed over HTTP
+
+- **GIVEN** a Responses-compatible source is configured for the requested model
+- **AND** no subscription account is recorded as owner of `source-turn-opaque-42`
+- **AND** the source catalog confirms that the requested model is source-owned
+- **AND** `previous_response_id` is the opaque non-canonical value `source-turn-opaque-42`
+- **WHEN** the client calls `/backend-api/codex/responses` or `/v1/responses`
+- **THEN** the request is forwarded to the configured model source
+- **AND** routing is based on recorded ownership rather than identifier syntax
+
+#### Scenario: Confirmed source ownership outranks a sole subscription candidate
+
+- **GIVEN** a Responses-compatible source is configured for the requested model
+- **AND** no subscription account is recorded as owner of `source-turn-sole-candidate`
+- **AND** the source catalog confirms that the requested model is source-owned
+- **AND** exactly one possible subscription owner remains after applying
+  API-key account-assignment scoping
+- **WHEN** the client calls `/backend-api/codex/responses` or `/v1/responses`
+- **THEN** the request is forwarded to the configured model source
+- **AND** the sole subscription candidate is not selected
+
+#### Scenario: Known subscription-model owner miss fails closed over HTTP
+
+- **GIVEN** the requested model is known to subscription routing
+- **AND** the source catalog lookup succeeds without confirming source ownership
+- **AND** no subscription account is recorded as owner of `previous_response_id`
+- **AND** zero or multiple possible subscription owners remain after applying
+  API-key account-assignment scoping
+- **WHEN** the client calls `/backend-api/codex/responses` or `/v1/responses`
+- **THEN** the proxy returns HTTP status `502`
+- **AND** the sanitized error code is `previous_response_owner_unavailable`
+- **AND** the sanitized error message is `Previous response owner account is unavailable; retry later.`
+- **AND** no subscription account is selected and no upstream request is dispatched
+
+#### Scenario: Sole possible subscription owner preserves an HTTP continuation
+
+- **GIVEN** the requested model is known to subscription routing
+- **AND** the source catalog lookup succeeds without confirming source ownership
+- **AND** no subscription account is recorded as owner of `previous_response_id`
+- **AND** exactly one possible subscription owner remains after applying
+  API-key account-assignment scoping
+- **WHEN** the client calls `/backend-api/codex/responses` or `/v1/responses`
+- **THEN** the proxy proceeds through normal subscription account selection
+- **AND** the request is forwarded to that sole possible subscription owner only if it passes normal routing checks
+- **AND** the `previous_response_id` is preserved in the upstream request
+
+#### Scenario: Unresolved client turn-state blocks the HTTP sole-candidate fallback
+
+- **GIVEN** the requested model is known to subscription routing
+- **AND** the source catalog lookup succeeds without confirming source ownership
+- **AND** no subscription account is recorded as owner of `previous_response_id`
+- **AND** the client supplies an `x-codex-turn-state` with no owner in the
+  requesting API-key scope
+- **AND** exactly one possible subscription owner remains
+- **WHEN** the client calls `/backend-api/codex/responses` or `/v1/responses`
+- **THEN** the proxy returns HTTP status `502`
+- **AND** the sanitized error code is `previous_response_owner_unavailable`
+- **AND** no subscription account is selected and no upstream request is dispatched
+
+#### Scenario: Blank client turn-state blocks the HTTP sole-candidate fallback
+
+- **GIVEN** the requested model is known to subscription routing
+- **AND** the source catalog lookup succeeds without confirming source ownership
+- **AND** no subscription account is recorded as owner of `previous_response_id`
+- **AND** the client sends a physically present `x-codex-turn-state` header
+  whose value is empty or whitespace-only
+- **AND** exactly one possible subscription owner remains
+- **WHEN** the client calls `/backend-api/codex/responses` or `/v1/responses`
+- **THEN** the proxy returns HTTP status `502`
+- **AND** the sanitized error code is `previous_response_owner_unavailable`
+- **AND** no subscription account is selected and no upstream request is dispatched
+
+#### Scenario: Synthetic-shaped turn state keeps the compatibility fallback
+
+- **GIVEN** a direct Responses WebSocket continuation has a missing previous-response owner
+- **AND** the client supplies an unregistered `turn_*` or `http_turn_*` marker
+- **AND** no independently resolved previous-response or file owner constrains the request
+- **AND** exactly one possible subscription owner remains after API-key account-assignment scoping
+- **WHEN** the client submits the continuation
+- **THEN** the proxy proceeds through normal subscription selection for that sole account
+- **AND** no exact server-side issuance provenance is required
+- **AND** the marker shape alone does not select an account when zero or multiple possible owners remain
+
+#### Scenario: Independent hard ownership remains authoritative over marker shape
+
+- **GIVEN** a request carries an unregistered `turn_*` or `http_turn_*` marker
+- **AND** a recorded previous-response owner or live input-file pin resolves to an account
+- **WHEN** the client submits the Responses or compact continuation
+- **THEN** routing remains constrained to that independently resolved owner
+- **AND** marker-shape compatibility does not override the owner or relax file routing
+
+#### Scenario: Supplied synthetic marker keeps HTTP bridge owner-miss compatibility
+
+- **GIVEN** HTTP bridge routing is enabled and the previous-response owner is missing
+- **AND** the client physically supplies an unregistered `turn_*` or `http_turn_*` header
+- **AND** no file owner or required durable bridge owner constrains the request
+- **WHEN** the client calls either HTTP Responses route
+- **THEN** the bridge applies the API-key-scoped sole-candidate check without requiring local marker issuance
+- **AND** exactly one possible owner permits normal routing checks while zero or multiple candidates fail closed
+- **AND** blank and non-synthetic client headers do not authorize this fallback
+
+#### Scenario: Turn-state ownership bypasses owner-miss candidate fallback
+
+- **GIVEN** no subscription account is recorded as owner of `previous_response_id`
+- **AND** a turn-state header identifies a subscription account owner
+- **WHEN** the client submits an HTTP Responses or compact continuation
+- **THEN** the proxy reconciles the turn-state owner through normal owner resolution
+- **AND** the proxy does not apply the zero-or-multiple-candidate owner-miss failure
+
+#### Scenario: Unregistered synthetic compact marker without previous response uses sole candidate
+
+- **GIVEN** a compact request has no `previous_response_id`
+- **AND** the client supplies an unregistered `turn_*` or `http_turn_*`
+  `x-codex-turn-state` in the requesting API-key scope
+- **AND** exactly one possible subscription owner remains
+- **WHEN** the client calls `/backend-api/codex/responses/compact` or
+  `/v1/responses/compact`
+- **THEN** the proxy proceeds through normal compact subscription selection
+- **AND** the request is forwarded to that sole possible subscription owner only if it passes normal routing checks
+- **AND** the unregistered marker does not by itself produce
+  `turn_state_owner_unavailable`
+
+#### Scenario: Marker-only compact owner miss rejects an ambiguous pool
+
+- **GIVEN** a compact request has no `previous_response_id` and its synthetic-shaped marker resolves to no owner
+- **AND** no independent file owner constrains the request
+- **AND** zero or multiple possible subscription owners remain after API-key account-assignment scoping
+- **WHEN** the client calls either compact HTTP route
+- **THEN** the proxy returns HTTP 502 with `previous_response_owner_unavailable`
+- **AND** no account is selected and no upstream request is dispatched
+- **AND** any API-key reservation is settled before error-health writes
 
 #### Scenario: Direct WebSocket preserves a recorded subscription owner
 
@@ -5428,14 +5686,113 @@ For the direct Responses WebSocket transport, a recorded subscription owner MUST
 - **THEN** the request remains on the owner-bound subscription WebSocket path
 - **AND** the proxy does not emit `model_source_requires_http_transport`
 
+#### Scenario: Registered turn-state ownership overrides a WebSocket model source
+
+- **GIVEN** a `turn_*` or `http_turn_*` alias is registered to a subscription account in the requesting API-key scope
+- **AND** a source also claims the requested model
+- **WHEN** either direct Responses WebSocket route handles an initial request or a request on a reused socket
+- **THEN** the proxy reconciles the alias with any independent previous-response and file owners before source fallback
+- **AND** matching ownership preserves the required subscription account without emitting `model_source_requires_http_transport`
+- **AND** conflicting ownership fails closed without upstream dispatch
+- **AND** any client-supplied previous-response anchor is preserved
+
 #### Scenario: Direct WebSocket source continuation falls back to HTTP
 
 - **GIVEN** a source is configured for the requested model
+- **AND** the source catalog confirms that the requested model is source-owned
 - **AND** no subscription account is recorded as owner of `previous_response_id`
 - **AND** `previous_response_id` uses a canonical OpenAI-compatible `resp_` hexadecimal shape
 - **WHEN** a direct Responses WebSocket client submits the follow-up
 - **THEN** the proxy emits `model_source_requires_http_transport`
+- **AND** the service-level error uses HTTP status `503`
 - **AND** the request is not sent to a subscription upstream
+
+#### Scenario: Opaque source response ID falls back to HTTP on direct WebSocket
+
+- **GIVEN** a source is configured for the requested model
+- **AND** the source catalog confirms that the requested model is source-owned
+- **AND** no subscription account is recorded as owner of `source-turn-opaque-ws`
+- **AND** `previous_response_id` is the opaque non-canonical value `source-turn-opaque-ws`
+- **WHEN** a direct Responses WebSocket client submits the follow-up
+- **THEN** the proxy emits `model_source_requires_http_transport`
+- **AND** the request is not sent to a subscription upstream
+
+#### Scenario: Known subscription-model owner miss fails closed on direct WebSocket
+
+- **GIVEN** the requested model is known to subscription routing
+- **AND** the source catalog lookup succeeds without confirming source ownership
+- **AND** no subscription account is recorded as owner of `previous_response_id`
+- **AND** zero or multiple possible subscription owners remain after applying
+  API-key account-assignment scoping
+- **WHEN** a direct Responses WebSocket client submits the follow-up
+- **THEN** the proxy emits a terminal error with HTTP status `502`
+- **AND** the sanitized error code is `previous_response_owner_unavailable`
+- **AND** the sanitized error message is `Previous response owner account is unavailable; retry later.`
+- **AND** no subscription account is selected and no upstream request is dispatched
+
+#### Scenario: Model or service-tier support does not resolve ownership ambiguity
+
+- **GIVEN** an owner-miss continuation may use the sole-candidate compatibility fallback
+- **AND** the API-key assignment scope contains accounts A and B
+- **AND** A omits the requested model or service tier from its catalog while B supports it
+- **WHEN** an HTTP stream, HTTP bridge, compact, or direct WebSocket route processes the request
+- **THEN** both accounts MUST remain possible owners and the request MUST fail closed with `previous_response_owner_unavailable`
+- **AND** no upstream request MUST be dispatched
+
+#### Scenario: Account assignment can establish a sole possible owner
+
+- **GIVEN** an owner-miss continuation may use the sole-candidate compatibility fallback
+- **AND** only account B belongs to the requesting API key's assignment scope
+- **AND** B passes normal routing checks
+- **WHEN** an HTTP stream, HTTP bridge, compact, or direct WebSocket route processes the request
+- **THEN** B MUST be the sole possible owner and receive the request with its previous-response identifier preserved
+
+#### Scenario: Security capability does not resolve WebSocket ownership ambiguity
+
+- **GIVEN** a direct WebSocket continuation requires the trusted-cyber capability and its previous-response owner is unknown
+- **AND** the API-key scope contains one security-work-authorized and one non-authorized possible owner
+- **WHEN** either direct Responses WebSocket route processes the continuation
+- **THEN** both accounts remain in the ownership count and the proxy emits `previous_response_owner_unavailable`
+- **AND** no upstream continuation is dispatched, including on an already-open authorized socket
+
+#### Scenario: Sole WebSocket owner still requires security authorization
+
+- **GIVEN** a direct WebSocket continuation requires the trusted-cyber capability
+- **AND** ownership resolution yields one possible or independently proven account lacking security-work authorization
+- **WHEN** either direct Responses WebSocket route selects or reuses an account
+- **THEN** the proxy rejects dispatch under the existing capability policy without switching to another owner
+
+#### Scenario: Direct WebSocket candidate lookup failure fails closed
+
+- **GIVEN** the requested model is known to subscription routing
+- **AND** the source catalog lookup succeeds without confirming source ownership
+- **AND** no subscription account is recorded as owner of `previous_response_id`
+- **AND** the continuation is not already attached to its required open owner socket
+- **AND** loading possible subscription owners fails
+- **WHEN** a direct Responses WebSocket client submits the follow-up
+- **THEN** the proxy emits the sanitized `previous_response_owner_unavailable` terminal error
+- **AND** the lookup failure is not exposed to the client
+
+#### Scenario: Sole possible subscription owner preserves a WebSocket continuation
+
+- **GIVEN** the requested model is known to subscription routing
+- **AND** the source catalog lookup succeeds without confirming source ownership
+- **AND** no subscription account is recorded as owner of `previous_response_id`
+- **AND** exactly one possible subscription owner remains after applying
+  API-key account-assignment scoping
+- **WHEN** a direct Responses WebSocket client submits the follow-up
+- **THEN** the proxy proceeds through normal subscription account selection
+- **AND** the request is forwarded to that sole possible subscription owner only if it passes normal routing checks
+- **AND** the `previous_response_id` is preserved in the upstream request
+
+#### Scenario: Unavailable source-catalog lookup preserves subscription fallback
+
+- **GIVEN** no subscription account is recorded as owner of `previous_response_id`
+- **AND** the source-catalog lookup for the requested model is unavailable
+- **WHEN** a direct Responses WebSocket client submits the follow-up
+- **THEN** the proxy preserves the existing subscription account-selection path
+- **AND** the request is forwarded to the selected subscription upstream
+- **AND** the proxy does not emit `previous_response_owner_unavailable`
 
 ### Requirement: Source-routed chat payloads are sanitized before forwarding
 
@@ -5911,7 +6268,10 @@ including a `response.failed` payload that carries `response.id` even when
 `response.created` was not observed or an `error` payload with top-level
 `response_id`, a nonterminal `response.*`
 event, downstream sequence/output, another pending request on the shared
-socket, or an earlier replay. If no compatible replacement is available, or
+socket, or an earlier replay other than a completed pre-created WebSocket auth
+refresh on the rejecting account. That auth refresh MUST NOT consume the one account/model rejection
+move; a request MUST NOT make a second account/model rejection move even if it
+later refreshes another account. If no compatible replacement is available, or
 the request is account-bound, the proxy MUST preserve the original upstream
 400 error instead of replacing it with `no_accounts`, `stream_incomplete`, or
 another proxy-generated failure.
@@ -5955,14 +6315,185 @@ another proxy-generated failure.
 
 #### Scenario: accepted or visible request is never replayed
 
-- **WHEN** the account/model unsupported envelope arrives after a response id, a nonterminal response event, downstream sequence/output, or an earlier replay
+- **WHEN** the account/model unsupported envelope arrives after a response id, a nonterminal response event, downstream sequence/output, or an earlier replay other than a completed pre-created WebSocket auth refresh on the rejecting account
 - **THEN** the proxy does not transparently replay the request on another account
+
+#### Scenario: completed WebSocket auth refresh preserves the model move
+
+- **GIVEN** a movable pre-created WebSocket request has refreshed account A and replayed there after an auth failure
+- **WHEN** A rejects the model before accepting the response
+- **THEN** the proxy may move the request once to an eligible account B
+- **AND** a further account/model rejection cannot trigger another move
+
+#### Scenario: reauthentication without refresh does not replenish the model move
+
+- **GIVEN** account A fails authentication and the proxy moves a pre-created WebSocket request to B without completing a forced refresh
+- **WHEN** B rejects the requested model before acceptance
+- **THEN** the proxy does not move the request to a third account
 
 #### Scenario: account-bound request is never migrated
 
 - **WHEN** a rejected request depends on an account-scoped uploaded file or an owner-bound continuation without a verified self-contained fresh replay body
 - **THEN** the proxy does not move the request to another account
 - **AND** it preserves the original upstream rejection
+
+### Requirement: Pre-created WebSocket model rejection retries only movable requests
+
+For exact `model_not_found`, a pre-created WebSocket request MAY use bounded
+replay before `response.created`, visible output, or an accepted ID (with no
+other request pending); the legacy entitlement replay path retains its own
+conditions. Selection MUST require a movable body, keeping non-releasable
+owners pinned. After acceptance, exact `model_not_found` MUST fail closed,
+even when its message matches capacity wording.
+
+#### Scenario: Accepted model_not_found fails closed despite capacity wording
+
+- **GIVEN** a WebSocket turn has already received `response.created`
+- **WHEN** upstream emits exact `model_not_found` whose message says the selected model is at capacity
+- **THEN** exact `model_not_found` precedence applies and the turn surfaces unchanged without capacity replay
+
+#### Scenario: Movable pre-created model rejection retries an eligible account
+
+- **GIVEN** a movable Responses WebSocket request has been sent but has not
+  received `response.created`
+- **AND** account A emits an `error` frame with code `model_not_found`
+- **WHEN** account B is eligible
+- **THEN** the proxy retries once through the existing bounded path on B
+- **AND** it does not emit the rejection from A to the client
+
+#### Scenario: Releasable continuity anchor still moves the follow-up turn
+
+- **GIVEN** a Codex WebSocket session completed its first turn on account A
+- **AND** the follow-up repeats the history, so the proxy anchors it on the
+  completed response and retains the self-contained full resend
+- **WHEN** A emits a pre-created `error` frame with the legacy entitlement
+  message or with code `model_not_found`
+- **THEN** the proxy installs the retained full resend, releases the anchor's
+  owner pin, excludes A and replays once on eligible account B
+- **AND** the client observes only B's response lifecycle
+
+#### Scenario: Turn-state owner keeps its own pre-created model rejection
+
+- **GIVEN** a native turn-state session whose follow-up is owner-bound to
+  account A by the turn state
+- **WHEN** A emits a pre-created `error` frame with the legacy entitlement
+  message or with code `model_not_found`
+- **THEN** the client receives A's original rejection
+- **AND** A is not excluded and no replacement connect is attempted
+
+#### Scenario: Required owner surfaces its own model rejection
+
+- **GIVEN** a WebSocket connect is required to use previous-response owner A
+- **AND** A returns HTTP 404 with code `model_not_found`
+- **WHEN** the connect failure is handled
+- **THEN** the client receives A's original 404 model rejection
+- **AND** account A remains pinned and is not excluded
+- **AND** no account B selection is attempted
+
+#### Scenario: Fresh selection owner retains its connect rejection
+
+- **GIVEN** a fresh WebSocket request carries a non-neutral reasoning item
+- **AND** account A becomes its replay-required owner during selection
+- **WHEN** A returns HTTP 404 `model_not_found` while opening the upstream socket
+- **THEN** the proxy does not select another account
+- **AND** the client receives A's original model rejection
+
+#### Scenario: Input-file owner keeps its original model rejection
+
+- **GIVEN** a pre-created WebSocket request carries an input file owned by
+  account A
+- **WHEN** A returns a terminal `model_not_found` rejection
+- **THEN** the client receives A's original rejection
+- **AND** the owner pin remains and no replacement account is selected
+
+#### Scenario: Temporary refresh preference remains movable
+
+- **GIVEN** a movable request retained a preferred account only for forced
+  refresh and that refresh completed
+- **WHEN** the account emits a pre-created `model_not_found`
+- **THEN** the request follows the bounded movable replay path rather than
+  treating the temporary preference as an owner pin
+- **AND** even after another forced refresh completes, a second
+  account/model rejection cannot trigger a further move
+
+#### Scenario: Reauthentication without refresh does not grant a model move
+
+- **GIVEN** account A fails authentication and the proxy moves a pre-created
+  request to B without completing a forced refresh
+- **WHEN** B rejects the requested model before acceptance
+- **THEN** the proxy does not select a third account
+
+#### Scenario: Exhausted movable rejection retains its envelope
+
+- **GIVEN** a movable pre-created request receives HTTP 404
+  `model_not_found` from its only eligible account
+- **WHEN** bounded replacement selection cannot select another account
+- **THEN** the client receives that original HTTP 404, error code, message,
+  type, and parameter
+
+### Requirement: HTTP bridge preserves exhausted model rejection
+
+An unanchored HTTP bridge request that receives exact `model_not_found` before acceptance MUST use bounded account replay. If no replacement is eligible, the bridge MUST preserve the upstream error envelope instead of returning `stream_incomplete`.
+
+#### Scenario: Exhausted pre-created bridge rejection keeps its envelope
+
+- **GIVEN** an unanchored bridge request receives HTTP 404 `model_not_found` before acceptance
+- **AND** no replacement account is eligible
+- **WHEN** the bridge exhausts bounded replay
+- **THEN** the client receives the original status, code, message, type, and parameter
+
+### Requirement: Movable streams retry pre-acceptance model frames
+
+A Responses stream MAY retry exact `model_not_found` only before `response.created` or visible output, and only for account-neutral dispatches. An upstream top-level `response_id`, upstream nested `response.id`, or dispatch-owner binding MUST suppress cross-account retry; a locally generated fallback ID MUST NOT count as acceptance.
+
+SDK-compatible HTTP SSE normalization MUST preserve the upstream response ID when rewriting a model rejection frame. When bounded failover exhausts in SSE mode, the terminal `response.failed` MUST preserve the latest upstream rejection's code, type, message, and parameter.
+
+#### Scenario: ID-less model rejection frame reaches an eligible sibling
+
+- **GIVEN** a movable, account-neutral stream has not received
+  `response.created` or visible output
+- **AND** account A sends a `model_not_found` frame without either a top-level `response_id` or a nested `response.id`
+- **WHEN** account B is eligible
+- **THEN** the proxy retries on B and forwards B's response
+
+#### Scenario: Accepted response IDs prevent SSE replay
+
+- **GIVEN** account A emits the first `error` or `response.failed` frame with
+  `model_not_found`
+- **AND** the frame carries a non-empty top-level `response_id` or nested
+  `response.id`
+- **WHEN** another eligible account is available
+- **THEN** the proxy does not dispatch the request to another account
+- **AND** SDK-compatible HTTP SSE normalization preserves the original model rejection and accepted response ID
+
+#### Scenario: Dispatch-owned model rejection stays with the selected account
+
+- **GIVEN** account A receives a stream request with an account-bound reasoning item
+- **AND** A emits a pre-visible `model_not_found` error without a response ID
+- **WHEN** account B is otherwise eligible
+- **THEN** the proxy does not dispatch the request to B
+- **AND** the client receives A's original error code, type, message, and parameter
+
+#### Scenario: Exhausted movable rejection preserves the upstream envelope
+
+- **GIVEN** an account-neutral stream receives HTTP 404 `model_not_found` with `type=invalid_request_error` and `param=model`
+- **AND** no replacement account is eligible
+- **WHEN** bounded retry selection is exhausted
+- **THEN** the terminal `response.failed` preserves the original error code, type, message, and parameter
+
+#### Scenario: Later HTTP failure supersedes an earlier model rejection
+
+- **GIVEN** an account-neutral stream receives a pre-acceptance `model_not_found` frame from account A
+- **AND** replacement account B fails with HTTP 503
+- **WHEN** bounded replacement selection is exhausted in SSE mode
+- **THEN** the terminal `response.failed` preserves B's error code, type, message, and parameter, not A's rejection or `no_accounts`
+
+#### Scenario: Only HTTP 500 failures before acceptance
+
+- **GIVEN** every upstream attempt returns HTTP 500 before acceptance
+- **WHEN** retries are exhausted and no replacement account is eligible
+- **THEN** default SSE mode MUST emit `response.failed` with the latest upstream error's code, type, message, and parameter
+- **AND** HTTP-propagating mode MUST return HTTP 500 with that error envelope
 
 ### Requirement: Model-capacity messages are retryable transient failures
 
@@ -10785,7 +11316,7 @@ When a streamed Responses body is cancelled by its response scope (client discon
 
 When a native Codex HTTP bridge or direct WebSocket `response.create` has been accepted upstream — `response.created` and optionally `response.in_progress` were forwarded downstream and no output item, text or tool delta, reasoning prelude, or tool call has been observed — and the turn then fails output-free, the proxy MUST re-send the request exactly once and the client MUST observe a single response lifecycle: exactly one `response.created`, no duplicated `response.in_progress`, and every later frame (including `response.completed` or a second terminal failure) carrying the response id the client already read. The bounded clean-close retry that pre-created requests receive MUST NOT extend an accepted lifecycle to a third send.
 
-An output-free failure is either a terminal `error` / `response.failed` whose normalized code is `server_is_overloaded`, `overloaded_error`, or `model_at_capacity`, or whose message names the selected-model capacity, or, on the direct WebSocket surface, a transport close that is not account-neutral. HTTP bridge transport loss MUST instead follow the zero-event-only requirement below and MUST NOT replay an accepted lifecycle. The terminal MUST NOT name another response and MUST NOT report output items or billed output or reasoning tokens. Quota and rate-limit codes after acceptance MUST keep their stronger classification and MUST NOT be replayed. Anchored continuations without a retry-safe fresh payload, requests sharing the socket with another pending request, and requests whose replay budget is consumed MUST NOT be replayed. The other-pending check MUST be evaluated under the pending lock at the moment the replay is decided, after every await the terminal handling performs, never from a snapshot taken before such an await. The requirement "Direct WebSocket replay never mixes numeric response sequences" is unchanged: a direct WebSocket request whose forwarded prelude carried a finite integer `sequence_number` MUST NOT be replayed, and its capacity terminal or transport close keeps the existing fail-closed handling.
+An output-free failure is either a terminal `error` / `response.failed` whose normalized code is `server_is_overloaded`, `overloaded_error`, or `model_at_capacity`, or whose message names the selected-model capacity, or, on the direct WebSocket surface, a transport close that is not account-neutral. HTTP bridge transport loss MUST instead follow the zero-event-only requirement below and MUST NOT replay an accepted lifecycle. The terminal MUST NOT name another response and MUST NOT report output items or billed output or reasoning tokens. Quota, rate-limit, and exact model-rejection (`model_not_found`) codes after acceptance MUST keep their stronger classification and MUST NOT be replayed. Anchored continuations without a retry-safe fresh payload, requests sharing the socket with another pending request, and requests whose replay budget is consumed MUST NOT be replayed. The other-pending check MUST be evaluated under the pending lock at the moment the replay is decided, after every await the terminal handling performs, never from a snapshot taken before such an await. The requirement "Direct WebSocket replay never mixes numeric response sequences" is unchanged: a direct WebSocket request whose forwarded prelude carried a finite integer `sequence_number` MUST NOT be replayed, and its capacity terminal or transport close keeps the existing fail-closed handling.
 
 The replay MUST capture the client-visible response id and arm prelude suppression before the request's upstream response id is cleared. On the HTTP bridge the replay MUST re-claim the session response-create gate without waiting; when another request holds the gate the upstream terminal MUST be forwarded unchanged. The replay MUST re-acquire shared work admission before sending, and when the request body is account-neutral the failing account MUST be excluded from the replacement selection on the HTTP bridge and on a direct WebSocket whose affinity cannot resolve to a hard sticky owner. A replay that swaps a retry-safe fresh body in for an anchored one MUST re-derive its owner requirement from the fresh body (an account-neutral body releases the anchor owner's pin; an account-bound body keeps it), and the failing account MUST NOT be excluded while the replay is still required to reconnect to it. On the direct WebSocket surface the failing account MUST NOT be excluded either when the request's affinity may resolve to a hard `CODEX_SESSION` owner the request state does not carry -- a `CODEX_SESSION` affinity (bare session header or turn state) or any affinity that consults a raw legacy compatibility row (`legacy_selection_key`) -- because a resolved hard row narrows selection to its owner and excluding that owner fails every re-selection with `hard_affinity_saturated`; such a replay reconnects through selection without an exclusion, exactly as the created-only transport-close replay did before this change. When the fresh body cannot release that pin -- the client supplied the anchor, or the fresh body names an account-scoped upload -- a capacity terminal MUST re-send the anchored body to the account that accepted it and MUST NOT fail the turn closed as `previous_response_owner_unavailable`. The classified capacity code an accepted terminal is replayed under MUST be a transparent replay code (`model_at_capacity` is reported as `server_is_overloaded`). When the request is API-key-backed, the failing account's health write MUST wait for the request's reservation settlement, as for pre-created replays. On the HTTP bridge transport messages MUST NOT replay an accepted turn.
 
@@ -11701,6 +12232,34 @@ SDK parser failure.
 - **WHEN** the bridge settles the turn
 - **THEN** it emits one terminal `response.failed` event
 - **AND** that terminal event includes a stable `response.id`
+
+### Requirement: Stateless requests retain synthetic turn-state placeholder compatibility
+
+For HTTP and direct WebSocket Responses requests, an unregistered proxy-shaped turn-state marker without a previous-response anchor MUST NOT establish an owner-miss continuation when the complete original request is proven account-neutral and self-contained. Such requests MUST use normal account selection without projecting or dropping fields; requests failing the proof MUST retain fail-closed or sole-candidate continuation handling, and known ownership MUST remain authoritative.
+
+#### Scenario: First request echoes an unregistered synthetic placeholder
+
+- **GIVEN** multiple subscription accounts and no registered owner for a proxy-shaped turn-state marker
+- **WHEN** a native HTTP or direct WebSocket request has no previous response and contains a complete stateless request
+- **THEN** normal account selection can dispatch the unchanged request
+- **AND** the marker alone does not cause `previous_response_owner_unavailable`
+
+#### Scenario: Complete tool transcript remains intact
+
+- **WHEN** the same request contains a complete self-contained tool-call and output transcript
+- **THEN** it can proceed only if the whole original request satisfies the existing account-neutral replay proof
+- **AND** every input item is forwarded in order
+
+#### Scenario: Opaque or incomplete continuation remains bound
+
+- **WHEN** an unregistered marker accompanies opaque state, an unresolved tool output or unknown metadata
+- **THEN** the request does not receive stateless-placeholder recovery
+- **AND** multiple possible owners still cause the existing sanitized continuity error
+
+#### Scenario: Known ownership still wins
+
+- **WHEN** a registered marker, previous response, durable bridge or file identifies an owner
+- **THEN** that owner remains binding regardless of whether the request body is stateless
 
 ### Requirement: Terminal zero-event bridge socket loss is replayed once
 

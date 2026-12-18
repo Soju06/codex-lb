@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
 import contextvars
 import inspect
 import json
@@ -42,6 +44,7 @@ from app.core.clients.proxy import (  # noqa: F401  # noqa: F401
 from app.core.clients.proxy import codex_control_request as core_codex_control_request  # noqa: F401
 from app.core.clients.proxy import compact_responses as core_compact_responses  # noqa: F401
 from app.core.clients.proxy import transcribe_audio as core_transcribe_audio  # noqa: F401
+from app.core.clients.proxy_websocket import UpstreamWebSocket
 from app.core.clock import REAL_SCHEDULER, Scheduler, clock_for, scheduler_for
 from app.core.config.settings import Settings, get_settings
 from app.core.config.settings_cache import get_settings_cache
@@ -75,6 +78,7 @@ from app.core.openai.requests import (
 )
 from app.core.resilience.overload import local_overload_error
 from app.core.types import JsonValue
+from app.core.utils.json_guards import is_json_list, is_json_mapping
 from app.core.utils.request_id import get_request_id
 from app.core.utils.shared_future import (
     _await_cleanup_deferring_cancellation,
@@ -84,6 +88,7 @@ from app.core.utils.shared_future import (
 from app.core.utils.sse import format_sse_event, parse_sse_data_json
 from app.core.utils.time import to_utc_naive, utcnow
 from app.db.models import (
+    Account,
     AccountStatus,
     DashboardSettings,
     StickySessionKind,
@@ -142,6 +147,7 @@ from app.modules.proxy._service.observability import (
 )
 from app.modules.proxy._service.support import (
     _HARD_HTTP_BRIDGE_AFFINITY_KINDS,  # noqa: F401
+    _PENDING_TOOL_CALL_OUTPUT_ITEM_TYPES,
     _REQUEST_TRANSPORT_HTTP,
     _WEBSOCKET_FULL_REPLAY_WAIT_POLL_SECONDS,  # noqa: F401
     _call_with_supported_optional_kwargs,
@@ -213,6 +219,9 @@ from app.modules.proxy.helpers import (
     _parse_openai_error,
 )
 from app.modules.proxy.http_continuation import inferred_http_bridge_key
+from app.modules.proxy.replay_safety import (
+    responses_input_items_are_self_contained_fresh_replay,
+)
 from app.modules.proxy.ring_membership import (
     RING_STALE_THRESHOLD_SECONDS,
     RingMembershipService,
@@ -231,7 +240,7 @@ _HTTP_BRIDGE_BACKGROUND_CLOSE_TIMEOUT_SECONDS = 5.0
 # A healthy upstream acknowledges response.create promptly. Keep the
 # Keep the owner-side watchdog within the client-safe contract while honoring
 # the fixed stuck-gate threshold when it is shorter.
-_HTTP_BRIDGE_EVENTLESS_RESPONSE_CREATED_MAX_SECONDS = 60.0
+_HTTP_BRIDGE_EVENTLESS_RESPONSE_CREATED_MAX_SECONDS = 100.0
 # Fixed bridge session lifecycle values (constantize-session-bridge-tunables).
 # These were never tuned in any deployment; tests monkeypatch the module
 # attribute, and every consumer reads it through this module at call time.
@@ -428,6 +437,12 @@ async def _fail_http_bridge_owner_unavailable_after_probe(
             )
 
     async def settle_pending_owner_unavailable() -> None:
+        if getattr(request_state, "preserve_upstream_terminal_on_retry_failure", False):
+            async with session.pending_lock:
+                if request_state in session.pending_requests:
+                    session.pending_requests.remove(request_state)
+                    if _http_bridge_request_counts_against_queue(request_state):
+                        session.queued_request_count = max(0, session.queued_request_count - 1)
         # The reconnect failure is a proxy-owned continuity loss, not an
         # upstream stream failure. Settle the detached requests with the
         # stable owner-unavailable contract before the generic close path
@@ -1128,9 +1143,10 @@ _HTTP_BRIDGE_EVENTLESS_TIMEOUT_UNMATCHED_LIVENESS_MESSAGE = (
     "HTTP responses session bridge saw upstream liveness before its pre-response budget expired, "
     "but no response events were matched; retry may duplicate upstream work"
 )
-_HTTP_BRIDGE_EVENTLESS_COOLDOWN_MESSAGE = (
-    "HTTP responses session bridge is cooling down after repeated upstream timeouts; retry shortly."
+_HTTP_BRIDGE_EVENTLESS_COOLDOWN_REASON = (
+    "HTTP responses session bridge is cooling down after repeated upstream timeouts"
 )
+_HTTP_BRIDGE_EVENTLESS_COOLDOWN_MESSAGE = f"{_HTTP_BRIDGE_EVENTLESS_COOLDOWN_REASON}; retry shortly."
 # Local bridge recovery closes and rebuilds our own upstream session. Reserve
 # upstream-close wording for frames the upstream actually sent.
 _HTTP_BRIDGE_LOCAL_RESET_MESSAGE = HTTP_BRIDGE_LOCAL_RESET_MESSAGE
@@ -1170,10 +1186,278 @@ _HTTP_BRIDGE_DETACHED_RETIRE_LOCK_WAIT_SECONDS = 5.0
 _HTTP_BRIDGE_STALE_INFLIGHT_TIMEOUT_MULTIPLIER = 6.0
 
 
-def _http_bridge_eventless_timeout_message(unmatched_upstream_liveness_count: int) -> str:
+def _http_bridge_unclaimed_recovery_checkpoint(request_state: _WebSocketRequestState) -> tuple[str, str] | None:
+    fingerprint = request_state.recovery_attempt_fingerprint
+    if fingerprint is None or request_state.recovery_attempt_claimed:
+        return None
+    return fingerprint, request_state.request_id
+
+
+def _http_bridge_image_send_is_ambiguous(request_state: _WebSocketRequestState) -> bool:
+    return (
+        request_state.response_create_max_bytes_override is not None
+        and request_state.response_create_attempt_count > 0
+        and request_state.response_id is None
+        and request_state.replay_downstream_response_id is None
+        and request_state.precreated_replay_reason_attempt != request_state.response_create_attempt_count
+        and request_state.capacity_rejected_response_create_attempt != request_state.response_create_attempt_count
+        and request_state.quota_rejected_response_create_attempt != request_state.response_create_attempt_count
+    )
+
+
+def _http_bridge_ambiguous_image_warning(message: str) -> str:
+    return (
+        f"{message} The image request may still be executing. "
+        "Automatic replay was suppressed because retrying may duplicate upstream work."
+    )
+
+
+def _http_bridge_eventless_cooldown_message(*, ambiguous_image_send: bool) -> str:
+    if ambiguous_image_send:
+        return _http_bridge_ambiguous_image_warning(f"{_HTTP_BRIDGE_EVENTLESS_COOLDOWN_REASON}.")
+    return _HTTP_BRIDGE_EVENTLESS_COOLDOWN_MESSAGE
+
+
+def _http_bridge_eventless_timeout_message(
+    unmatched_upstream_liveness_count: int, *, ambiguous_image_send: bool = False
+) -> str:
+    if ambiguous_image_send:
+        return (
+            "Upstream did not acknowledge the image request before the deadline; it may still be executing. "
+            "Automatic replay was suppressed because retrying may duplicate upstream work."
+        )
     if unmatched_upstream_liveness_count > 0:
         return _HTTP_BRIDGE_EVENTLESS_TIMEOUT_UNMATCHED_LIVENESS_MESSAGE
     return _HTTP_BRIDGE_EVENTLESS_TIMEOUT_MESSAGE
+
+
+# Inline-image bridge contract (default ON; see the
+# allow-bounded-inline-images-on-bridge openspec change). One inline
+# ``input_image`` may ride the bridge when its DECODED payload is at most
+# this many bytes, inclusive. The budget is on decoded bytes because that is
+# the quantity the operator reasons about (and the upstream re-encodes), not
+# the base64 wire form.
+_HTTP_BRIDGE_INLINE_IMAGE_MAX_DECODED_BYTES: Final = 5_000_000
+# Pre-decode fast path: encoding 5,000,000 bytes takes at most
+# ceil(5,000,000 / 3) * 4 = 6,666,668 base64 characters, so a longer segment
+# ALWAYS decodes above the budget and is rejected without the multi-MiB
+# slice/decode. At or below this bound the strict decode runs anyway (syntax
+# proof) and its exact decoded length decides; padding means a
+# 6,666,668-character segment decodes to at most 5,000,001 bytes, which the
+# exact check rejects.
+_HTTP_BRIDGE_INLINE_IMAGE_MAX_ENCODED_FAST_PATH_BYTES: Final = -(-5_000_000 // 3) * 4
+# DSH request images include opaque JPEG, PNG, and transparent WebP.
+# Every admitted type shares the same strict base64 and decoded-byte budget.
+_HTTP_BRIDGE_INLINE_IMAGE_DATA_PREFIXES: Final = (
+    "data:image/jpeg;base64,",
+    "data:image/png;base64,",
+    "data:image/webp;base64,",
+)
+_HTTP_BRIDGE_INLINE_IMAGE_DATA_PREFIX_MAX_BYTES: Final = max(
+    len(prefix) for prefix in _HTTP_BRIDGE_INLINE_IMAGE_DATA_PREFIXES
+)
+# Complete-frame budget for image-bearing bridge requests: the COMPLETE
+# serialized ``response.create`` frame sent on the bridge upstream websocket —
+# envelope, ``type``, ``client_metadata``, bridge operation id, thread-cache
+# identity and account installation metadata included — must stay at or below
+# this many bytes, exactly enforced at the final send. This is a local bound
+# permitting several legal images plus history, not an upstream acceptance
+# guarantee: an upstream close 1009 is terminal ``payload_too_large`` without
+# retry.
+_HTTP_BRIDGE_IMAGE_REQUEST_MAX_FRAME_BYTES: Final = 64 * 1024 * 1024
+# Admission verdicts for the routing gate. ``unsupported`` keeps the blanket
+# image bypass (fail-closed shapes and the explicit rollback);
+# ``image_too_large`` is shape-valid but over the per-image decoded budget
+# and MUST surface the explicit client error instead of any bypass;
+# ``admitted`` rides the bridge subject to the complete-frame budget.
+_HTTP_BRIDGE_INLINE_IMAGE_UNSUPPORTED: Final = "unsupported"
+_HTTP_BRIDGE_INLINE_IMAGE_IMAGE_TOO_LARGE: Final = "image_too_large"
+_HTTP_BRIDGE_INLINE_IMAGE_ADMITTED: Final = "admitted"
+
+
+@dataclass(frozen=True, slots=True)
+class _HTTPBridgeInlineImageAdmission:
+    """One request's inline-image verdict plus its worst decoded image."""
+
+    verdict: str
+    # Largest decoded byte count among shape-valid inline images (0 when
+    # none), so the per-image rejection can name the real number.
+    max_decoded_image_bytes: int = 0
+
+
+def _http_bridge_image_request_max_frame_bytes() -> int:
+    """Complete-frame budget for image-bearing bridge requests (call time).
+
+    Read through the module attribute so tests can exercise exact boundary
+    behavior (at-cap / cap+1) without building 64 MiB payloads.
+    """
+    return int(_HTTP_BRIDGE_IMAGE_REQUEST_MAX_FRAME_BYTES)
+
+
+def _http_bridge_upstream_max_message_bytes() -> int | None:
+    # Text-opened bridge sockets must also support a later admitted image turn.
+    if not getattr(_service_get_settings(), "http_responses_session_bridge_inline_images_enabled", True):
+        return None
+    return _http_bridge_image_request_max_frame_bytes()
+
+
+async def _open_http_bridge_upstream_with_budget(
+    service: _HTTPBridgeServiceProtocol,
+    account: Account,
+    headers: dict[str, str],
+    *,
+    request_state: _WebSocketRequestState,
+    timeout_seconds: float,
+) -> UpstreamWebSocket:
+    return await _call_with_supported_optional_kwargs(
+        service._open_upstream_websocket_with_budget,
+        account,
+        headers,
+        timeout_seconds=timeout_seconds,
+        optional_kwargs={
+            "request_state": request_state,
+            "max_message_bytes": _http_bridge_upstream_max_message_bytes(),
+        },
+    )
+
+
+def _inline_image_too_large_error_envelope(max_decoded_image_bytes: int) -> OpenAIErrorEnvelope:
+    """Explicit per-image oversize rejection (HTTP 400, non-retryable)."""
+    payload = openai_error(
+        "payload_too_large",
+        (
+            "inline input_image is too large for the upstream websocket "
+            f"({max_decoded_image_bytes} decoded bytes > "
+            f"{_HTTP_BRIDGE_INLINE_IMAGE_MAX_DECODED_BYTES} bytes). "
+            "Reduce the image size below the per-image budget."
+        ),
+        error_type="invalid_request_error",
+    )
+    payload["error"]["param"] = "input"
+    return payload
+
+
+def _inline_data_image_url_verdict(image_url: object) -> tuple[str, int]:
+    """Classify one ``input_image`` ``image_url`` for bridge admission.
+
+    Returns ``(verdict, decoded_bytes)`` where ``decoded_bytes`` is the decoded
+    size for a shape-valid inline data URL (0 otherwise). Fail-closed for
+    shapes: anything but a syntactically valid inline
+    ``data:image/(jpeg|png|webp);base64,`` URL is ``unsupported`` and keeps the
+    blanket image bypass. The encoded-length fast path runs before the
+    slice/decode, so a clearly over-budget URL is rejected without copying its
+    whole body. Strict base64 validation rejects whitespace and bad padding —
+    wire syntax only, never a promise the upstream accepts the decoded image.
+    """
+    if not isinstance(image_url, str):
+        return _HTTP_BRIDGE_INLINE_IMAGE_UNSUPPORTED, 0
+    header = image_url[:_HTTP_BRIDGE_INLINE_IMAGE_DATA_PREFIX_MAX_BYTES].lower()
+    prefix = next((p for p in _HTTP_BRIDGE_INLINE_IMAGE_DATA_PREFIXES if header.startswith(p)), None)
+    if prefix is None:
+        return _HTTP_BRIDGE_INLINE_IMAGE_UNSUPPORTED, 0
+    # Length check before the slice: rejecting an over-bound (or empty)
+    # segment must not first copy it (base64 segments are multi-MiB).
+    encoded_length = len(image_url) - len(prefix)
+    if encoded_length <= 0:
+        return _HTTP_BRIDGE_INLINE_IMAGE_UNSUPPORTED, 0
+    if encoded_length > _HTTP_BRIDGE_INLINE_IMAGE_MAX_ENCODED_FAST_PATH_BYTES:
+        return _HTTP_BRIDGE_INLINE_IMAGE_IMAGE_TOO_LARGE, encoded_length * 3 // 4
+    try:
+        decoded = base64.b64decode(image_url[len(prefix) :], validate=True)
+    except (binascii.Error, ValueError):
+        return _HTTP_BRIDGE_INLINE_IMAGE_UNSUPPORTED, 0
+    decoded_length = len(decoded)
+    if decoded_length > _HTTP_BRIDGE_INLINE_IMAGE_MAX_DECODED_BYTES:
+        return _HTTP_BRIDGE_INLINE_IMAGE_IMAGE_TOO_LARGE, decoded_length
+    return _HTTP_BRIDGE_INLINE_IMAGE_ADMITTED, decoded_length
+
+
+def _inline_data_image_url_is_bridge_admissible(image_url: object) -> bool:
+    """Whether one inline ``input_image`` is admissible (shape AND size)."""
+    return _inline_data_image_url_verdict(image_url)[0] == _HTTP_BRIDGE_INLINE_IMAGE_ADMITTED
+
+
+def _json_value_inline_image_verdict(
+    value: JsonValue,
+    *,
+    any_unsupported: bool = False,
+    max_decoded_image_bytes: int = 0,
+) -> _HTTPBridgeInlineImageAdmission:
+    """Fail-closed recursive verdict over every ``input_image`` part.
+
+    Walks the same whole-input surface the transport predicate walks (message
+    ``content`` arrays, ``function_call_output`` output arrays, any nesting).
+    A part with an admissible URL does NOT short-circuit the walk: its
+    remaining child values are still visited, so an unsupported
+    ``input_image`` hidden in a sibling field of a valid image part cannot
+    ride in behind it. Aggregation precedence: any unsupported shape anywhere
+    wins (the whole request keeps the blanket image bypass — external URLs
+    genuinely need the raw path); otherwise any over-budget image makes the
+    request ``image_too_large`` (the explicit 400, never a size-driven
+    bypass).
+    """
+    unsupported = any_unsupported
+    largest = max_decoded_image_bytes
+    if is_json_mapping(value):
+        if value.get("type") == "input_image":
+            verdict, decoded_bytes = _inline_data_image_url_verdict(value.get("image_url"))
+            if verdict == _HTTP_BRIDGE_INLINE_IMAGE_UNSUPPORTED:
+                unsupported = True
+            else:
+                largest = max(largest, decoded_bytes)
+        children: Iterable[JsonValue] = value.values()
+    elif isinstance(value, list):
+        children = value
+    else:
+        return _HTTPBridgeInlineImageAdmission(
+            _HTTP_BRIDGE_INLINE_IMAGE_UNSUPPORTED if unsupported else _HTTP_BRIDGE_INLINE_IMAGE_ADMITTED,
+            largest,
+        )
+    for child in children:
+        child_result = _json_value_inline_image_verdict(
+            child, any_unsupported=unsupported, max_decoded_image_bytes=largest
+        )
+        unsupported = unsupported or child_result.verdict == _HTTP_BRIDGE_INLINE_IMAGE_UNSUPPORTED
+        largest = max(largest, child_result.max_decoded_image_bytes)
+    if unsupported:
+        return _HTTPBridgeInlineImageAdmission(_HTTP_BRIDGE_INLINE_IMAGE_UNSUPPORTED, largest)
+    if largest > _HTTP_BRIDGE_INLINE_IMAGE_MAX_DECODED_BYTES:
+        return _HTTPBridgeInlineImageAdmission(_HTTP_BRIDGE_INLINE_IMAGE_IMAGE_TOO_LARGE, largest)
+    return _HTTPBridgeInlineImageAdmission(_HTTP_BRIDGE_INLINE_IMAGE_ADMITTED, largest)
+
+
+def _json_value_contains_input_image(value: JsonValue) -> bool:
+    """Whether any ``input_image`` part exists anywhere in ``value``."""
+    if is_json_mapping(value):
+        if value.get("type") == "input_image":
+            return True
+        return any(_json_value_contains_input_image(child) for child in value.values())
+    if isinstance(value, list):
+        return any(_json_value_contains_input_image(item) for item in value)
+    return False
+
+
+def _inline_input_image_request_admission(payload: ResponsesRequest) -> _HTTPBridgeInlineImageAdmission:
+    """Classify a request's inline images for bridge admission (default on).
+
+    The input must be a list carrying at least one ``input_image`` part;
+    every part anywhere in the input is then classified by
+    ``_json_value_inline_image_verdict``. The frame budget is deliberately
+    NOT consulted here: the routing gate needs the shape/size verdict alone so
+    an over-budget image request can fail with the explicit
+    ``payload_too_large`` error instead of silently bypassing to raw HTTP,
+    while an unsupported shape keeps the bypass regardless of size. The walk
+    is one pass over the input plus a strict decode of every at-bound segment
+    (a transient allocation bounded by the largest segment, ~5 MB at a time);
+    the payload itself is bounded by the 128 MiB HTTP ingress, so the walk is
+    O(payload) CPU once per bridged image request.
+    """
+    input_value = payload.input
+    if not isinstance(input_value, list):
+        return _HTTPBridgeInlineImageAdmission(_HTTP_BRIDGE_INLINE_IMAGE_UNSUPPORTED, 0)
+    if not any(_json_value_contains_input_image(item) for item in input_value):
+        return _HTTPBridgeInlineImageAdmission(_HTTP_BRIDGE_INLINE_IMAGE_UNSUPPORTED, 0)
+    return _json_value_inline_image_verdict(input_value)
 
 
 @dataclass(frozen=True, slots=True)
@@ -1185,6 +1469,12 @@ class _HTTPBridgeRuntimeConfig:
     queue_limit: int
     prompt_cache_idle_ttl_seconds: float
     gateway_safe_mode: bool
+    # Inline-image bridge contract (default on; see the
+    # allow-bounded-inline-images-on-bridge openspec change). Defaults True
+    # so every existing construction site gets the contract; the explicit
+    # rollback is a runtime config with False, which restores the blanket
+    # image bypass for every image request.
+    inline_images_enabled: bool = True
 
 
 def _service_module() -> Any:
@@ -1982,31 +2272,113 @@ def _http_bridge_precreated_retry_failure_error(
 
 
 def _trim_http_bridge_previous_response_input_items(input_items: list[JsonValue]) -> list[JsonValue]:
+    replay_safe_input_items = [_strip_http_bridge_replayed_tool_search_id(item) for item in input_items]
     first_output_index = next(
         (
             index
             for index, item in enumerate(input_items)
             if _http_bridge_input_item_type(item)
-            in {"function_call_output", "custom_tool_call_output", "apply_patch_call_output"}
+            in {"function_call_output", "custom_tool_call_output", "apply_patch_call_output", "tool_search_output"}
         ),
         None,
     )
     if first_output_index is None or first_output_index == 0:
-        return input_items
+        return replay_safe_input_items
     prefix = input_items[:first_output_index]
     if not all(_is_http_bridge_previous_response_output_item(item) for item in prefix):
-        return input_items
-    return input_items[first_output_index:]
+        return replay_safe_input_items
+    if not _http_bridge_tool_search_pairs_are_self_contained(input_items, first_output_index):
+        return replay_safe_input_items
+    return replay_safe_input_items[first_output_index:]
+
+
+def _http_bridge_tool_search_pairs_are_self_contained(
+    input_items: list[JsonValue],
+    prefix_end: int,
+) -> bool:
+    suffix_call_ids = {
+        item.get("call_id")
+        for item in input_items[prefix_end:]
+        if isinstance(item, dict)
+        and _http_bridge_input_item_type(item) == "tool_search_call"
+        and isinstance(item.get("call_id"), str)
+    }
+    first_suffix_call_output_index = len(input_items)
+    output_by_call_id: dict[str, tuple[int, JsonValue]] = {}
+    duplicate_output_call_ids: set[str] = set()
+    for output_index in range(prefix_end, len(input_items)):
+        output = input_items[output_index]
+        if not isinstance(output, dict) or _http_bridge_input_item_type(output) != "tool_search_output":
+            continue
+        if "status" in output and not isinstance(output.get("status"), str):
+            return False
+        call_id = output.get("call_id")
+        if not isinstance(call_id, str) or not call_id.strip():
+            continue
+        if call_id in suffix_call_ids:
+            first_suffix_call_output_index = min(first_suffix_call_output_index, output_index)
+        if call_id in output_by_call_id:
+            duplicate_output_call_ids.add(call_id)
+        else:
+            output_by_call_id[call_id] = (output_index, output)
+
+    seen_call_ids: set[str] = set()
+    previous_output_index = -1
+    for call_index in range(prefix_end):
+        call = input_items[call_index]
+        if _http_bridge_input_item_type(call) != "tool_search_call":
+            continue
+        if not isinstance(call, dict):
+            return False
+        if "status" in call and not isinstance(call.get("status"), str):
+            return False
+        call_id = call.get("call_id")
+        if (
+            not isinstance(call_id, str)
+            or not call_id.strip()
+            or call_id in seen_call_ids
+            or call_id in suffix_call_ids
+        ):
+            return False
+        seen_call_ids.add(call_id)
+        indexed_output = output_by_call_id.get(call_id)
+        if indexed_output is None or call_id in duplicate_output_call_ids:
+            return False
+        output_index, output = indexed_output
+        # Every prefix call precedes every suffix call, so its output must too.
+        if not previous_output_index < output_index < first_suffix_call_output_index:
+            return False
+        previous_output_index = output_index
+        if not responses_input_items_are_self_contained_fresh_replay(
+            [
+                _strip_http_bridge_replayed_tool_search_id(call),
+                _strip_http_bridge_replayed_tool_search_id(output),
+            ]
+        ):
+            return False
+    return True
 
 
 def _is_http_bridge_previous_response_output_item(item: JsonValue) -> bool:
     item_type = _http_bridge_input_item_type(item)
-    if item_type in {"reasoning", "function_call", "custom_tool_call", "apply_patch_call"}:
+    if item_type in {"reasoning", "function_call", "custom_tool_call", "apply_patch_call", "tool_search_call"}:
         return _has_http_bridge_response_output_marker(item)
     if item_type != "message" or not isinstance(item, dict):
         return False
     role = item.get("role")
     return role == "assistant" and _has_http_bridge_response_output_marker(item)
+
+
+def _strip_http_bridge_replayed_tool_search_id(item: JsonValue) -> JsonValue:
+    if (
+        not isinstance(item, dict)
+        or _http_bridge_input_item_type(item) not in {"tool_search_call", "tool_search_output"}
+        or "id" not in item
+    ):
+        return item
+    stripped = dict(item)
+    stripped.pop("id", None)
+    return stripped
 
 
 def _has_http_bridge_response_output_marker(item: JsonValue) -> bool:
@@ -2016,7 +2388,7 @@ def _has_http_bridge_response_output_marker(item: JsonValue) -> bool:
     if isinstance(item_id, str) and item_id.strip():
         return True
     status = item.get("status")
-    return status in {"completed", "in_progress"}
+    return isinstance(status, str) and status in {"completed", "in_progress"}
 
 
 def _http_bridge_input_item_type(item: JsonValue) -> str | None:
@@ -3265,15 +3637,34 @@ def _http_bridge_payload_looks_like_full_resend(payload: ResponsesRequest) -> bo
     input_value = payload.input
     if isinstance(input_value, str):
         return len(input_value) >= 4096
-    if isinstance(input_value, Sequence) and not isinstance(input_value, (str, bytes, bytearray)):
-        if len(input_value) > 1:
-            return True
-        if len(input_value) == 1:
-            try:
-                return len(json.dumps(input_value[0], ensure_ascii=True, separators=(",", ":"))) >= 4096
-            except TypeError:
-                return False
-    return False
+    if not isinstance(input_value, Sequence) or isinstance(input_value, (bytes, bytearray)) or not input_value:
+        return False
+    # Parallel outputs can depend on calls supplied only by the anchored response.
+    if all(_http_bridge_input_item_type(item) in _PENDING_TOOL_CALL_OUTPUT_ITEM_TYPES for item in input_value):
+        return False
+    if len(input_value) > 1:
+        return True
+    item = input_value[0]
+    text = _http_bridge_normalized_user_text(item)
+    if text is not None:
+        return len(text) >= 4096
+    try:
+        return len(json.dumps(item, ensure_ascii=True, separators=(",", ":"))) >= 4096
+    except TypeError:
+        return False
+
+
+def _http_bridge_normalized_user_text(item: JsonValue) -> str | None:
+    if not is_json_mapping(item) or item.keys() != {"role", "content"} or item["role"] != "user":
+        return None
+    content = item["content"]
+    if not is_json_list(content) or len(content) != 1 or not is_json_mapping(content[0]):
+        return None
+    part = content[0]
+    if part.keys() != {"type", "text"} or part["type"] != "input_text":
+        return None
+    text = part["text"]
+    return text if isinstance(text, str) else None
 
 
 def _preferred_http_bridge_reconnect_turn_state(session: "_HTTPBridgeSession") -> str | None:
@@ -3525,7 +3916,7 @@ def _record_http_bridge_handoff_compatibility_rejection(
         _hash_identifier_or_none(preferred_account_id),
         require_preferred_account,
         service_tier,
-        api_key_scope,
+        _hash_identifier_or_none(api_key_scope),
         session.closed,
         getattr(session, "admission_waiter_count", 0),
         len(session.pending_requests),
@@ -4595,10 +4986,22 @@ def _record_http_bridge_stuck_retire(
     ).inc()
 
 
-def _http_bridge_payload_without_previous_response_id(payload: ResponsesRequest) -> ResponsesRequest:
+def _http_bridge_payload_for_recovery_journal(payload: ResponsesRequest) -> ResponsesRequest:
+    """Remove only the anchor; the journal key preserves raw client item IDs."""
     if payload.previous_response_id is None:
         return payload
     return payload.model_copy(update={"previous_response_id": None})
+
+
+def _http_bridge_payload_without_previous_response_id(payload: ResponsesRequest) -> ResponsesRequest:
+    if not isinstance(payload.input, list):
+        if payload.previous_response_id is None:
+            return payload
+        return payload.model_copy(update={"previous_response_id": None})
+    replay_safe_input_items = [_strip_http_bridge_replayed_tool_search_id(item) for item in payload.input]
+    if payload.previous_response_id is None and replay_safe_input_items == payload.input:
+        return payload
+    return payload.model_copy(update={"previous_response_id": None, "input": replay_safe_input_items})
 
 
 def _http_bridge_previous_response_error_envelope(
@@ -4921,6 +5324,7 @@ def _http_bridge_runtime_config(
             dashboard_settings.http_responses_session_bridge_prompt_cache_idle_ttl_seconds,
         ),
         gateway_safe_mode=dashboard_settings.http_responses_session_bridge_gateway_safe_mode,
+        inline_images_enabled=app_settings.http_responses_session_bridge_inline_images_enabled,
     )
 
 
@@ -5176,6 +5580,7 @@ for _helper_name in (
     "_record_http_bridge_prewarm_outcome",
     "_record_http_bridge_stuck_retire",
     "_http_bridge_payload_without_previous_response_id",
+    "_http_bridge_payload_for_recovery_journal",
     "_http_bridge_previous_response_error_envelope",
     "_http_bridge_continuity_lost_error_envelope",
     "_http_bridge_owner_lookup_unavailable_error_envelope",

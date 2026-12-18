@@ -224,7 +224,7 @@ The dashboard SHALL expose the configured routing policy for each known addition
 ### Requirement: Stuck HTTP bridge response-create gate sessions are retired
 When a visible HTTP bridge request times out waiting for a per-session response-create gate, the proxy MUST retire the bridge session only if pending visible request age meets or exceeds the configured stuck-gate retirement threshold, and only while that pending visible request has not yet received `response.created` (no response id and no recorded `response.created` latency) and has not produced downstream-visible output. Receiving a non-visible upstream event before `response.created`, including `codex.rate_limits`, MUST NOT by itself suppress retirement because such an event neither assigns the response nor releases the gate. The retirement MUST emit a structured low-cardinality log and a Prometheus counter without raw keys or prompt content. Pre-created `response.*` lifecycle activity MUST count as response progress and re-anchor the stuck-gate silence clock to the most recent upstream response-lifecycle event, so an actively progressing pre-created request is not retired even when it has not yet produced downstream-visible text. If the timing-out waiter has hard affinity and remains definitively unsubmitted, with no upstream response or downstream sequence markers, the proxy MUST acquire a fresh bridge and submit that waiter once within its original request deadline; a non-zero client-visible replay counter MUST NOT by itself disqualify a waiter from this replacement, since the other definitively-unsubmitted markers already establish the upstream acceptance boundary is unambiguous regardless of replay count. When the replacement is not already required to land on a specific account (no previous-response owner resolved, no file-pinned account), the replacement bridge MUST exclude the account whose gate just proved stuck. A waiter whose replacement is pinned to a required account (a previous-response owner or a file-pinned account) MUST remain pinned to that account, and that required account MUST NOT be excluded on its behalf. The proxy MUST NOT reuse the retired session object or transparently retry an ambiguously submitted request.
 
-The proxy MUST retain the waiter-triggered retirement behavior above for stale HTTP bridge response-create gate owners and MUST additionally enforce an owner-side deadline for a visible HTTP request whose current upstream stream does not produce `response.created`, whether the stream remains completely eventless or later emits matched `response.*` lifecycle activity without a response-created milestone. The owner-side deadline MUST be measured from a monotonic timestamp recorded immediately before the current upstream send, MUST use the smaller of the configured stuck-gate retirement threshold and 60 seconds, MUST run without a second gate waiter, and MUST remain active when periodic SSE keepalives are disabled.
+The proxy MUST retain the waiter-triggered retirement behavior above for stale HTTP bridge response-create gate owners and MUST additionally enforce an owner-side deadline for a visible HTTP request whose current upstream stream does not produce `response.created`, whether the stream remains completely eventless or later emits matched `response.*` lifecycle activity without a response-created milestone. The owner-side deadline MUST be measured from a monotonic timestamp recorded immediately before the current upstream send, MUST use the smaller of the configured stuck-gate retirement threshold and 100 seconds, MUST run without a second gate waiter, and MUST remain active when periodic SSE keepalives are disabled.
 
 The owner-side watchdog MUST apply only while the request owns the response-create gate, awaits `response.created`, has neither a response id nor recorded `response.created` latency, and has produced no downstream-visible output or sequence evidence. Before any matched `response.*` lifecycle event, the deadline MUST remain anchored to the current upstream send; non-response telemetry such as `codex.rate_limits` MUST NOT suppress or extend it. If matched `response.*` lifecycle events arrive without `response.created`, the watchdog MUST remain armed and re-anchor from the most recent upstream response-lifecycle activity instead of the original send. A response-created milestone or downstream-visible evidence MUST suppress this narrow watchdog and leave existing timeout behavior unchanged.
 
@@ -285,7 +285,7 @@ When the owner-side deadline expires, the proxy MUST recheck eligibility and emi
 - **GIVEN** a visible HTTP bridge request owns the response-create gate
 - **AND** its current `response.create` send produced no matched `response.*` event, response id, or downstream-visible output
 - **AND** no second request waits for the gate
-- **WHEN** the smaller of the configured stuck threshold and 60 seconds elapses after the current send
+- **WHEN** the smaller of the configured stuck threshold and 100 seconds elapses after the current send
 - **THEN** the proxy emits an explicit terminal failure and retires the bridge session when the request is not eligible for bounded fresh-hard recovery
 - **AND** an eligible fresh hard request instead follows the single bounded recovery defined by "Fresh hard bridge requests may recover across accounts"
 - **AND** recovery occurs before the native client's 300-second parsed-event idle timeout
@@ -448,11 +448,47 @@ from the process environment.
 
 New account selection, account lease acquisition, opportunistic admission, and account-cap error reporting MUST use one dashboard-settings cache snapshot obtained before entering runtime locks. These paths MUST NOT read the database or await the dashboard settings cache while holding a runtime lock.
 
+Idle HTTP bridge stream-lease reacquisition MUST honor the effective dashboard cap for both API-key-authenticated and unkeyed sessions, including inheritance, unlimited limits, and replica partitioning. Reacquisition MUST resolve its caps, routing settings, and applicable fair-share threshold from one cache snapshot before acquiring the session pending lock. A submission whose session already owns a stream lease MUST NOT require another settings-cache read for stream-lease admission. A failed or cancelled snapshot read MUST unwind admission ownership without acquiring a lease or leaving the session lock held.
+
 #### Scenario: Dashboard value overrides startup environment
 
 - **GIVEN** the process environment stream cap differs from the persisted dashboard stream cap
 - **WHEN** a new stream selection or lease acquisition occurs
 - **THEN** the persisted cached dashboard cap controls the decision
+
+#### Scenario: Warm turn is not refused by an obsolete startup cap
+
+- **GIVEN** the dashboard permits 128 account streams and the startup default permits eight
+- **AND** eight other streams occupy the account while a warm HTTP bridge is idle
+- **WHEN** the warm bridge receives its next eligible turn
+- **THEN** it acquires a stream lease and dispatches without waiting on the eight-stream startup cap
+- **AND** completing that turn releases only its own lease
+
+#### Scenario: Lowered cap still refuses warm work
+
+- **GIVEN** the effective cached stream cap is lower than the startup value and is fully occupied
+- **WHEN** a warm keyed or unkeyed bridge reacquires a lease
+- **THEN** the existing account-capacity refusal applies and no upstream frame is sent
+- **AND** the refused turn leaves neither a new lease nor an admission waiter behind
+
+#### Scenario: Warm reacquisition observes updated cap semantics
+
+- **WHEN** an idle bridge reacquires after its cached dashboard cap changes
+- **THEN** an explicit zero permits unlimited streams, null inherits startup configuration, and a positive cluster cap uses the current replica share
+- **AND** a previously cached per-session cap does not override the updated settings
+
+#### Scenario: Settings failure leaves session cleanup available
+
+- **GIVEN** a keyed or unkeyed idle bridge needs a new stream lease
+- **WHEN** its settings lookup blocks, fails, or is cancelled
+- **THEN** the session pending lock remains available to other work
+- **AND** failure or cancellation removes the turn's admission waiter without leaking capacity
+
+#### Scenario: Already-leased submissions remain independent of settings availability
+
+- **GIVEN** a bridge session owns a stream lease
+- **WHEN** another turn is submitted while the settings cache is unavailable
+- **THEN** stream-lease admission reuses the held lease without awaiting settings
 
 ### Requirement: Stream recovery reserve remains a selection reserve
 

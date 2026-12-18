@@ -1,9 +1,9 @@
 """Pure helpers for building a complete HTTP bridge transcript.
 
-The transcript capture and recovery paths are deliberately not imported here.
-Keeping identity, echo comparison, and tool-item de-duplication side-effect
-free lets those later releases share the same rules without changing the
-request path in this schema-only release.
+Identity, echo comparison, tool-item de-duplication, and the spool
+materializer stay side-effect free so the gated capture release and the
+later recovery release can share the same rules without changing the
+request path beyond the explicitly flagged capture writer.
 """
 
 from __future__ import annotations
@@ -12,7 +12,9 @@ import json
 from collections.abc import Iterable, Mapping
 from typing import cast
 
+from app.core.openai.parsing import classify_event_type
 from app.core.types import JsonValue
+from app.core.utils.sse import extract_sse_data, parse_sse_data_json
 
 _TOOL_CALL_TYPES = frozenset({"function_call", "custom_tool_call", "apply_patch_call"})
 _TOOL_OUTPUT_TYPES = frozenset({"function_call_output", "custom_tool_call_output", "apply_patch_call_output"})
@@ -142,3 +144,135 @@ def deduplicate_exact_replayed_tool_items(items: Iterable[JsonValue]) -> list[Js
             seen[call_id] = (item_type, canonical, True)
 
     return [item for index, item in enumerate(materialized) if index not in drop]
+
+
+def terminal_output_is_valid(response: JsonValue) -> bool:
+    """Validate the ``response`` object of a terminal completion payload.
+
+    A terminal event without an ``output`` key is treated as empty rather
+    than invalid; a present ``output`` must be a list of objects.  Anything
+    else makes the operation ineligible for complete-transcript capture.
+    """
+
+    if not isinstance(response, dict):
+        return False
+    if "output" not in response:
+        return True
+    output = response["output"]
+    return isinstance(output, list) and all(isinstance(item, dict) for item in output)
+
+
+def materialize_output_items_from_events(events: Iterable[str]) -> list[JsonValue] | None:
+    """Recover terminal output items from the durable SSE event spool.
+
+    Codex commonly sends the complete response with an empty
+    ``response.completed.response.output`` and carries the actual assistant
+    or tool items in the preceding ``response.output_item.done`` events.
+    Those events are the canonical replay material; treating the empty
+    terminal array as authoritative silently produces an unusable
+    transcript.
+
+    The materializer is deliberately fail-closed: malformed items, duplicate
+    output indexes, an unfinished added item, or a missing terminal event
+    make the operation ineligible for complete-transcript capture.
+    """
+
+    completed_output: list[JsonValue] | None = None
+    output_items: dict[int, JsonValue] = {}
+    added_indexes: set[int] = set()
+    added_identities: dict[int, dict[str, str]] = {}
+    done_indexes: set[int] = set()
+    saw_completed = False
+
+    for event_text in events:
+        # Comment/keepalive blocks and the SSE ``[DONE]`` sentinel carry no
+        # materializable JSON and are safe to ignore.  Once a data payload
+        # is present, however, a parse failure or non-object value makes the
+        # transcript incomplete rather than silently dropping an event.
+        if extract_sse_data(event_text) is None:
+            continue
+        payload = parse_sse_data_json(event_text)
+        if not isinstance(payload, dict):
+            return None
+        event_type = classify_event_type(payload)
+        if event_type in {"response.output_item.added", "response.output_item.done"}:
+            if saw_completed:
+                # Output lifecycle frames after the terminal response belong
+                # to a different/corrupt stream and must not be replayed.
+                return None
+            output_index = payload.get("output_index")
+            item = payload.get("item")
+            if type(output_index) is not int or output_index < 0 or not isinstance(item, dict):
+                return None
+            if event_type == "response.output_item.added":
+                if output_index in added_indexes or output_index in done_indexes:
+                    return None
+                identity = output_item_identity(item)
+                if not output_item_identity_is_valid(identity):
+                    return None
+                added_indexes.add(output_index)
+                added_identities[output_index] = identity
+                continue
+            if output_index in done_indexes:
+                return None
+            done_identity = output_item_identity(item)
+            if not output_item_identity_is_valid(done_identity):
+                return None
+            if output_index in added_identities and not output_item_identities_match(
+                added_identities[output_index], done_identity
+            ):
+                return None
+            existing = output_items.get(output_index)
+            if existing is not None and _canonical_item(existing) != _canonical_item(item):
+                return None
+            output_items[output_index] = cast(JsonValue, item)
+            done_indexes.add(output_index)
+            continue
+        if event_type in {"response.incomplete", "response.failed", "error", "response.cancelled"}:
+            return None
+        if event_type != "response.completed":
+            continue
+        if saw_completed:
+            # A durable response stream has exactly one terminal completion.
+            # Accepting a later completion would silently replace the first
+            # snapshot and let recovery replay a different transcript than
+            # the one the client observed.
+            return None
+        saw_completed = True
+        response = payload.get("response")
+        if not terminal_output_is_valid(response):
+            return None
+        output = response.get("output") if isinstance(response, dict) else None
+        if output is not None:
+            completed_output = cast(list[JsonValue], output)
+
+    if not saw_completed or added_indexes - done_indexes:
+        return None
+    if output_items:
+        output_indexes = sorted(output_items)
+        if output_indexes != list(range(len(output_indexes))):
+            return None
+        materialized_output = [output_items[index] for index in output_indexes]
+        # A non-empty terminal output is an independent representation of
+        # the same response.  The durable spool is only replayable when both
+        # representations agree; otherwise choosing the indexed events would
+        # silently discard a conflicting terminal payload.
+        if completed_output is not None and completed_output and (len(completed_output) != len(materialized_output)):
+            return None
+        if completed_output is not None and completed_output:
+            for terminal_item, indexed_item in zip(completed_output, materialized_output):
+                terminal_identity = output_item_identity(terminal_item) if isinstance(terminal_item, dict) else {}
+                if not isinstance(indexed_item, dict):
+                    return None
+                indexed_identity = output_item_identity(indexed_item)
+                # Replay validation must retain lifecycle identity checks even
+                # though the payload comparison tolerates an omitted status
+                # field in terminal echoes.
+                if not output_item_identities_match(indexed_identity, terminal_identity):
+                    return None
+                if not output_item_identities_match(terminal_identity, indexed_identity):
+                    return None
+                if not items_match_for_echo(terminal_item, indexed_item):
+                    return None
+        return materialized_output
+    return completed_output

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import time
 from collections import deque
 from collections.abc import AsyncGenerator, AsyncIterator, Callable
@@ -5305,5 +5306,90 @@ async def test_mark_operation_rejected_ignores_a_stale_owner_epoch_on_submitted_
         stale_row = await session.get(HttpBridgeOperationRecord, operation_id)
         assert stale_row is not None
         assert stale_row.state == "submitted", "a stale owner epoch must not write the terminal"
+    finally:
+        await session.close()
+
+
+@pytest.mark.asyncio
+async def test_update_operation_persists_gated_transcript_capture(
+    async_session_factory: Callable[[], AsyncSession],
+) -> None:
+    """The gated capture writer lands transcript columns under the owner fence.
+
+    Without the capture kwargs the transcript columns keep their conservative
+    defaults; with them the payload, completeness marker, and
+    ``transcript_version = 1`` are written in the same fenced statement.
+    """
+
+    session = async_session_factory()
+    try:
+        repository = DurableBridgeRepository(session)
+        claim = await _claim(repository, instance_id="inst-capture", session_key_value="sid-capture")
+        fingerprint = durable_bridge_hash("capture-body")
+        operation_id = durable_bridge_operation_id(claim.id, fingerprint)
+        created = await repository.record_operation(
+            operation_id=operation_id,
+            session_id=claim.id,
+            instance_id="inst-capture",
+            owner_epoch=claim.owner_epoch,
+            request_fingerprint=fingerprint,
+            account_id="account-capture",
+            model="gpt-5.6",
+            parent_response_id=None,
+            request_text='{"model":"gpt-5.6","input":"turn"}',
+        )
+        assert created is not None
+        assert created.created is True
+
+        # Defaults without the capture kwargs.
+        updated = await repository.update_operation(
+            operation_id=operation_id,
+            session_id=claim.id,
+            instance_id="inst-capture",
+            owner_epoch=claim.owner_epoch,
+            state="completed",
+            response_id="resp-capture",
+        )
+        assert updated is True
+        row = await session.get(HttpBridgeOperationRecord, operation_id)
+        assert row is not None
+        assert row.transcript_version == 0
+        assert row.response_output_items_json is None
+        assert row.response_output_items_complete is False
+
+        # The gated capture write.
+        items_json = json.dumps([{"id": "msg_1", "type": "message"}], ensure_ascii=True, separators=(",", ":"))
+        updated = await repository.update_operation(
+            operation_id=operation_id,
+            session_id=claim.id,
+            instance_id="inst-capture",
+            owner_epoch=claim.owner_epoch,
+            state="completed",
+            response_id="resp-capture",
+            response_output_items_json=items_json,
+            response_output_items_complete=True,
+        )
+        assert updated is True
+        row = await session.get(HttpBridgeOperationRecord, operation_id)
+        assert row is not None
+        assert row.response_output_items_json == items_json
+        assert row.response_output_items_complete is True
+        assert row.transcript_version == 1
+
+        # A stale owner epoch is fenced out even with capture payloads.
+        stale_epoch_updated = await repository.update_operation(
+            operation_id=operation_id,
+            session_id=claim.id,
+            instance_id="inst-capture",
+            owner_epoch=claim.owner_epoch + 1,
+            state="completed",
+            response_id="resp-capture-stale",
+            response_output_items_json=items_json,
+            response_output_items_complete=True,
+        )
+        assert stale_epoch_updated is False
+        row = await session.get(HttpBridgeOperationRecord, operation_id)
+        assert row is not None
+        assert row.response_id == "resp-capture"
     finally:
         await session.close()

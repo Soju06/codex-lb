@@ -919,6 +919,8 @@ class DurableBridgeSessionCoordinator:
         owner_epoch: int,
         state: str,
         response_id: str | None = None,
+        response_output_items_json: str | None = None,
+        response_output_items_complete: bool = False,
     ) -> bool:
         async with self._session() as session:
             return await DurableBridgeRepository(session).update_operation(
@@ -928,6 +930,8 @@ class DurableBridgeSessionCoordinator:
                 owner_epoch=owner_epoch,
                 state=state,
                 response_id=response_id,
+                response_output_items_json=response_output_items_json,
+                response_output_items_complete=response_output_items_complete,
             )
 
     async def get_operation(self, *, operation_id: str) -> DurableBridgeOperationSnapshot | None:

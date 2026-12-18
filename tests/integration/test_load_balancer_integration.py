@@ -1512,3 +1512,124 @@ async def test_opportunistic_admission_weekly_first_rules(
         assert result.account.id == expected_account
     if observe_only:
         assert balancer._runtime == runtime_before
+
+
+@pytest.mark.asyncio
+async def test_load_balancer_relative_availability_prefers_lower_usage_plus_with_open_stream_leases(db_setup):
+    """Issue #2554: one open stream lease on Plus must not clamp weekly usage to 100%."""
+    encryptor = TokenEncryptor()
+    now_epoch = 1_700_000_000
+    now = datetime.fromtimestamp(now_epoch, tz=timezone.utc).replace(tzinfo=None)
+    primary_reset = now_epoch + 3600
+    secondary_reset = now_epoch + 48 * 3600
+
+    # Alphabetically earlier ID + earlier last_selected_at so fallback ties
+    # would otherwise pick the 95% account if both clamped to 100%.
+    account_95 = Account(
+        id="acc_a_plus_95",
+        email="plus95@example.com",
+        plan_type="plus",
+        access_token_encrypted=encryptor.encrypt("access-95"),
+        refresh_token_encrypted=encryptor.encrypt("refresh-95"),
+        id_token_encrypted=encryptor.encrypt("id-95"),
+        last_refresh=now,
+        status=AccountStatus.ACTIVE,
+        deactivation_reason=None,
+    )
+    account_38 = Account(
+        id="acc_z_plus_38",
+        email="plus38@example.com",
+        plan_type="plus",
+        access_token_encrypted=encryptor.encrypt("access-38"),
+        refresh_token_encrypted=encryptor.encrypt("refresh-38"),
+        id_token_encrypted=encryptor.encrypt("id-38"),
+        last_refresh=now,
+        status=AccountStatus.ACTIVE,
+        deactivation_reason=None,
+    )
+
+    async with SessionLocal() as session:
+        accounts_repo = AccountsRepository(session)
+        usage_repo = UsageRepository(session)
+        await accounts_repo.upsert(account_95)
+        await accounts_repo.upsert(account_38)
+
+        for account_id, primary_used, secondary_used in (
+            (account_95.id, 10.0, 95.0),
+            (account_38.id, 10.0, 38.0),
+        ):
+            await usage_repo.add_entry(
+                account_id=account_id,
+                used_percent=primary_used,
+                window="primary",
+                reset_at=primary_reset,
+                window_minutes=300,
+                recorded_at=now,
+            )
+            await usage_repo.add_entry(
+                account_id=account_id,
+                used_percent=secondary_used,
+                window="secondary",
+                reset_at=secondary_reset,
+                window_minutes=10080,
+                recorded_at=now,
+            )
+
+    balancer = LoadBalancer(_repo_factory, clock=_VirtualClock(float(now_epoch)))
+    caps = AccountConcurrencyCaps(response_create_limit=8, stream_limit=8)
+    lease_95 = await balancer.acquire_account_lease(
+        account_95.id,
+        kind="stream",
+        estimated_tokens=10_240.0,
+        concurrency_caps=caps,
+    )
+    lease_38 = await balancer.acquire_account_lease(
+        account_38.id,
+        kind="stream",
+        estimated_tokens=10_240.0,
+        concurrency_caps=caps,
+    )
+    assert lease_95 is not None
+    assert lease_38 is not None
+    balancer._runtime[account_95.id].last_selected_at = float(now_epoch - 600)
+    balancer._runtime[account_38.id].last_selected_at = float(now_epoch - 10)
+
+    try:
+        for _ in range(10):
+            selection = await balancer.select_account(
+                routing_strategy="relative_availability",
+                relative_availability_power=2.0,
+                relative_availability_top_k=5,
+                lease_kind="stream",
+                estimated_lease_tokens=10_240.0,
+                concurrency_caps=caps,
+            )
+            assert selection.account is not None
+            assert selection.account.id == account_38.id
+            await balancer.release_account_lease(selection.lease)
+
+        async with SessionLocal() as session:
+            await StickySessionsRepository(session).upsert(
+                "thread-95",
+                account_95.id,
+                kind=StickySessionKind.PROMPT_CACHE,
+            )
+        reallocated = await balancer.select_account(
+            sticky_key="thread-95",
+            sticky_kind=StickySessionKind.PROMPT_CACHE,
+            reallocate_sticky=False,
+            routing_strategy="relative_availability",
+            relative_availability_power=2.0,
+            relative_availability_top_k=5,
+            budget_threshold_pct=95.0,
+            secondary_budget_threshold_pct=95.0,
+            lease_kind="stream",
+            estimated_lease_tokens=10_240.0,
+            concurrency_caps=caps,
+        )
+        assert reallocated.account is not None
+        assert reallocated.account.id == account_38.id
+        await balancer.release_account_lease(reallocated.lease)
+    finally:
+        await balancer.release_account_lease(lease_95)
+        await balancer.release_account_lease(lease_38)

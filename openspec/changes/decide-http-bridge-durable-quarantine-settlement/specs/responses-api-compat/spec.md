@@ -2,10 +2,13 @@
 
 ### Requirement: Durable first-touch reconciliation requires current evidence
 
-If first-touch durable quarantine reconciliation is enabled, revocation MUST
-require successful settlement and fresh-anchor registration. The accepted
-durable row MUST be current, zero-failure and free of abandonment tombstones.
-Revocation MUST preserve newer local and independent weaker evidence.
+If the proposed first-touch durable quarantine recovery path is used, revocation
+MUST require successful settlement and fresh-anchor registration on a current,
+zero-failure durable row with no abandonment tombstones, while preserving
+newer local and independent weaker evidence. Existing remote-recovery
+reconciliation MUST still revoke stale poison after accepting an
+`anchor_superseded` or below-threshold non-poison replacement, including rows
+with positive failure counts.
 
 #### Scenario: A next request observes a clean durable row
 

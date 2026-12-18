@@ -201,6 +201,9 @@ describe("RequestLogsResponseSchema", () => {
           model: "gpt-5.1",
           transport: "websocket",
           upstreamProxyRouteMode: "account_bound",
+            stickyKeySource: "thread_header",
+            stickyKind: "prompt_cache",
+            stickyKeyHash: "safe-hash",
           upstreamProxyPoolId: "pool-1",
           upstreamProxyEndpointId: "endpoint-1",
           upstreamProxyFallbackUsed: true,
@@ -246,6 +249,9 @@ describe("RequestLogsResponseSchema", () => {
     expect(parsed.requests[0]?.planType).toBe("plus");
     expect(parsed.requests[0]?.transport).toBe("websocket");
     expect(parsed.requests[0]?.upstreamProxyRouteMode).toBe("account_bound");
+      expect(parsed.requests[0]?.stickyKeySource).toBe("thread_header");
+      expect(parsed.requests[0]?.stickyKind).toBe("prompt_cache");
+      expect(parsed.requests[0]?.stickyKeyHash).toBe("safe-hash");
     expect(parsed.requests[0]?.upstreamProxyPoolId).toBe("pool-1");
     expect(parsed.requests[0]?.upstreamProxyEndpointId).toBe("endpoint-1");
     expect(parsed.requests[0]?.upstreamProxyFallbackUsed).toBe(true);
@@ -321,6 +327,31 @@ describe("RequestLogsResponseSchema", () => {
     });
 
     expect(parsed.requests[0]?.requestKind).toBe("limit_warmup");
+  });
+
+  it("accepts mixed inference and context request pages, including failed context operations", () => {
+    const requests = [
+      { requestId: "req-inference", requestKind: "normal", status: "ok", model: "gpt-6-astra" },
+      { requestId: "req-notes", requestKind: "codex_context", status: "ok", model: "" },
+      { requestId: "req-history-error", requestKind: "codex_context", status: "error", model: "" },
+    ].map((request) => ({
+      requestedAt: ISO,
+      accountId: null,
+      errorCode: null,
+      errorMessage: null,
+      tokens: null,
+      cachedInputTokens: null,
+      reasoningEffort: null,
+      costUsd: null,
+      latencyMs: 42,
+      ...request,
+    }));
+
+    const parsed = RequestLogsResponseSchema.parse({ requests, total: 4, hasMore: true });
+
+    expect(parsed.requests).toMatchObject(requests);
+    expect(parsed.total).toBe(4);
+    expect(parsed.hasMore).toBe(true);
   });
 
   it("accepts realtime live websocket request rows", () => {

@@ -6,6 +6,22 @@ import { createAccountSummary } from "@/test/mocks/factories";
 
 const BOTH = "both";
 
+describe("subscription days sorting", () => {
+  it("sorts expiry dates in both directions, keeping unknown dates last and input unchanged", () => {
+    const accounts = [
+      createAccountSummary({ accountId: "unknown", subscriptionExpiresOn: null }),
+      createAccountSummary({ accountId: "later", subscriptionExpiresOn: "2026-12-24" }),
+      createAccountSummary({ accountId: "expired", subscriptionExpiresOn: "2020-01-01" }),
+      createAccountSummary({ accountId: "sooner", subscriptionExpiresOn: "2026-11-30" }),
+    ];
+    expect(sortAccountsForDisplay(accounts, BOTH, "subscription_asc" as AccountSortMode).map(a => a.accountId))
+      .toEqual(["expired", "sooner", "later", "unknown"]);
+    expect(sortAccountsForDisplay(accounts, BOTH, "subscription_desc" as AccountSortMode).map(a => a.accountId))
+      .toEqual(["later", "sooner", "expired", "unknown"]);
+    expect(accounts.map(a => a.accountId)).toEqual(["unknown", "later", "expired", "sooner"]);
+  });
+});
+
 describe("sortAccountsForDisplay — most_reset_credits", () => {
   it("uses most reset credits as the default sort mode", () => {
     expect(DEFAULT_ACCOUNT_SORT_MODE).toBe("most_reset_credits");

@@ -90,6 +90,7 @@ class ApiKeysRepositoryProtocol(Protocol):
         name: str | _Unset = ...,
         allowed_models: str | None | _Unset = ...,
         apply_to_codex_model: bool | _Unset = ...,
+        auto_enable_astra_notes: bool | _Unset = ...,
         enforced_model: str | None | _Unset = ...,
         enforced_reasoning_effort: str | None | _Unset = ...,
         allowed_reasoning_efforts: str | None | _Unset = ...,
@@ -168,6 +169,14 @@ class ApiKeysRepositoryProtocol(Protocol):
     ) -> None: ...
 
     async def get_usage_reservation(self, reservation_id: str) -> UsageReservationData | None: ...
+
+    async def update_reservation_item_reserved_delta(
+        self,
+        reservation_id: str,
+        *,
+        limit_id: int,
+        reserved_delta: int,
+    ) -> None: ...
 
     async def transition_usage_reservation_status(
         self,
@@ -283,6 +292,7 @@ class ApiKeyCreateData:
     name: str
     allowed_models: list[str] | None
     apply_to_codex_model: bool = False
+    auto_enable_astra_notes: bool = False
     enforced_model: str | None = None
     enforced_reasoning_effort: str | None = None
     allowed_reasoning_efforts: list[str] | None = None
@@ -305,6 +315,8 @@ class ApiKeyUpdateData:
     allowed_models_set: bool = False
     apply_to_codex_model: bool | None = None
     apply_to_codex_model_set: bool = False
+    auto_enable_astra_notes: bool | None = None
+    auto_enable_astra_notes_set: bool = False
     enforced_model: str | None = None
     enforced_model_set: bool = False
     enforced_reasoning_effort: str | None = None
@@ -349,6 +361,7 @@ class ApiKeyData:
     last_used_at: datetime | None
     allowed_reasoning_efforts: list[str] | None = None
     apply_to_codex_model: bool = False
+    auto_enable_astra_notes: bool = False
     traffic_class: str = TRAFFIC_CLASS_FOREGROUND
     transport_policy_override: str | None = None
     thread_cache_identity_override: str | None = None
@@ -510,6 +523,7 @@ class ApiKeysService:
             key_prefix=plain_key[:15],
             allowed_models=_serialize_allowed_models(normalized_allowed_models),
             apply_to_codex_model=bool(payload.apply_to_codex_model),
+            auto_enable_astra_notes=payload.auto_enable_astra_notes,
             enforced_model=enforced_model,
             enforced_reasoning_effort=enforced_reasoning_effort,
             allowed_reasoning_efforts=_serialize_allowed_reasoning_efforts(allowed_reasoning_efforts),
@@ -644,6 +658,10 @@ class ApiKeysService:
         else:
             apply_to_codex_model = _UNSET
 
+        auto_enable_astra_notes: bool | _Unset = _UNSET
+        if payload.auto_enable_astra_notes_set and payload.auto_enable_astra_notes is not None:
+            auto_enable_astra_notes = payload.auto_enable_astra_notes
+
         if payload.enforced_reasoning_effort_set:
             enforced_reasoning_effort = _normalize_reasoning_effort(payload.enforced_reasoning_effort)
         else:
@@ -726,6 +744,7 @@ class ApiKeysService:
                 name=_normalize_name(payload.name or "") if payload.name_set else _UNSET,
                 allowed_models=_serialize_allowed_models(allowed_models) if payload.allowed_models_set else _UNSET,
                 apply_to_codex_model=apply_to_codex_model,
+                auto_enable_astra_notes=auto_enable_astra_notes,
                 enforced_model=enforced_model if payload.enforced_model_set else _UNSET,
                 enforced_reasoning_effort=(
                     enforced_reasoning_effort if payload.enforced_reasoning_effort_set else _UNSET
@@ -788,6 +807,7 @@ class ApiKeysService:
             or payload.name_set
             or payload.allowed_models_set
             or payload.apply_to_codex_model_set
+            or payload.auto_enable_astra_notes_set
             or payload.enforced_model_set
             or payload.enforced_reasoning_effort_set
             or payload.allowed_reasoning_efforts_set
@@ -1024,6 +1044,99 @@ class ApiKeysService:
             model=request_model or "",
             has_applicable_limits=bool(reservation_items),
         )
+
+    async def extend_usage_reservation(
+        self,
+        reservation_id: str,
+        *,
+        request_model: str | None,
+        request_service_tier: str | None = None,
+        request_usage_budget: ApiKeyRequestUsageBudget | None = None,
+    ) -> None:
+        """Grow a live reservation to a larger budget for the same request.
+
+        Used when the proxy changes what it sends after admission, for example
+        by injecting ``previous_response_id`` into a self-contained body. Each
+        item grows to what admission would reserve for the new budget, within
+        the limit's remaining room, so an admitted request is never refused
+        here. The reservation never shrinks.
+        """
+        for attempt in range(_SQLITE_BUSY_RETRY_ATTEMPTS):
+            try:
+                await self._extend_usage_reservation_once(
+                    reservation_id,
+                    request_model=request_model,
+                    request_service_tier=request_service_tier,
+                    request_usage_budget=request_usage_budget,
+                )
+                return
+            except OperationalError as exc:
+                await self._repository.rollback()
+                if not await should_retry_after_sqlite_lock(
+                    exc,
+                    what="extend_usage_reservation",
+                    attempt=attempt,
+                    max_attempts=_SQLITE_BUSY_RETRY_ATTEMPTS,
+                    base_delay_seconds=_SQLITE_BUSY_RETRY_BASE_SECONDS,
+                ):
+                    raise
+
+        raise RuntimeError("unreachable")
+
+    async def _extend_usage_reservation_once(
+        self,
+        reservation_id: str,
+        *,
+        request_model: str | None,
+        request_service_tier: str | None,
+        request_usage_budget: ApiKeyRequestUsageBudget | None,
+    ) -> None:
+        async with sqlite_writer_section():
+            try:
+                reservation = await self._repository.get_usage_reservation(reservation_id)
+                row = (
+                    await self._repository.get_for_limit_enforcement(reservation.api_key_id)
+                    if reservation is not None and reservation.status == "reserved"
+                    else None
+                )
+                if reservation is None or row is None:
+                    # Settled, released or its key is gone: nothing to grow.
+                    await self._repository.commit()
+                    return
+                limits_by_id = {limit.id: limit for limit in row.limits}
+                normalized_usage_budget = _normalize_request_usage_budget(request_usage_budget)
+                for item in reservation.items:
+                    limit = limits_by_id.get(item.limit_id)
+                    if limit is None or limit.reset_at != item.expected_reset_at:
+                        # The window rolled over since admission; settlement
+                        # skips this item for the same reason.
+                        continue
+                    target = _reserve_budget_for_limit_type(
+                        limit.limit_type,
+                        request_model=request_model,
+                        request_service_tier=request_service_tier,
+                        request_usage_budget=normalized_usage_budget,
+                    )
+                    extra = min(target - item.reserved_delta, limit.max_value - limit.current_value)
+                    if extra <= 0:
+                        continue
+                    result = await self._repository.try_reserve_usage(
+                        limit.id,
+                        delta=extra,
+                        expected_reset_at=item.expected_reset_at,
+                    )
+                    if not result.success:
+                        # A concurrent request took the room first.
+                        continue
+                    await self._repository.update_reservation_item_reserved_delta(
+                        reservation_id,
+                        limit_id=item.limit_id,
+                        reserved_delta=item.reserved_delta + extra,
+                    )
+                await self._repository.commit()
+            except Exception:
+                await self._repository.rollback()
+                raise
 
     async def finalize_usage_reservation(
         self,
@@ -1878,6 +1991,7 @@ def _to_created_data(data: ApiKeyData, key: str) -> ApiKeyCreatedData:
         key_prefix=data.key_prefix,
         allowed_models=data.allowed_models,
         apply_to_codex_model=data.apply_to_codex_model,
+        auto_enable_astra_notes=data.auto_enable_astra_notes,
         enforced_model=data.enforced_model,
         enforced_reasoning_effort=data.enforced_reasoning_effort,
         allowed_reasoning_efforts=data.allowed_reasoning_efforts,
@@ -1915,6 +2029,7 @@ def _to_api_key_data(
         key_prefix=row.key_prefix,
         allowed_models=_deserialize_allowed_models(row.allowed_models),
         apply_to_codex_model=getattr(row, "apply_to_codex_model", False),
+        auto_enable_astra_notes=row.auto_enable_astra_notes,
         enforced_model=_normalize_model_slug(row.enforced_model),
         enforced_reasoning_effort=_normalize_reasoning_effort_lenient(row.enforced_reasoning_effort),
         allowed_reasoning_efforts=_deserialize_allowed_reasoning_efforts(

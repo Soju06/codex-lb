@@ -81,6 +81,27 @@ class TestV1ImageResponse:
         assert dumped["data"][1] == {"b64_json": "d29ybGQ="}
         assert dumped["usage"] == {"input_tokens": 10, "output_tokens": 20, "total_tokens": 30}
 
+    @pytest.mark.parametrize(
+        ("raw_cached_tokens", "expected"),
+        [
+            (12, 12),
+            (12.0, 12),
+            (10**400, 10**400),
+            (True, None),
+            (float("inf"), None),
+            (float("-inf"), None),
+            (float("nan"), None),
+            (1e400, None),
+        ],
+    )
+    def test_usage_cached_tokens_handles_non_finite_and_invalid_values(
+        self,
+        raw_cached_tokens: object,
+        expected: int | None,
+    ) -> None:
+        usage = V1ImageUsage.model_construct(input_tokens_details={"cached_tokens": raw_cached_tokens})
+        assert usage.cached_tokens == expected
+
 
 # ---------------------------------------------------------------------------
 # is_supported_image_model

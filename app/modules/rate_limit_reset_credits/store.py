@@ -25,11 +25,45 @@ class RateLimitResetCreditsStore:
         self._lock = anyio.Lock()
         self._clear_generation = 0
         self._account_generations: dict[str, int] = {}
+        self._compatible_seed_windows: dict[str, tuple[int, int, int]] = {}
 
     async def set(self, account_id: str, snapshot: RateLimitResetCreditsSnapshot) -> None:
         async with self._lock:
             self._snapshots[account_id] = snapshot
+            self._compatible_seed_windows.pop(account_id, None)
             self._bump_account_generation(account_id)
+
+    async def seed_available_count(
+        self,
+        account_id: str,
+        available_count: int,
+        *,
+        expected_generation: int | None = None,
+    ) -> bool:
+        count = max(0, int(available_count))
+        async with self._lock:
+            current_generation = self._generation_for(account_id)
+            if expected_generation is not None and current_generation != expected_generation:
+                return False
+            existing = self._snapshots.get(account_id)
+            if existing is not None and existing.available_count == count:
+                return True
+            prior_window = self._compatible_seed_windows.get(account_id)
+            if prior_window is not None and prior_window[1] == current_generation:
+                base_generation = prior_window[0]
+            else:
+                base_generation = current_generation
+            if existing is None or count == 0 or not any(credit.status == "available" for credit in existing.credits):
+                self._snapshots[account_id] = RateLimitResetCreditsSnapshot(available_count=count)
+            else:
+                self._snapshots[account_id] = existing.model_copy(update={"available_count": count})
+            self._bump_account_generation(account_id)
+            self._compatible_seed_windows[account_id] = (
+                base_generation,
+                self._generation_for(account_id),
+                count,
+            )
+            return True
 
     def generation(self, account_id: str) -> int:
         return self._generation_for(account_id)
@@ -41,9 +75,20 @@ class RateLimitResetCreditsStore:
         expected_generation: int,
     ) -> bool:
         async with self._lock:
-            if self._generation_for(account_id) != expected_generation:
-                return False
+            current_generation = self._generation_for(account_id)
+            if current_generation != expected_generation:
+                seed_window = self._compatible_seed_windows.get(account_id)
+                if seed_window is None:
+                    return False
+                base_generation, seeded_generation, seeded_count = seed_window
+                if (
+                    current_generation != seeded_generation
+                    or expected_generation != base_generation
+                    or snapshot.available_count != seeded_count
+                ):
+                    return False
             self._snapshots[account_id] = snapshot
+            self._compatible_seed_windows.pop(account_id, None)
             self._bump_account_generation(account_id)
             return True
 
@@ -69,6 +114,7 @@ class RateLimitResetCreditsStore:
                     "credits": updated_credits,
                 }
             )
+            self._compatible_seed_windows.pop(account_id, None)
             self._bump_account_generation(account_id)
 
     def get(self, account_id: str) -> RateLimitResetCreditsSnapshot | None:
@@ -78,9 +124,11 @@ class RateLimitResetCreditsStore:
         async with self._lock:
             if account_id is None:
                 self._snapshots.clear()
+                self._compatible_seed_windows.clear()
                 self._clear_generation += 1
                 return
             self._snapshots.pop(account_id, None)
+            self._compatible_seed_windows.pop(account_id, None)
             self._bump_account_generation(account_id)
 
     def _generation_for(self, account_id: str) -> int:

@@ -312,6 +312,18 @@ terminal notification drains the pending set before retirement, so the
 funnels routinely abandon a poisoned anchor with a pre-drain count and no
 request states at all, and nothing is holding the generation there.
 
+When durable HTTP bridge continuity is cleared on the same owner account
+(`rebind_session_account` with `clear_continuity=True` and unchanged
+`account_id`), the repository MUST preserve proxy-synthesized `turn_state`
+aliases (`_is_synthesized_turn_state`) while clearing `latest_response_id`,
+`latest_turn_state`, `previous_response_id` aliases, non-`turn_state` aliases,
+and upstream non-synthesized `turn_state` aliases; cross-account rebinds MUST
+still delete all aliases for the session. Additionally,
+`find_session_by_latest_turn_state` MUST fall back to non-detached,
+non-abandoned `CLOSED` rows (`account_id IS NOT NULL` and
+`continuity_abandoned_at IS NULL`) ranked strictly below `ACTIVE` and
+`DRAINING`.
+
 A settle only removes rows it holds evidence for: the version fence protects a
 row another writer created, and a worker that observed no durable row deletes
 nothing. A worker holding neither a local episode nor a durable

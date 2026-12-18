@@ -3150,6 +3150,302 @@ async def test_v1_responses_http_bridge_previous_response_alias_rejects_service_
 
 
 @pytest.mark.asyncio
+async def test_backend_responses_http_bridge_same_account_poison_abandonment_preserves_synthesized_turn_state(
+    async_client,
+    app_instance,
+    monkeypatch,
+):
+    """Regression for synthesized ``http_turn_*`` lost on same-account poison abandonment.
+
+    Turn 1 emits a proxy-synthesized ``x-codex-turn-state: http_turn_*`` on
+    ``owner``. Same-account durable continuity abandonment clears the response
+    anchor and ``latest_turn_state`` but must retain the synthesized
+    ``turn_state`` alias so a subsequent non-account-neutral retry (with
+    ``previous_response_id=None``) on a multi-account pool still resolves
+    ``owner`` and succeeds with HTTP 200 rather than failing closed with
+    ``502 previous_response_owner_unavailable``.
+    """
+    _install_bridge_settings(monkeypatch, enabled=True)
+    owner_id = await _import_account(
+        async_client,
+        "acc_synth_turn_poison_owner",
+        "synth-turn-poison-owner@example.com",
+    )
+    sibling_id = await _import_account(
+        async_client,
+        "acc_synth_turn_poison_sibling",
+        "synth-turn-poison-sibling@example.com",
+    )
+    owner = await _get_account(owner_id)
+    sibling = await _get_account(sibling_id)
+    assert owner.status == AccountStatus.ACTIVE
+    assert sibling.status == AccountStatus.ACTIVE
+
+    turn1_upstream = _FakeBridgeUpstreamWebSocket("resp_synth_poison_t1")
+    recovered_upstream = _FakeBridgeUpstreamWebSocket("resp_synth_recovered")
+    owner_upstreams: deque[_FakeBridgeUpstreamWebSocket] = deque([turn1_upstream, recovered_upstream])
+    connect_calls: list[str | None] = []
+    turn_phase = 1
+
+    async def fake_select_account_with_budget(self, deadline, *, request_id, kind, **kwargs):
+        del self, deadline, request_id, kind
+        preferred = kwargs.get("preferred_account_id")
+        if preferred == owner.id:
+            return AccountSelection(account=owner, error_message=None, error_code=None)
+        if preferred == sibling.id:
+            return AccountSelection(account=sibling, error_message=None, error_code=None)
+        if turn_phase == 1:
+            return AccountSelection(account=owner, error_message=None, error_code=None)
+        return AccountSelection(account=sibling, error_message=None, error_code=None)
+
+    async def fake_ensure_fresh_with_budget(self, target, *, force=False, timeout_seconds):
+        del self, force, timeout_seconds
+        return target
+
+    async def fake_connect_responses_websocket(
+        headers,
+        access_token,
+        account_id_header,
+        *,
+        base_url=None,
+        session=None,
+    ):
+        del headers, access_token, base_url, session
+        connect_calls.append(account_id_header)
+        assert account_id_header == owner.chatgpt_account_id
+        return owner_upstreams.popleft()
+
+    async def fail_legacy_stream(*args, **kwargs):
+        del args, kwargs
+        raise AssertionError("legacy core_stream_responses path must not be used when HTTP bridge is enabled")
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_select_account_with_budget", fake_select_account_with_budget)
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fake_ensure_fresh_with_budget)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", fake_connect_responses_websocket)
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fail_legacy_stream)
+
+    codex_headers = {
+        "User-Agent": "codex-tui/0.163.0 (Ubuntu 24.4.0; x86_64)",
+        "originator": "codex_cli_rs",
+        "thread-id": "thread-synth-turn-poison-abandon",
+        "session_id": "sid-synth-turn-poison-abandon",
+    }
+    history = [{"role": "user", "content": "Run echo tool"}]
+    turn1_events, turn1_headers = await _collect_sse_events_with_headers(
+        async_client,
+        "/backend-api/codex/responses",
+        json_body={
+            "model": "gpt-5.1",
+            "instructions": "Return exactly OK.",
+            "input": history,
+            "prompt_cache_key": "thread-synth-turn-poison-abandon",
+            "stream": True,
+        },
+        headers=codex_headers,
+    )
+    _assert_single_response_lifecycle_completed(turn1_events)
+    synthesized_turn_state = turn1_headers.get("x-codex-turn-state")
+    assert synthesized_turn_state is not None and synthesized_turn_state.startswith("http_turn_")
+
+    service = get_proxy_service_for_app(app_instance)
+    assert await service.drain_persistence_tasks(timeout_seconds=_TEST_SYNC_TIMEOUT_SECONDS)
+
+    async with service._http_bridge_lock:
+        live_sessions = list(service._http_bridge_sessions.values())
+    assert len(live_sessions) == 1
+    live_session = live_sessions[0]
+
+    cleared = await http_bridge_upstream_events_module._abandon_durable_http_bridge_continuity(
+        service,
+        live_session,
+        detail="repeated_zero_event_stream_incomplete",
+        settle_circuit=False,
+    )
+    assert cleared is True
+
+    async with service._http_bridge_lock:
+        service._http_bridge_sessions.clear()
+        service._http_bridge_turn_state_index.clear()
+        service._http_bridge_previous_response_index.clear()
+    await service._close_http_bridge_session(live_session, release_durable_session=True)
+
+    turn_phase = 2
+    full_resend_with_tool = [
+        *history,
+        {"id": "ctc_synth_1", "type": "custom_tool_call", "call_id": "call-synth-1", "name": "echo", "input": "x"},
+        {"type": "custom_tool_call_output", "call_id": "call-synth-1", "output": "ok"},
+        {"role": "user", "content": "Continue"},
+    ]
+    retry_headers = {**codex_headers, "x-codex-turn-state": synthesized_turn_state}
+    turn2_events = await _collect_sse_events(
+        async_client,
+        "/backend-api/codex/responses",
+        json_body={
+            "model": "gpt-5.1",
+            "instructions": "Return exactly OK.",
+            "input": full_resend_with_tool,
+            "prompt_cache_key": "thread-synth-turn-poison-abandon",
+            "stream": True,
+        },
+        headers=retry_headers,
+    )
+    _assert_single_response_lifecycle_completed(turn2_events)
+    assert connect_calls == [owner.chatgpt_account_id, owner.chatgpt_account_id]
+    assert len(recovered_upstream.sent_text) == 1
+    assert "previous_response_id" not in json.loads(recovered_upstream.sent_text[0])
+
+
+@pytest.mark.asyncio
+async def test_backend_responses_http_bridge_orphaned_closed_row_recovers_via_latest_turn_state(
+    async_client,
+    app_instance,
+    monkeypatch,
+):
+    """Recovery for already-orphaned ``CLOSED`` rows holding ``latest_turn_state``.
+
+    Simulates a pre-fix ``CLOSED`` row whose alias rows were deleted while
+    ``latest_turn_state`` and ``account_id`` remain set and ``latest_response_id``
+    was cleared. A non-account-neutral retry echoing that synthesized
+    ``x-codex-turn-state`` on a multi-account pool must resolve ``owner`` via
+    ``find_session_by_latest_turn_state`` and succeed with HTTP 200.
+    """
+    from sqlalchemy import delete, update
+
+    from app.db.models import HttpBridgeSessionAlias, HttpBridgeSessionRecord
+
+    _install_bridge_settings(monkeypatch, enabled=True)
+    owner_id = await _import_account(
+        async_client,
+        "acc_orphaned_closed_owner",
+        "orphaned-closed-owner@example.com",
+    )
+    sibling_id = await _import_account(
+        async_client,
+        "acc_orphaned_closed_sibling",
+        "orphaned-closed-sibling@example.com",
+    )
+    owner = await _get_account(owner_id)
+    sibling = await _get_account(sibling_id)
+    assert owner.status == AccountStatus.ACTIVE
+    assert sibling.status == AccountStatus.ACTIVE
+
+    turn1_upstream = _FakeBridgeUpstreamWebSocket("resp_orphaned_closed_t1")
+    recovered_upstream = _FakeBridgeUpstreamWebSocket("resp_orphaned_closed_t2")
+    owner_upstreams: deque[_FakeBridgeUpstreamWebSocket] = deque([turn1_upstream, recovered_upstream])
+    connect_calls: list[str | None] = []
+    turn_phase = 1
+
+    async def fake_select_account_with_budget(self, deadline, *, request_id, kind, **kwargs):
+        del self, deadline, request_id, kind
+        preferred = kwargs.get("preferred_account_id")
+        if preferred == owner.id:
+            return AccountSelection(account=owner, error_message=None, error_code=None)
+        if preferred == sibling.id:
+            return AccountSelection(account=sibling, error_message=None, error_code=None)
+        if turn_phase == 1:
+            return AccountSelection(account=owner, error_message=None, error_code=None)
+        return AccountSelection(account=sibling, error_message=None, error_code=None)
+
+    async def fake_ensure_fresh_with_budget(self, target, *, force=False, timeout_seconds):
+        del self, force, timeout_seconds
+        return target
+
+    async def fake_connect_responses_websocket(
+        headers,
+        access_token,
+        account_id_header,
+        *,
+        base_url=None,
+        session=None,
+    ):
+        del headers, access_token, base_url, session
+        connect_calls.append(account_id_header)
+        assert account_id_header == owner.chatgpt_account_id
+        return owner_upstreams.popleft()
+
+    async def fail_legacy_stream(*args, **kwargs):
+        del args, kwargs
+        raise AssertionError("legacy core_stream_responses path must not be used when HTTP bridge is enabled")
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_select_account_with_budget", fake_select_account_with_budget)
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fake_ensure_fresh_with_budget)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", fake_connect_responses_websocket)
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fail_legacy_stream)
+
+    codex_headers = {
+        "User-Agent": "codex-tui/0.163.0 (Ubuntu 24.4.0; x86_64)",
+        "originator": "codex_cli_rs",
+        "thread-id": "thread-orphaned-closed-turn-state",
+        "session_id": "sid-orphaned-closed-turn-state",
+    }
+    history = [{"role": "user", "content": "Run echo tool"}]
+    turn1_events, turn1_headers = await _collect_sse_events_with_headers(
+        async_client,
+        "/backend-api/codex/responses",
+        json_body={
+            "model": "gpt-5.1",
+            "instructions": "Return exactly OK.",
+            "input": history,
+            "prompt_cache_key": "thread-orphaned-closed-turn-state",
+            "stream": True,
+        },
+        headers=codex_headers,
+    )
+    _assert_single_response_lifecycle_completed(turn1_events)
+    synthesized_turn_state = turn1_headers.get("x-codex-turn-state")
+    assert synthesized_turn_state is not None and synthesized_turn_state.startswith("http_turn_")
+
+    service = get_proxy_service_for_app(app_instance)
+    assert await service.drain_persistence_tasks(timeout_seconds=_TEST_SYNC_TIMEOUT_SECONDS)
+
+    async with service._http_bridge_lock:
+        live_sessions = list(service._http_bridge_sessions.values())
+        service._http_bridge_sessions.clear()
+        service._http_bridge_turn_state_index.clear()
+        service._http_bridge_previous_response_index.clear()
+    for live_session in live_sessions:
+        await service._close_http_bridge_session(live_session, release_durable_session=True)
+
+    assert len(live_sessions) == 1
+    durable_session_id = live_sessions[0].durable_session_id
+    assert durable_session_id is not None
+
+    async with SessionLocal() as db:
+        await db.execute(delete(HttpBridgeSessionAlias).where(HttpBridgeSessionAlias.session_id == durable_session_id))
+        await db.execute(
+            update(HttpBridgeSessionRecord)
+            .where(HttpBridgeSessionRecord.id == durable_session_id)
+            .values(latest_response_id=None, latest_turn_state=synthesized_turn_state)
+        )
+        await db.commit()
+
+    turn_phase = 2
+    full_resend_with_tool = [
+        *history,
+        {"id": "ctc_orphan_1", "type": "custom_tool_call", "call_id": "call-orphan-1", "name": "echo", "input": "x"},
+        {"type": "custom_tool_call_output", "call_id": "call-orphan-1", "output": "ok"},
+        {"role": "user", "content": "Continue"},
+    ]
+    retry_headers = {**codex_headers, "x-codex-turn-state": synthesized_turn_state}
+    turn2_events = await _collect_sse_events(
+        async_client,
+        "/backend-api/codex/responses",
+        json_body={
+            "model": "gpt-5.1",
+            "instructions": "Return exactly OK.",
+            "input": full_resend_with_tool,
+            "prompt_cache_key": "thread-orphaned-closed-turn-state",
+            "stream": True,
+        },
+        headers=retry_headers,
+    )
+    _assert_single_response_lifecycle_completed(turn2_events)
+    assert connect_calls == [owner.chatgpt_account_id, owner.chatgpt_account_id]
+    assert len(recovered_upstream.sent_text) == 1
+    assert "previous_response_id" not in json.loads(recovered_upstream.sent_text[0])
+
+
+@pytest.mark.asyncio
 async def test_v1_responses_http_bridge_replayed_turn_state_alias_preserves_owner_without_rekeying_session(
     async_client,
     app_instance,

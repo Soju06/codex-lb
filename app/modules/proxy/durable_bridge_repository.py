@@ -36,6 +36,7 @@ from app.db.models import (
 )
 from app.db.session import sqlite_writer_section
 from app.modules.proxy.account_eligibility import HARD_OWNER_UNAVAILABLE_STATUSES
+from app.modules.proxy.affinity import _is_synthesized_turn_state
 from app.modules.proxy.continuity import (
     HTTP_BRIDGE_ACCOUNT_NEUTRAL_REPLAY_KEY_PREFIX,
     HTTP_BRIDGE_ACCOUNT_NEUTRAL_REPLAY_KIND,
@@ -1015,10 +1016,21 @@ class DurableBridgeRepository:
             .where(
                 HttpBridgeSessionRecord.latest_turn_state == turn_state,
                 HttpBridgeSessionRecord.api_key_scope == api_key_scope,
-                HttpBridgeSessionRecord.state.in_((HttpBridgeSessionState.ACTIVE, HttpBridgeSessionState.DRAINING)),
+                or_(
+                    HttpBridgeSessionRecord.state.in_((HttpBridgeSessionState.ACTIVE, HttpBridgeSessionState.DRAINING)),
+                    and_(
+                        HttpBridgeSessionRecord.state == HttpBridgeSessionState.CLOSED,
+                        HttpBridgeSessionRecord.account_id.is_not(None),
+                        HttpBridgeSessionRecord.continuity_abandoned_at.is_(None),
+                    ),
+                ),
             )
             .order_by(
-                case((HttpBridgeSessionRecord.state == HttpBridgeSessionState.ACTIVE, 0), else_=1),
+                case(
+                    (HttpBridgeSessionRecord.state == HttpBridgeSessionState.ACTIVE, 0),
+                    (HttpBridgeSessionRecord.state == HttpBridgeSessionState.DRAINING, 1),
+                    else_=2,
+                ),
                 HttpBridgeSessionRecord.last_seen_at.desc(),
                 HttpBridgeSessionRecord.updated_at.desc(),
             )
@@ -1394,7 +1406,15 @@ class DurableBridgeRepository:
                 HttpBridgeSessionRecord.owner_instance_id == instance_id,
                 HttpBridgeSessionRecord.owner_epoch == owner_epoch,
             ]
+            existing_account_id: str | None = None
             if clear_continuity:
+                existing_row = (
+                    await self._session.execute(select(HttpBridgeSessionRecord.account_id).where(*conditions))
+                ).first()
+                if existing_row is None:
+                    await self._session.commit()
+                    return False
+                existing_account_id = existing_row[0]
                 values.update(
                     latest_turn_state=None,
                     latest_response_id=None,
@@ -1413,10 +1433,15 @@ class DurableBridgeRepository:
                     else:
                         conditions.append(HttpBridgeSessionRecord.latest_turn_state == expected_latest_turn_state)
             result = await self._session.execute(update(HttpBridgeSessionRecord).where(*conditions).values(**values))
-            if clear_continuity and bool(getattr(result, "rowcount", 0)):
-                await self._clear_aliases_for_session(session_id)
+            updated = bool(getattr(result, "rowcount", 0))
+            if clear_continuity and updated:
+                same_account = existing_account_id is not None and existing_account_id == account_id
+                await self._clear_aliases_for_session(
+                    session_id,
+                    preserve_synthesized_turn_states=same_account,
+                )
             await self._session.commit()
-        return bool(getattr(result, "rowcount", 0))
+        return updated
 
     async def release_session(
         self,
@@ -4447,10 +4472,38 @@ class DurableBridgeRepository:
         result = await self._session.execute(statement)
         return result.scalar_one_or_none() is not None
 
-    async def _clear_aliases_for_session(self, session_id: str) -> None:
+    async def _clear_aliases_for_session(
+        self,
+        session_id: str,
+        *,
+        preserve_synthesized_turn_states: bool = False,
+    ) -> None:
+        if not preserve_synthesized_turn_states:
+            await self._session.execute(
+                delete(HttpBridgeSessionAlias).where(HttpBridgeSessionAlias.session_id == session_id)
+            )
+            return
         await self._session.execute(
-            delete(HttpBridgeSessionAlias).where(HttpBridgeSessionAlias.session_id == session_id)
+            delete(HttpBridgeSessionAlias).where(
+                HttpBridgeSessionAlias.session_id == session_id,
+                HttpBridgeSessionAlias.alias_kind != "turn_state",
+            )
         )
+        turn_state_rows = (
+            await self._session.execute(
+                select(HttpBridgeSessionAlias.id, HttpBridgeSessionAlias.alias_value).where(
+                    HttpBridgeSessionAlias.session_id == session_id,
+                    HttpBridgeSessionAlias.alias_kind == "turn_state",
+                )
+            )
+        ).all()
+        non_synthesized_ids = [
+            row_id for row_id, alias_value in turn_state_rows if not _is_synthesized_turn_state(alias_value)
+        ]
+        if non_synthesized_ids:
+            await self._session.execute(
+                delete(HttpBridgeSessionAlias).where(HttpBridgeSessionAlias.id.in_(non_synthesized_ids))
+            )
 
 
 async def missing_durable_bridge_tables(session: AsyncSession) -> tuple[str, ...]:

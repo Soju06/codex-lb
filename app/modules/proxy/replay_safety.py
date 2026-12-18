@@ -913,6 +913,156 @@ def responses_input_suffix_has_response_owned_prefix_settling_output_ids(
     )
 
 
+def responses_untrimmed_suffix_has_same_owner_full_history_context(
+    input_items: list[JsonValue],
+    *,
+    stored_count: int,
+    pending_tool_calls: Mapping[str, str] | None = None,
+) -> bool:
+    """Return whether an untrimmed suffix extending a stored prefix retains prior context.
+
+    Used when codex-lb itself injected ``previous_response_id`` onto an
+    unanchored request and trimmed the matching stored prefix: normal Codex
+    multi-turn histories with mid-conversation developer controls, output
+    annotations, or parallel tool calls can fail the strict account-neutral
+    prefix parser even though the client sent the full history. User-only
+    resends without prior assistant/reasoning/tool-output context still fail
+    closed, suffix tool outputs settling prefix or manifest calls with
+    response-owned ``id`` fields remain rejected, and every pending tool call
+    in ``pending_tool_calls`` must be settled across the prefix and suffix.
+    """
+
+    if stored_count <= 0 or len(input_items) <= stored_count:
+        return False
+    suffix = input_items[stored_count:]
+    has_prior_context = any(
+        isinstance(item, dict)
+        and (
+            (item.get("type") in (None, "message") and item.get("role") == "assistant")
+            or (item.get("type") in _TOOL_CALL_TYPE_BY_OUTPUT_TYPE and not _is_host_automation_heartbeat_input(item))
+            or item.get("type") in {"reasoning", "compaction", "agent_message"}
+        )
+        for item in suffix
+    )
+    if not has_prior_context:
+        return False
+    prefix_pending_calls: dict[str, str] = {}
+    prefix_seen_call_ids: set[str] = set()
+    for item in input_items[:stored_count]:
+        if not isinstance(item, dict):
+            continue
+        item_type = item.get("type")
+        call_id = item.get("call_id")
+        if not isinstance(item_type, str) or not _is_nonblank_string(call_id):
+            continue
+        call_id_str = cast(str, call_id)
+        if item_type in _TOOL_CALL_TYPES:
+            prefix_seen_call_ids.add(call_id_str)
+            prefix_pending_calls[call_id_str] = item_type
+        elif (resolved_call_type := _TOOL_CALL_TYPE_BY_OUTPUT_TYPE.get(item_type)) is not None and not (
+            _is_host_automation_heartbeat_input(item)
+        ):
+            if prefix_pending_calls.get(call_id_str) == resolved_call_type:
+                prefix_pending_calls.pop(call_id_str, None)
+    if _suffix_has_response_owned_prefix_settling_output_ids(
+        suffix,
+        prefix_pending=prefix_pending_calls,
+        pending_tool_calls=pending_tool_calls,
+    ):
+        return False
+    if pending_tool_calls is None:
+        # Without a persisted manifest, tool calls/outputs (or reasoning-only
+        # fragments) cannot prove no parallel call was omitted unless a later
+        # completed assistant message closes the tool loop.
+        if prefix_pending_calls:
+            return False
+        retained_assistant_after_tools = False
+        open_suffix_calls: dict[str, str] = {}
+        for item in suffix:
+            if not isinstance(item, dict):
+                continue
+            item_type = item.get("type")
+            if item_type in (None, "message") and item.get("role") == "assistant":
+                if open_suffix_calls:
+                    return False
+                retained_assistant_after_tools = item.get("status") in (None, "completed")
+                continue
+            if not isinstance(item_type, str):
+                continue
+            call_id = item.get("call_id")
+            if item_type in _TOOL_CALL_TYPES:
+                if not _is_nonblank_string(call_id):
+                    return False
+                open_suffix_calls[cast(str, call_id)] = item_type
+                retained_assistant_after_tools = False
+            elif (resolved_call_type := _TOOL_CALL_TYPE_BY_OUTPUT_TYPE.get(item_type)) is not None and not (
+                _is_host_automation_heartbeat_input(item)
+            ):
+                if not _is_nonblank_string(call_id) or open_suffix_calls.get(cast(str, call_id)) != resolved_call_type:
+                    return False
+                open_suffix_calls.pop(cast(str, call_id), None)
+        return retained_assistant_after_tools and not open_suffix_calls
+    expected = {call_id: _manifest_call_type(value) for call_id, value in pending_tool_calls.items()}
+    if prefix_pending_calls:
+        if prefix_pending_calls != expected:
+            return False
+    elif prefix_seen_call_ids & expected.keys():
+        return False
+    pending_in_suffix = dict(prefix_pending_calls)
+    open_manifest_calls: set[str] = {call_id for call_id in prefix_pending_calls if call_id in expected}
+    seen_manifest_calls: dict[str, str] = {}
+    settled_manifest_calls: dict[str, str] = {}
+    for item in suffix:
+        if not isinstance(item, dict):
+            continue
+        item_type = item.get("type")
+        if item_type in (None, "message") and item.get("role") == "assistant":
+            if open_manifest_calls:
+                return False
+            continue
+        if not isinstance(item_type, str):
+            continue
+        call_id = item.get("call_id")
+        if not _is_nonblank_string(call_id):
+            if item_type in _TOOL_CALL_TYPES:
+                return False
+            continue
+        call_id_str = cast(str, call_id)
+        if item_type in _TOOL_CALL_TYPES:
+            if call_id_str in expected:
+                if (
+                    prefix_pending_calls
+                    or call_id_str in seen_manifest_calls
+                    or call_id_str in prefix_seen_call_ids
+                    or item.get("status") not in (None, "completed")
+                ):
+                    return False
+                seen_manifest_calls[call_id_str] = item_type
+                open_manifest_calls.add(call_id_str)
+            pending_in_suffix[call_id_str] = item_type
+        elif (resolved_call_type := _TOOL_CALL_TYPE_BY_OUTPUT_TYPE.get(item_type)) is not None and not (
+            _is_host_automation_heartbeat_input(item)
+        ):
+            if pending_in_suffix.get(call_id_str) == resolved_call_type and item.get("status") in (
+                None,
+                "completed",
+                "failed",
+            ):
+                pending_in_suffix.pop(call_id_str, None)
+                if call_id_str in expected:
+                    if call_id_str in settled_manifest_calls:
+                        return False
+                    settled_manifest_calls[call_id_str] = resolved_call_type
+                    open_manifest_calls.discard(call_id_str)
+            elif call_id_str in expected:
+                return False
+    if pending_in_suffix:
+        return False
+    if prefix_pending_calls:
+        return settled_manifest_calls == expected
+    return seen_manifest_calls == expected and settled_manifest_calls == expected
+
+
 def _is_same_owner_agent_message(item: JsonValue) -> bool:
     """Recognize opaque Codex subagent input without claiming account portability."""
     if not isinstance(item, dict) or item.get("type") != "agent_message":

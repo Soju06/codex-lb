@@ -24425,6 +24425,411 @@ async def test_v1_responses_http_bridge_routes_backed_off_hard_continuity_owner(
     assert json.loads(owner_turn2_upstream.sent_text[0])["previous_response_id"] == first_response_id
 
 
+def _completed_response_id_from_sse(response_text: str) -> str:
+    return next(
+        json.loads(line[6:])["response"]["id"]
+        for line in response_text.splitlines()
+        if line.startswith("data: ")
+        and line[6:] != "[DONE]"
+        and json.loads(line[6:]).get("type") == "response.completed"
+    )
+
+
+@pytest.mark.asyncio
+async def test_native_codex_mid_turn_steer_replaces_retiring_bridge_session_on_same_account(
+    async_client,
+    app_instance,
+    monkeypatch,
+) -> None:
+    """A mid-turn steer whose checked-out bridge retires pre-submit replaces it on the same account."""
+    _install_bridge_settings(monkeypatch, enabled=True)
+    owner_id = await _import_account(
+        async_client,
+        "acc_http_bridge_steer_retire",
+        "http-bridge-steer-retire@example.com",
+    )
+    owner = await _get_account(owner_id)
+    upstreams = [
+        _FakeBridgeUpstreamWebSocket("resp_steer_t1"),
+        _FakeBridgeUpstreamWebSocket("resp_steer_t2"),
+    ]
+    connect_accounts: list[str] = []
+
+    async def fake_select_account_with_budget(self, deadline, **kwargs):
+        del self, deadline
+        assert kwargs.get("preferred_account_id") in (None, owner.id)
+        assert owner.id not in (kwargs.get("exclude_account_ids") or set())
+        return AccountSelection(account=owner, error_message=None, error_code=None)
+
+    async def fake_ensure_fresh_with_budget(self, target, *, force=False, timeout_seconds):
+        del self, force, timeout_seconds
+        return target
+
+    async def fake_connect_responses_websocket(
+        headers,
+        access_token,
+        account_id_header,
+        *,
+        base_url=None,
+        session=None,
+    ):
+        del headers, access_token, base_url, session
+        connect_accounts.append(account_id_header)
+        return upstreams[len(connect_accounts) - 1]
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_select_account_with_budget", fake_select_account_with_budget)
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fake_ensure_fresh_with_budget)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", fake_connect_responses_websocket)
+
+    headers = {
+        "session_id": "mid-turn-steer-retire-session",
+        "user-agent": "codex_exec/0.153.4",
+    }
+    first_input = [{"role": "user", "content": [{"type": "input_text", "text": "turn 1"}]}]
+    async with _client_reporting_committed_stream_failures(app_instance) as client:
+        first = await client.post(
+            "/backend-api/codex/responses",
+            json={"model": "gpt-5.1", "instructions": "Return exactly OK.", "input": first_input},
+            headers=headers,
+        )
+        assert first.status_code == 200, first.text
+
+        service = get_proxy_service_for_app(app_instance)
+        original_submit = service._submit_http_bridge_request
+        retired_once = False
+
+        async def retire_on_first_steer_submit(session, **kwargs):
+            nonlocal retired_once
+            if not retired_once:
+                retired_once = True
+                session.upstream_control.reconnect_requested = True
+                session.upstream_control.retire_after_drain = True
+                session.closed = True
+            return await original_submit(session, **kwargs)
+
+        monkeypatch.setattr(service, "_submit_http_bridge_request", retire_on_first_steer_submit)
+        steer_input = [
+            *first_input,
+            {
+                "type": "message",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": "OK", "annotations": []}],
+            },
+            {"role": "user", "content": [{"type": "input_text", "text": "steer"}]},
+        ]
+        second = await client.post(
+            "/backend-api/codex/responses",
+            json={"model": "gpt-5.1", "instructions": "Return exactly OK.", "input": steer_input},
+            headers=headers,
+        )
+
+    assert second.status_code == 200, second.text
+    assert _completed_response_id_from_sse(second.text) == "resp_steer_t2_1"
+    assert connect_accounts == [owner.chatgpt_account_id, owner.chatgpt_account_id]
+
+
+@pytest.mark.asyncio
+async def test_native_codex_pre_submit_retiring_refusal_when_replacement_blocked_returns_502_json(
+    async_client,
+    app_instance,
+    monkeypatch,
+) -> None:
+    """When replacement also hits a pre-submit retiring refusal, return HTTP 502 JSON, never empty 200."""
+    _install_bridge_settings(monkeypatch, enabled=True)
+    owner_id = await _import_account(
+        async_client,
+        "acc_http_bridge_steer_blocked",
+        "http-bridge-steer-blocked@example.com",
+    )
+    owner = await _get_account(owner_id)
+    upstreams = [
+        _FakeBridgeUpstreamWebSocket("resp_steer_blocked_t1"),
+        _FakeBridgeUpstreamWebSocket("resp_steer_blocked_t2"),
+    ]
+    connect_calls = 0
+
+    async def fake_select_account_with_budget(self, deadline, **kwargs):
+        del self, deadline, kwargs
+        return AccountSelection(account=owner, error_message=None, error_code=None)
+
+    async def fake_ensure_fresh_with_budget(self, target, *, force=False, timeout_seconds):
+        del self, force, timeout_seconds
+        return target
+
+    async def fake_connect_responses_websocket(
+        headers,
+        access_token,
+        account_id_header,
+        *,
+        base_url=None,
+        session=None,
+    ):
+        del headers, access_token, account_id_header, base_url, session
+        nonlocal connect_calls
+        upstream = upstreams[min(connect_calls, len(upstreams) - 1)]
+        connect_calls += 1
+        return upstream
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_select_account_with_budget", fake_select_account_with_budget)
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fake_ensure_fresh_with_budget)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", fake_connect_responses_websocket)
+
+    headers = {
+        "session_id": "mid-turn-steer-blocked-session",
+        "user-agent": "codex_exec/0.153.4",
+    }
+    first_input = [{"role": "user", "content": [{"type": "input_text", "text": "turn 1"}]}]
+    service = get_proxy_service_for_app(app_instance)
+    original_submit = service._submit_http_bridge_request
+    submit_calls = 0
+
+    async def always_retire_on_steer(session, **kwargs):
+        nonlocal submit_calls
+        submit_calls += 1
+        session.upstream_control.reconnect_requested = True
+        session.upstream_control.retire_after_drain = True
+        session.closed = True
+        async with service._http_bridge_lock:
+            service._http_bridge_sessions.pop(session.key, None)
+        return await original_submit(session, **kwargs)
+
+    async with _client_reporting_committed_stream_failures(app_instance) as client:
+        first = await client.post(
+            "/backend-api/codex/responses",
+            json={"model": "gpt-5.1", "instructions": "Return exactly OK.", "input": first_input},
+            headers=headers,
+        )
+        assert first.status_code == 200, first.text
+
+        monkeypatch.setattr(service, "_submit_http_bridge_request", always_retire_on_steer)
+        second = await client.post(
+            "/backend-api/codex/responses",
+            json={"model": "gpt-5.1", "instructions": "Return exactly OK.", "input": [*first_input, "steer"]},
+            headers=headers,
+        )
+
+    assert second.status_code == 502, f"native client received {second.status_code} with body {second.text!r}"
+    assert second.json()["error"]["code"] == "upstream_unavailable"
+    assert submit_calls == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("poison_quarantined", [False, True])
+async def test_native_codex_proxy_injected_stale_anchor_recovers_with_same_owner_unanchored_replay(
+    async_client,
+    app_instance,
+    monkeypatch,
+    poison_quarantined: bool,
+) -> None:
+    """Unanchored full Codex history trimmed behind a proxy-injected anchor recovers unanchored on the same owner."""
+    _install_bridge_settings(monkeypatch, enabled=True)
+    owner_id = await _import_account(
+        async_client,
+        f"acc_proxy_anchor_replay_{poison_quarantined}",
+        f"proxy-anchor-replay-{poison_quarantined}@example.com",
+    )
+    owner = await _get_account(owner_id)
+    first_upstream = _FakeBridgeUpstreamWebSocket("resp_proxy_injected_dead")
+    rejecting_upstream = _DeniesAnchoredTurnUpstreamWebSocket("resp_proxy_anchor_unused")
+    replay_upstream = _FakeBridgeUpstreamWebSocket("resp_proxy_anchor_recovered")
+    upstreams = [first_upstream, replay_upstream]
+    connect_calls = 0
+
+    async def fake_select_account_with_budget(self, deadline, **kwargs):
+        del self, deadline, kwargs
+        return AccountSelection(account=owner, error_message=None, error_code=None)
+
+    async def fake_ensure_fresh_with_budget(self, target, *, force=False, timeout_seconds):
+        del self, force, timeout_seconds
+        return target
+
+    async def fake_connect_responses_websocket(
+        headers,
+        access_token,
+        account_id_header,
+        *,
+        base_url=None,
+        session=None,
+    ):
+        del headers, access_token, account_id_header, base_url, session
+        nonlocal connect_calls
+        upstream = upstreams[min(connect_calls, len(upstreams) - 1)]
+        connect_calls += 1
+        return upstream
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_select_account_with_budget", fake_select_account_with_budget)
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fake_ensure_fresh_with_budget)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", fake_connect_responses_websocket)
+
+    headers = {
+        "session_id": f"proxy-anchor-replay-session-{poison_quarantined}",
+        "user-agent": "codex_exec/0.153.4",
+    }
+    prefix_history = [
+        {"role": "user", "content": [{"type": "input_text", "text": "turn 1"}]},
+        {"role": "developer", "content": [{"type": "input_text", "text": "<permissions instructions>"}]},
+        {"type": "custom_tool_call", "call_id": "call_pref", "name": "shell", "input": "pwd"},
+        {"type": "custom_tool_call_output", "call_id": "call_pref", "output": "/workspace"},
+    ]
+    full_history = [
+        *prefix_history,
+        {
+            "type": "message",
+            "role": "assistant",
+            "phase": "commentary",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": "Running check.", "annotations": []}],
+        },
+        {"type": "custom_tool_call", "call_id": "call_cur", "name": "shell", "input": "ls"},
+        {"type": "custom_tool_call_output", "call_id": "call_cur", "output": "README.md"},
+        {"role": "user", "content": [{"type": "input_text", "text": "continue"}]},
+    ]
+    service = get_proxy_service_for_app(app_instance)
+
+    async with _client_reporting_committed_stream_failures(app_instance) as client:
+        first = await client.post(
+            "/backend-api/codex/responses",
+            json={"model": "gpt-5.1", "instructions": "Return exactly OK.", "input": prefix_history},
+            headers=headers,
+        )
+        assert first.status_code == 200, first.text
+        assert await service.drain_persistence_tasks(timeout_seconds=_TEST_SYNC_TIMEOUT_SECONDS)
+
+        async with service._http_bridge_lock:
+            live_session = next(iter(service._http_bridge_sessions.values()))
+        await _replace_http_bridge_upstream_reader(
+            service,
+            live_session,
+            cast(proxy_module.UpstreamWebSocket, rejecting_upstream),
+        )
+        if poison_quarantined:
+            http_bridge_quarantine_module._quarantine_http_bridge_session(
+                service,
+                live_session,
+                reason=http_bridge_quarantine_module._HTTP_BRIDGE_QUARANTINE_POISONED_ANCHOR_REASON,
+            )
+
+        second = await client.post(
+            "/backend-api/codex/responses",
+            json={"model": "gpt-5.1", "instructions": "Return exactly OK.", "input": full_history},
+            headers=headers,
+        )
+
+        assert second.status_code == 200, second.text
+        assert _completed_response_id_from_sse(second.text) == "resp_proxy_anchor_recovered_1"
+        replay_frame = json.loads(replay_upstream.sent_text[0])
+        assert "previous_response_id" not in replay_frame
+        expected_effective_history = [item for item in full_history if item.get("role") != "developer"]
+        assert len(replay_frame["input"]) == len(expected_effective_history)
+        if not poison_quarantined:
+            trimmed_frame = json.loads(rejecting_upstream.sent_text[0])
+            assert trimmed_frame.get("previous_response_id") == "resp_proxy_injected_dead_1"
+            assert len(replay_frame["input"]) > len(trimmed_frame["input"])
+        assert replay_frame["input"][0] == full_history[0]
+        assert replay_frame["input"][-1] == full_history[-1]
+
+        third = await client.post(
+            "/backend-api/codex/responses",
+            json={
+                "model": "gpt-5.1",
+                "instructions": "Return exactly OK.",
+                "input": [*full_history, {"role": "user", "content": [{"type": "input_text", "text": "turn 3"}]}],
+            },
+            headers=headers,
+        )
+        assert third.status_code == 200, third.text
+        for frame_text in replay_upstream.sent_text:
+            assert json.loads(frame_text).get("previous_response_id") != "resp_proxy_injected_dead_1"
+
+
+@pytest.mark.asyncio
+async def test_native_codex_client_supplied_dead_anchor_on_poisoned_bridge_still_returns_404(
+    async_client,
+    app_instance,
+    monkeypatch,
+) -> None:
+    """Preserve #2423: client-supplied dead previous_response_id on a poisoned bridge returns 404."""
+    _install_bridge_settings(monkeypatch, enabled=True)
+    owner_id = await _import_account(
+        async_client,
+        "acc_client_dead_anchor_2423",
+        "client-dead-anchor-2423@example.com",
+    )
+    owner = await _get_account(owner_id)
+    first_upstream = _FakeBridgeUpstreamWebSocket("resp_client_anchor_alive")
+    rejecting_upstream = _DeniesAnchoredTurnUpstreamWebSocket("resp_client_anchor_unused")
+    upstreams = [first_upstream, rejecting_upstream]
+    connect_calls = 0
+
+    async def fake_select_account_with_budget(self, deadline, **kwargs):
+        del self, deadline, kwargs
+        return AccountSelection(account=owner, error_message=None, error_code=None)
+
+    async def fake_ensure_fresh_with_budget(self, target, *, force=False, timeout_seconds):
+        del self, force, timeout_seconds
+        return target
+
+    async def fake_connect_responses_websocket(
+        headers,
+        access_token,
+        account_id_header,
+        *,
+        base_url=None,
+        session=None,
+    ):
+        del headers, access_token, account_id_header, base_url, session
+        nonlocal connect_calls
+        upstream = upstreams[min(connect_calls, len(upstreams) - 1)]
+        connect_calls += 1
+        return upstream
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_select_account_with_budget", fake_select_account_with_budget)
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fake_ensure_fresh_with_budget)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", fake_connect_responses_websocket)
+
+    headers = {
+        "session_id": "client-dead-anchor-2423-session",
+        "user-agent": "codex_exec/0.153.4",
+    }
+    service = get_proxy_service_for_app(app_instance)
+    async with _client_reporting_committed_stream_failures(app_instance) as client:
+        first = await client.post(
+            "/backend-api/codex/responses",
+            json={"model": "gpt-5.1", "instructions": "Return exactly OK.", "input": "turn 1"},
+            headers=headers,
+        )
+        assert first.status_code == 200, first.text
+        first_id = _completed_response_id_from_sse(first.text)
+
+        async with service._http_bridge_lock:
+            live_session = next(iter(service._http_bridge_sessions.values()))
+        await _replace_http_bridge_upstream_reader(
+            service,
+            live_session,
+            cast(proxy_module.UpstreamWebSocket, rejecting_upstream),
+        )
+        http_bridge_quarantine_module._quarantine_http_bridge_session(
+            service,
+            live_session,
+            reason=http_bridge_quarantine_module._HTTP_BRIDGE_QUARANTINE_POISONED_ANCHOR_REASON,
+        )
+
+        second = await client.post(
+            "/backend-api/codex/responses",
+            json={
+                "model": "gpt-5.1",
+                "instructions": "Return exactly OK.",
+                "previous_response_id": first_id,
+                "input": "delta follow-up",
+            },
+            headers=headers,
+        )
+
+    assert second.status_code == 404, second.text
+    assert second.json()["error"]["code"] == "bridge_previous_response_not_found"
+
+
 @pytest.mark.asyncio
 async def test_http_bridge_injected_anchor_grows_the_api_key_reservation_before_dispatch(
     async_client, app_instance, monkeypatch

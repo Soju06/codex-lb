@@ -7,6 +7,8 @@ from collections.abc import Callable, Mapping
 from datetime import timedelta
 from typing import Any
 
+import anyio
+
 from app.core.clients.proxy import ProxyResponseError
 from app.core.clock import scheduler_for
 from app.core.config.dashboard_overrides import effective_settings
@@ -60,6 +62,8 @@ from app.modules.proxy._service.http_bridge.service_stubs import (
 )
 from app.modules.proxy._service.observability import _hash_identifier
 from app.modules.proxy._service.support import (
+    _DurableOperationLineage,
+    _ensure_http_bridge_operation_lineage,
     _http_bridge_operation_owner_epoch,
     _HTTPBridgeSession,
     _HTTPBridgeSessionKey,
@@ -1013,6 +1017,7 @@ async def _link_retired_busy_codex_bridge_predecessor(
         or successor.durable_owner_epoch <= predecessor.durable_owner_epoch
     ):
         return
+    lineage = _ensure_http_bridge_operation_lineage(predecessor)
     predecessor.durable_operation_successor = successor
     successor.durable_operation_predecessor_ref = weakref.ref(predecessor)
     promoted_epoch = _http_bridge_operation_owner_epoch(successor)
@@ -1021,6 +1026,10 @@ async def _link_retired_busy_codex_bridge_predecessor(
         or promoted_epoch > predecessor.durable_operation_promoted_epoch
     ):
         predecessor.durable_operation_promoted_epoch = promoted_epoch
+    if lineage is not None:
+        if isinstance(promoted_epoch, int) and promoted_epoch > lineage.promoted_epoch:
+            lineage.promoted_epoch = promoted_epoch
+        successor.durable_operation_lineage = lineage
     advance = getattr(
         getattr(service, "_http_bridge_operation_event_batcher", None),
         "advance_session_owner_epoch",
@@ -1058,15 +1067,37 @@ async def _claim_and_link_durable_http_bridge_session_for_marker(
     if durable_lookup is not None and _http_bridge_allow_durable_takeover(durable_lookup):
         claim_kwargs["record_restart_takeover"] = True
     handoff_event: asyncio.Event | None = None
+    lineage: _DurableOperationLineage | None = None
+    linked = False
     if replaced_busy_predecessor is not None:
         handoff_event = asyncio.Event()
+        lineage = _ensure_http_bridge_operation_lineage(replaced_busy_predecessor)
         replaced_busy_predecessor.pending_replacement_handoff_events.add(handoff_event)
+        if lineage is not None:
+            lineage.pending_handoff_events.add(handoff_event)
     try:
         await _claim_durable_http_bridge_session_for_marker(
             service, key, inflight_future, created_session, **claim_kwargs
         )
         await _link_retired_busy_codex_bridge_predecessor(service, replaced_busy_predecessor, created_session)
+        linked = True
     finally:
         if replaced_busy_predecessor is not None and handoff_event is not None:
-            handoff_event.set()
-            replaced_busy_predecessor.pending_replacement_handoff_events.discard(handoff_event)
+            try:
+                if (
+                    not linked
+                    and replaced_busy_predecessor.durable_session_id is not None
+                    and created_session.durable_session_id == replaced_busy_predecessor.durable_session_id
+                    and isinstance(replaced_busy_predecessor.durable_owner_epoch, int)
+                    and isinstance(created_session.durable_owner_epoch, int)
+                    and created_session.durable_owner_epoch > replaced_busy_predecessor.durable_owner_epoch
+                ):
+                    with anyio.CancelScope(shield=True):
+                        await _link_retired_busy_codex_bridge_predecessor(
+                            service, replaced_busy_predecessor, created_session
+                        )
+            finally:
+                handoff_event.set()
+                replaced_busy_predecessor.pending_replacement_handoff_events.discard(handoff_event)
+                if lineage is not None:
+                    lineage.pending_handoff_events.discard(handoff_event)

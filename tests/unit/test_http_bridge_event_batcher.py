@@ -1066,3 +1066,106 @@ async def test_terminal_append_uses_write_epoch_for_spool_finalization() -> None
         assert durable.finalize_kwargs[0]["owner_epoch"] == 2
     finally:
         await batcher.close()
+
+
+@pytest.mark.asyncio
+async def test_terminal_spool_finalization_retries_when_epoch_advances_after_append() -> None:
+    class _FencedOnceFinalizeDurableBridge(_FakeDurableBridge):
+        def __init__(self) -> None:
+            super().__init__()
+            self.finalize_kwargs: list[dict[str, object]] = []
+
+        async def finalize_operation_event_spool(self, **kwargs) -> bool:
+            self.finalize_kwargs.append(dict(kwargs))
+            return int(kwargs["owner_epoch"]) >= 2
+
+    durable = _FencedOnceFinalizeDurableBridge()
+    batcher = HttpBridgeOperationEventBatcher(
+        durable,
+        max_bytes=1024,
+        batch_size=8,
+        flush_interval_seconds=60.0,
+        max_pending_events=32,
+    )
+    handoff_event = asyncio.Event()
+
+    async def _await_handoff() -> None:
+        await handoff_event.wait()
+
+    try:
+        await _enqueue(batcher, "evt-1")
+        terminal = await batcher.append_terminal_event(
+            operation_id="op-1",
+            session_id="session-1",
+            instance_id="instance-1",
+            owner_epoch=1,
+            event_text="terminal",
+            max_bytes=1024,
+            state="completed",
+            response_id="resp-1",
+            await_handoff=_await_handoff,
+        )
+        assert terminal.persisted is True
+        await asyncio.sleep(0)
+        await batcher.advance_session_owner_epoch(
+            session_id="session-1",
+            instance_id="instance-1",
+            previous_owner_epoch=1,
+            new_owner_epoch=2,
+        )
+        handoff_event.set()
+        for _ in range(20):
+            if len(durable.finalize_kwargs) >= 2:
+                break
+            await asyncio.sleep(0)
+        assert [call["owner_epoch"] for call in durable.finalize_kwargs] == [1, 2]
+    finally:
+        handoff_event.set()
+        await batcher.close()
+
+
+@pytest.mark.asyncio
+async def test_forget_session_owner_epoch_reclaims_only_when_idle() -> None:
+    durable = _FakeDurableBridge()
+    batcher = HttpBridgeOperationEventBatcher(
+        durable,
+        max_bytes=1024,
+        batch_size=8,
+        flush_interval_seconds=60.0,
+        max_pending_events=32,
+    )
+    try:
+        await _enqueue(batcher, "evt-1")
+        await batcher.advance_session_owner_epoch(
+            session_id="session-1",
+            instance_id="instance-1",
+            previous_owner_epoch=1,
+            new_owner_epoch=2,
+        )
+        await batcher.forget_session_owner_epoch(
+            session_id="session-1",
+            instance_id="instance-1",
+            max_owner_epoch=2,
+        )
+        assert ("session-1", "instance-1") in batcher._advanced_session_epochs
+
+        await batcher.append_terminal_event(
+            operation_id="op-1",
+            session_id="session-1",
+            instance_id="instance-1",
+            owner_epoch=1,
+            event_text="terminal",
+            max_bytes=1024,
+            state="completed",
+            response_id="resp-1",
+        )
+        for task in list(batcher._terminal_finalize_tasks):
+            await task
+        await batcher.forget_session_owner_epoch(
+            session_id="session-1",
+            instance_id="instance-1",
+            max_owner_epoch=2,
+        )
+        assert ("session-1", "instance-1") not in batcher._advanced_session_epochs
+    finally:
+        await batcher.close()

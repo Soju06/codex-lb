@@ -2163,14 +2163,53 @@ def _has_http_bridge_replacement_capacity_locked(
     return _http_bridge_capacity_generation_count(service) - evictable_count < max_sessions
 
 
-async def _await_http_bridge_replacement_handoffs(session: "_HTTPBridgeSession | None") -> None:
+async def _await_http_bridge_replacement_handoffs(
+    session: "_HTTPBridgeSession | None",
+    *,
+    timeout: float | None = None,
+) -> None:
     if session is None:
         return
-    while True:
-        handoff_events = getattr(session, "pending_replacement_handoff_events", None)
-        if not handoff_events:
-            return
-        await asyncio.gather(*(event.wait() for event in list(handoff_events)))
+    if timeout is not None and timeout <= 0.0:
+        return
+
+    async def _wait_all() -> None:
+        session_id = getattr(session, "durable_session_id", None)
+        while True:
+            pending_events: list[asyncio.Event] = []
+            seen_events: set[int] = set()
+
+            def _collect(events: Any) -> None:
+                if not events:
+                    return
+                for ev in list(events):
+                    if not ev.is_set() and id(ev) not in seen_events:
+                        seen_events.add(id(ev))
+                        pending_events.append(ev)
+
+            seen_sessions: set[int] = set()
+            curr: Any = session
+            while curr is not None and id(curr) not in seen_sessions:
+                seen_sessions.add(id(curr))
+                curr_sid = getattr(curr, "durable_session_id", None)
+                if session_id is not None and curr_sid is not None and curr_sid != session_id:
+                    break
+                _collect(getattr(curr, "pending_replacement_handoff_events", None))
+                lineage = getattr(curr, "durable_operation_lineage", None)
+                if lineage is not None and (session_id is None or getattr(lineage, "session_id", None) == session_id):
+                    _collect(getattr(lineage, "pending_handoff_events", None))
+                curr = getattr(curr, "durable_operation_successor", None)
+            if not pending_events:
+                return
+            await asyncio.gather(*(event.wait() for event in pending_events))
+
+    if timeout is None:
+        await _wait_all()
+        return
+    try:
+        await asyncio.wait_for(_wait_all(), timeout=timeout)
+    except TimeoutError:
+        return
 
 
 def _plan_http_bridge_lru_capacity_closes(
@@ -3148,6 +3187,16 @@ async def _close_http_bridge_session_resources(
         session.durable_operation_promoted_epoch is None or promoted_epoch > session.durable_operation_promoted_epoch
     ):
         session.durable_operation_promoted_epoch = promoted_epoch
+    durable_session_id = getattr(session, "durable_session_id", None)
+    lineage = getattr(session, "durable_operation_lineage", None)
+    if (
+        lineage is not None
+        and durable_session_id is not None
+        and getattr(lineage, "session_id", None) == durable_session_id
+        and isinstance(promoted_epoch, int)
+        and promoted_epoch > getattr(lineage, "promoted_epoch", 0)
+    ):
+        lineage.promoted_epoch = promoted_epoch
     predecessor_ref = session.durable_operation_predecessor_ref
     predecessor = predecessor_ref() if predecessor_ref is not None else None
     if predecessor is not None and predecessor.durable_operation_successor is session:
@@ -3163,10 +3212,26 @@ async def _close_http_bridge_session_resources(
             predecessor.durable_operation_promoted_epoch = promoted_epoch
     elif successor is not None and not successor.closed:
         successor.durable_operation_predecessor_ref = None
-    for handoff_event in list(getattr(session, "pending_replacement_handoff_events", None) or ()):
-        handoff_event.set()
     session.durable_operation_predecessor_ref = None
     session.durable_operation_successor = None
+    if durable_session_id is not None and isinstance(promoted_epoch, int):
+        has_live_sibling = any(
+            other is not session and getattr(other, "durable_session_id", None) == durable_session_id
+            for collection in (
+                getattr(service, "_http_bridge_sessions", None) or {},
+                getattr(service, "_http_bridge_detached_sessions", None) or (),
+            )
+            for other in (collection.values() if isinstance(collection, Mapping) else collection)
+        )
+        if not has_live_sibling:
+            batcher = getattr(service, "_http_bridge_operation_event_batcher", None)
+            forget = getattr(batcher, "forget_session_owner_epoch", None)
+            if callable(forget):
+                await forget(
+                    session_id=durable_session_id,
+                    instance_id=_service_get_settings().http_responses_session_bridge_instance_id,
+                    max_owner_epoch=promoted_epoch,
+                )
     _log_http_bridge_event(
         "close",
         session.key,
@@ -3704,6 +3769,26 @@ def _http_bridge_retiring_on_detach(session: "_HTTPBridgeSession") -> bool:
         session.upstream_control.reconnect_requested = True
         session.upstream_control.retire_after_drain = True
     return _http_bridge_session_retiring_with_visible_requests(session)
+
+
+def _detach_http_bridge_session_retiring_locked(
+    service: Any,
+    key: "_HTTPBridgeSessionKey",
+    *,
+    expected_session: "_HTTPBridgeSession",
+) -> tuple["_HTTPBridgeSession | None", bool]:
+    """Detach ``expected_session`` under ``_http_bridge_lock`` using live retirement state."""
+    retiring_with_visible_requests = _http_bridge_retiring_on_detach(expected_session)
+    if retiring_with_visible_requests and not expected_session.upstream_control.reconnect_requested:
+        expected_session.upstream_control.reconnect_requested = True
+    detached = service._detach_http_bridge_session_locked(
+        key,
+        expected_session=expected_session,
+        mark_closed=not retiring_with_visible_requests,
+    )
+    if detached is not None and not retiring_with_visible_requests:
+        detached.closed = True
+    return detached, retiring_with_visible_requests
 
 
 def _http_bridge_payload_looks_like_full_resend(payload: ResponsesRequest) -> bool:
@@ -5611,6 +5696,7 @@ for _helper_name in (
     "_http_bridge_session_has_visible_requests",
     "_http_bridge_session_retiring_with_visible_requests",
     "_http_bridge_retiring_on_detach",
+    "_detach_http_bridge_session_retiring_locked",
     "_http_bridge_payload_looks_like_full_resend",
     "_preferred_http_bridge_reconnect_turn_state",
     "_http_bridge_reconnect_turn_state",

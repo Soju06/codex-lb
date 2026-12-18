@@ -1212,6 +1212,11 @@ class _WebSocketRequestState:
     # explicit turn-state header guarantees continuity for stale recovery.
     hard_continuity_anchor: bool = False
     proxy_injected_previous_response_id: bool = False
+    # Set when submit-time completed-operation lookup advances
+    # ``previous_response_id`` from the prepared anchor A to a newer completed
+    # response B; the original untrimmed client payload lacks B's completed
+    # output and must never fall back to an anchorless replay.
+    anchor_advanced_from_completed_operation: bool = False
     # Whether this request's input restates the whole context its response
     # builds on: no anchor, a proxy-injected anchor (the original full body is
     # retained), or a client full resend proven against stored context. A
@@ -1332,6 +1337,8 @@ class _WebSocketRequestState:
     legacy_lite_parallel_tool_calls: Literal["omitted", "true"] | None = None
     operation_parent_response_id: str | None = None
     operation_registered: bool = False
+    operation_session_id: str | None = None
+    operation_owner_epoch: int | None = None
     # Account-neutral durable recovery keeps the original operation identity
     # while asking request submission to rebind it to the replacement session.
     operation_rebind_required: bool = False
@@ -1533,6 +1540,15 @@ class _HTTPBridgeOwnerForward:
     key: _HTTPBridgeSessionKey
 
 
+@dataclass(slots=True)
+class _DurableOperationLineage:
+    """Shared replacement lineage keeping promoted epoch and handoff waits across closed hops."""
+
+    session_id: str
+    promoted_epoch: int
+    pending_handoff_events: set[asyncio.Event] = field(default_factory=set)
+
+
 @dataclass(slots=True, weakref_slot=True)
 class _HTTPBridgeSession:
     key: _HTTPBridgeSessionKey
@@ -1648,6 +1664,7 @@ class _HTTPBridgeSession:
     durable_operation_successor: "_HTTPBridgeSession | None" = None
     durable_operation_promoted_epoch: int | None = None
     durable_operation_predecessor_ref: weakref.ReferenceType["_HTTPBridgeSession"] | None = None
+    durable_operation_lineage: _DurableOperationLineage | None = None
     pending_replacement_handoff_events: set[asyncio.Event] = field(default_factory=set)
 
     def require_send_settled(self) -> None:
@@ -1676,6 +1693,23 @@ class _HTTPBridgeSession:
         self.access_token_expires_at = access_token_expires_at
 
 
+def _ensure_http_bridge_operation_lineage(session: Any) -> _DurableOperationLineage | None:
+    session_id = getattr(session, "durable_session_id", None)
+    owner_epoch = getattr(session, "durable_owner_epoch", None)
+    if session_id is None or not isinstance(owner_epoch, int):
+        return None
+    promoted_epoch = getattr(session, "durable_operation_promoted_epoch", None)
+    effective_epoch = max(owner_epoch, promoted_epoch) if isinstance(promoted_epoch, int) else owner_epoch
+    lineage = getattr(session, "durable_operation_lineage", None)
+    if isinstance(lineage, _DurableOperationLineage) and lineage.session_id == session_id:
+        if effective_epoch > lineage.promoted_epoch:
+            lineage.promoted_epoch = effective_epoch
+        return lineage
+    lineage = _DurableOperationLineage(session_id=session_id, promoted_epoch=effective_epoch)
+    session.durable_operation_lineage = lineage
+    return lineage
+
+
 def _http_bridge_operation_owner_epoch(session: Any) -> int | None:
     """Return the owner epoch eligible to settle operations on ``session``."""
     session_id = getattr(session, "durable_session_id", None)
@@ -1685,6 +1719,13 @@ def _http_bridge_operation_owner_epoch(session: Any) -> int | None:
     promoted = getattr(session, "durable_operation_promoted_epoch", None)
     if isinstance(promoted, int) and promoted > owner_epoch:
         owner_epoch = promoted
+    root_lineage = getattr(session, "durable_operation_lineage", None)
+    if (
+        isinstance(root_lineage, _DurableOperationLineage)
+        and root_lineage.session_id == session_id
+        and root_lineage.promoted_epoch > owner_epoch
+    ):
+        owner_epoch = root_lineage.promoted_epoch
     seen: set[int] = set()
     curr: Any = session
     while True:
@@ -1709,6 +1750,13 @@ def _http_bridge_operation_owner_epoch(session: Any) -> int | None:
             and succ_promoted > owner_epoch
         ):
             owner_epoch = succ_promoted
+        succ_lineage = getattr(successor, "durable_operation_lineage", None)
+        if (
+            isinstance(succ_lineage, _DurableOperationLineage)
+            and succ_lineage.session_id == session_id
+            and succ_lineage.promoted_epoch > owner_epoch
+        ):
+            owner_epoch = succ_lineage.promoted_epoch
         curr = successor
     return owner_epoch
 

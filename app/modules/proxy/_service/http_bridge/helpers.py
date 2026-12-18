@@ -2135,6 +2135,8 @@ def _is_http_bridge_session_lru_evictable_locked(
         return False
     if getattr(candidate_session, "unanchored_reservation_id", None) is not None:
         return False
+    if getattr(candidate_session, "active_terminal_settlement_count", 0) > 0:
+        return False
     pending_count = service._http_bridge_pending_count_nowait(
         candidate_session,
         context="capacity_evict_scan",
@@ -2250,6 +2252,31 @@ def _plan_http_bridge_lru_capacity_closes(
             sessions_to_close_before_create.append(detached)
 
 
+def _plan_http_bridge_pruned_capacity_closes(
+    service: Any,
+    *,
+    key: "_HTTPBridgeSessionKey",
+    max_sessions: int,
+    sessions_to_close_before_create: list["_HTTPBridgeSession"],
+) -> None:
+    if _http_bridge_capacity_after_planned_closes(service, sessions_to_close_before_create) < max_sessions:
+        return
+    pruned_sessions = [
+        session
+        for session in service._http_bridge_detached_sessions.values()
+        if getattr(session, "pruned_idle_close", False) and session not in sessions_to_close_before_create
+    ]
+    if not pruned_sessions:
+        return
+    ordered_pruned = [session for session in pruned_sessions if session.key == key] + [
+        session for session in pruned_sessions if session.key != key
+    ]
+    for pruned_session in ordered_pruned:
+        if _http_bridge_capacity_after_planned_closes(service, sessions_to_close_before_create) < max_sessions:
+            break
+        sessions_to_close_before_create.append(pruned_session)
+
+
 def http_bridge_activity_snapshot_nowait(service: Any) -> dict[str, int | bool]:
     inflight_cleanup = _cleanup_http_bridge_inflight_sessions_nowait(service)
     live_sessions = 0
@@ -2281,6 +2308,8 @@ def http_bridge_activity_snapshot_nowait(service: Any) -> dict[str, int | bool]:
         and (
             task.get_name().startswith("proxy-http_bridge_session_close-")
             or task.get_name().startswith("http-bridge-close-")
+            or task.get_name().startswith("http-bridge-reader-poison-settlement-")
+            or task.get_name().startswith("http-bridge-waiterless-retirement-")
         )
     )
     bridge_active = (
@@ -3452,36 +3481,46 @@ async def _close_http_bridge_session_bounded(
         )
 
 
+_HTTP_BRIDGE_MAX_CONNECTION_AGE_SECONDS = 50.0 * 60.0
+
+
 def _prune_http_bridge_sessions_locked(service: Any) -> list["_HTTPBridgeSession"]:
     now = clock_for(service).monotonic()
-    stale_keys: list[_HTTPBridgeSessionKey] = []
+    stale_entries: list[tuple[_HTTPBridgeSessionKey, str | None]] = []
     for key, session in service._http_bridge_sessions.items():
         if _http_bridge_session_has_admission_waiter(session):
             continue
         if session.handoff_in_progress:
             continue
         if session.closed:
-            stale_keys.append(key)
+            stale_entries.append((key, None))
             continue
         if getattr(session, "unanchored_reservation_id", None) is not None:
+            continue
+        if getattr(session, "active_terminal_settlement_count", 0) > 0:
             continue
         pending_count = service._http_bridge_pending_count_nowait(session, context="idle_prune")
         if pending_count is None:
             continue
         if pending_count:
             continue
-        if now - session.last_used_at < session.idle_ttl_seconds:
+        connection_aged = (
+            session.connected_at is not None and now - session.connected_at >= _HTTP_BRIDGE_MAX_CONNECTION_AGE_SECONDS
+        )
+        if not connection_aged and now - session.last_used_at < session.idle_ttl_seconds:
             continue
-        stale_keys.append(key)
+        stale_entries.append((key, "reason=websocket_max_connection_age" if connection_aged else None))
     sessions_to_close: list[_HTTPBridgeSession] = []
-    for key in stale_keys:
+    for key, evict_detail in stale_entries:
         session = service._detach_http_bridge_session_locked(key)
         if session is not None:
+            session.pruned_idle_close = True
             _log_http_bridge_event(
                 "evict_idle",
                 key,
                 account_id=session.account.id,
                 model=session.request_model,
+                detail=evict_detail,
                 cache_key_family=key.affinity_kind,
                 model_class=_extract_model_class(session.request_model) if session.request_model else None,
             )

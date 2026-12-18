@@ -1588,11 +1588,17 @@ class _HTTPBridgeSession:
     queued_request_count: int
     last_used_at: float
     idle_ttl_seconds: float
+    # Monotonic timestamp when the current upstream WebSocket connected.
+    # Kept ``None`` by default so synthetic unit-test sessions without an
+    # explicit connection timestamp are not unexpectedly age-evicted.
+    connected_at: float | None = None
     # Wakes a reader that began an unbounded receive before the first request
     # was enqueued. The reader keeps one receive task alive across wakeups.
     upstream_reader_wakeup: asyncio.Event = field(default_factory=asyncio.Event)
     unanchored_reservation_id: str | None = None
     admission_waiter_count: int = 0
+    active_terminal_settlement_count: int = 0
+    pruned_idle_close: bool = False
     request_service_tier: str | None = None
     catalog_omission_quota_admission: CatalogOmissionQuotaAdmission | None = None
     lifecycle_lock: anyio.Lock = field(default_factory=fast_lock)
@@ -1707,6 +1713,8 @@ class _HTTPBridgeSession:
         headers: dict[str, str],
         upstream: UpstreamWebSocket,
         access_token_expires_at: float | None,
+        *,
+        connected_at: float | None = None,
     ) -> None:
         """Replace account-bound transport state as one in-memory operation."""
         self.require_send_settled()
@@ -1715,6 +1723,8 @@ class _HTTPBridgeSession:
         self.upstream = upstream
         self.send_settlement_claimed = None
         self.access_token_expires_at = access_token_expires_at
+        if connected_at is not None:
+            self.connected_at = connected_at
 
 
 def _ensure_http_bridge_operation_lineage(session: Any) -> _DurableOperationLineage | None:

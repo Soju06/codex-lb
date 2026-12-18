@@ -25,6 +25,7 @@ from app.core.clients.native_egress import (
     close_discovered_native_egress_client,
     discover_native_egress_client,
 )
+from app.core.clients.proxy_websocket import NativeUpstreamWebSocket
 from app.core.clients.stream_errors import StreamEventTooLargeError, StreamIdleTimeoutError
 
 _HELPER_PROTOCOL_PREAMBLE = r"""
@@ -53,6 +54,7 @@ print(json.dumps({
         "websocket_responses_events_v1",
         "websocket_responses_routing_v1",
         "websocket_close_frame_provenance_v1",
+        "websocket_ipc_fragments_v1",
         "websocket_send_ack",
     ],
 }), flush=True)
@@ -802,6 +804,220 @@ def test_websocket_payload_queue_releases_bytes_and_enforces_both_bounds(
     assert queue.get_nowait() is failure
     assert queue.get_nowait() == message
     assert queue.queued_bytes == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("receive_limit", [3, 16])
+@pytest.mark.parametrize(
+    "kind,field,first,last,expected",
+    [
+        ("text", "text", "aé", "🙂z", "aé🙂z"),
+        ("binary", "data", "AAE=", "AgM=", b"\x00\x01\x02\x03"),
+    ],
+)
+async def test_native_websocket_delivers_one_message_across_ipc_fragments(
+    tmp_path: Path, kind: str, field: str, first: str, last: str, expected: str | bytes, receive_limit: int
+) -> None:
+    helper = tmp_path / "helper"
+    _write_helper(
+        helper,
+        f"""#!/usr/bin/env python3
+connect = json.loads(sys.stdin.readline())
+request_id = connect["request_id"]
+def event(kind, **fields):
+    print(json.dumps(dict(type=kind, request_id=request_id, **fields)), flush=True)
+event("websocket_open", status=101, headers=[])
+event("websocket_{kind}", more=True, {field}={first!r})
+command = json.loads(sys.stdin.readline())
+event("websocket_sent", command_id=command["command_id"])
+event("websocket_{kind}", more=False, {field}={last!r})
+for line in sys.stdin:
+    pass
+""",
+    )
+    client = SubprocessNativeEgressClient(helper)
+    try:
+        socket = await client.websocket(
+            NativeWebSocketRequest(
+                url="ws://example.invalid",
+                headers={},
+                connect_timeout_seconds=1,
+                max_message_bytes=receive_limit,
+            )
+        )
+        await socket.send_text("ready")
+        if receive_limit == 3:
+            with pytest.raises(NativeEgressProtocolError, match="fragments exceed the receive limit"):
+                await asyncio.wait_for(socket.receive(), timeout=1)
+            return
+        message = await asyncio.wait_for(socket.receive(), timeout=1)
+        assert message.kind == kind
+        assert getattr(message, field) == expected
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "kind,field,partial",
+    [
+        ("text", "text", "partial"),
+        ("binary", "data", "cGFydA=="),
+    ],
+)
+async def test_native_websocket_local_close_between_fragments_discards_partial_message(
+    tmp_path: Path, kind: str, field: str, partial: str
+) -> None:
+    helper = tmp_path / "helper"
+    _write_helper(
+        helper,
+        f"""#!/usr/bin/env python3
+connect = json.loads(sys.stdin.readline())
+request_id = connect["request_id"]
+def event(kind, **fields):
+    print(json.dumps(dict(type=kind, request_id=request_id, **fields)), flush=True)
+event("websocket_open", status=101, headers=[])
+for line in sys.stdin:
+    command = json.loads(line)
+    if command["type"] == "websocket_send_text":
+        event("websocket_{kind}", more=True, {field}={partial!r})
+        event("websocket_sent", command_id=command["command_id"])
+    elif command["type"] == "websocket_close":
+        event("websocket_sent", command_id=command["command_id"])
+        event(
+            "websocket_close",
+            code=command["code"],
+            reason=command["reason"] or None,
+            close_frame_received=False,
+        )
+        break
+""",
+    )
+    client = SubprocessNativeEgressClient(helper)
+    try:
+        socket = await client.websocket(
+            NativeWebSocketRequest(
+                url="ws://example.invalid",
+                headers={},
+                connect_timeout_seconds=1,
+                max_message_bytes=1024,
+            )
+        )
+        await asyncio.wait_for(socket.send_text("start"), timeout=1)
+        await asyncio.wait_for(socket.close(code=1000, reason="done"), timeout=1)
+        assert await asyncio.wait_for(socket.receive(), timeout=1) == NativeWebSocketMessage(
+            kind="close",
+            close_code=1000,
+            close_reason="done",
+            close_frame_received=False,
+        )
+        with pytest.raises(NativeEgressTransportError, match="closed"):
+            await asyncio.wait_for(socket.receive(), timeout=1)
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "interruption",
+    [
+        {"type": "websocket_close", "code": 1000, "reason": None, "close_frame_received": True},
+        {"type": "websocket_binary", "more": False, "data": "AA=="},
+    ],
+    ids=["unexpected-close", "interleaved-binary"],
+)
+async def test_native_websocket_rejects_interrupted_fragments(tmp_path: Path, interruption: dict[str, object]) -> None:
+    helper = tmp_path / "helper"
+    _write_helper(
+        helper,
+        f"""#!/usr/bin/env python3
+connect = json.loads(sys.stdin.readline())
+request_id = connect["request_id"]
+def event(kind, **fields):
+    print(json.dumps(dict(type=kind, request_id=request_id, **fields)), flush=True)
+event("websocket_open", status=101, headers=[])
+event("websocket_text", more=True, text="partial")
+event({interruption["type"]!r}, **{ {k: v for k, v in interruption.items() if k != "type"}!r})
+for line in sys.stdin:
+    pass
+""",
+    )
+    client = SubprocessNativeEgressClient(helper)
+    try:
+        socket = await client.websocket(
+            NativeWebSocketRequest(
+                url="ws://example.invalid",
+                headers={},
+                connect_timeout_seconds=1,
+                max_message_bytes=1024,
+            )
+        )
+        with pytest.raises(NativeEgressProtocolError, match="fragments were interrupted"):
+            await asyncio.wait_for(socket.receive(), timeout=1)
+    finally:
+        await client.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "kind,field,partial",
+    [
+        ("text", "text", "partial"),
+        ("binary", "data", "cGFydA=="),
+    ],
+)
+async def test_native_websocket_error_between_fragments_preserves_transport_classification(
+    tmp_path: Path, kind: str, field: str, partial: str
+) -> None:
+    helper = tmp_path / "helper"
+    _write_helper(
+        helper,
+        f"""#!/usr/bin/env python3
+connect = json.loads(sys.stdin.readline())
+request_id = connect["request_id"]
+def event(kind, **fields):
+    print(json.dumps(dict(type=kind, request_id=request_id, **fields)), flush=True)
+event("websocket_open", status=101, headers=[])
+event("websocket_{kind}", more=True, {field}={partial!r})
+command = json.loads(sys.stdin.readline())
+event(
+    "websocket_error",
+    command_id=command["command_id"],
+    message="websocket send failed",
+    failure_phase="websocket_send",
+    retryable_same_contract=False,
+    status=None,
+    headers=[],
+    body=None,
+)
+for line in sys.stdin:
+    pass
+""",
+    )
+    client = SubprocessNativeEgressClient(helper)
+    try:
+        socket = await client.websocket(
+            NativeWebSocketRequest(
+                url="ws://example.invalid",
+                headers={},
+                connect_timeout_seconds=1,
+                max_message_bytes=1024,
+            )
+        )
+        with pytest.raises(NativeEgressTransportError, match="websocket send failed") as send_exc:
+            await asyncio.wait_for(socket.send_text("outbound"), timeout=1)
+        assert send_exc.value.failure_phase == "websocket_send"
+
+        with pytest.raises(NativeEgressTransportError, match="websocket send failed") as recv_exc:
+            await asyncio.wait_for(socket.receive(), timeout=1)
+        assert recv_exc.value.failure_phase == "websocket_send"
+
+        upstream_message = await asyncio.wait_for(NativeUpstreamWebSocket(socket).receive(), timeout=1)
+        assert upstream_message.kind == "error"
+        assert upstream_message.transport_ended is True
+        assert upstream_message.failure_phase == "websocket_send"
+    finally:
+        await client.aclose()
 
 
 @pytest.mark.asyncio

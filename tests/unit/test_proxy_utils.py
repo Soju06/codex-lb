@@ -5719,8 +5719,8 @@ async def test_compact_turn_state_owner_lookup_is_api_key_scoped_and_fails_close
 
     assert _proxy_error_code(exc_info.value) == "turn_state_owner_unavailable"
     assert service._durable_bridge.lookup_turn_state_target.await_args_list == [
-        mock_call(turn_state=turn_state, api_key_id="key-owner"),
-        mock_call(turn_state=turn_state, api_key_id="key-other"),
+        mock_call(turn_state=turn_state, api_key_id="key-owner", include_latest=False),
+        mock_call(turn_state=turn_state, api_key_id="key-other", include_latest=False),
     ]
 
 
@@ -5762,6 +5762,107 @@ async def test_compact_turn_state_owner_never_falls_back_to_unscoped_sticky_sess
         )
 
     assert _proxy_error_code(exc_info.value) == "turn_state_owner_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_compact_turn_state_owner_allows_recovery_on_retired_row_and_fails_closed_when_not_retired() -> None:
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    turn_state = "opaque-retired-turn-state"
+    alias_key = proxy_service._http_bridge_turn_state_alias_key(turn_state, None)
+    service._http_bridge_turn_state_index[alias_key] = "stale-bridge"  # type: ignore[assignment]
+    service._http_bridge_sessions["stale-bridge"] = SimpleNamespace(account=SimpleNamespace(id="account-retired"))  # type: ignore[index]
+    service._durable_bridge = SimpleNamespace(
+        lookup_turn_state_target=AsyncMock(
+            return_value=SimpleNamespace(
+                account_id=None,
+                session_id="durable-retired",
+                continuity_abandoned=True,
+                retired_account_id="account-retired",
+            )
+        )
+    )
+
+    # Compact callers (default allow_retired_owner_recovery=False) remain owner-bound
+    # when a stale live owner still exists, and fail closed once retirement removed it.
+    assert (
+        await service._resolve_compact_turn_state_owner(
+            turn_state=turn_state,
+            api_key=None,
+            fail_on_missing=True,
+        )
+        == "account-retired"
+    )
+    # HTTP Responses callers (allow_retired_owner_recovery=True) recover cleanly.
+    assert (
+        await service._resolve_compact_turn_state_owner(
+            turn_state=turn_state,
+            api_key=None,
+            fail_on_missing=True,
+            allow_retired_owner_recovery=True,
+        )
+        is None
+    )
+
+    service._http_bridge_turn_state_index.clear()
+    service._http_bridge_sessions.clear()
+
+    with pytest.raises(proxy_module.ProxyResponseError) as exc_info:
+        await service._resolve_compact_turn_state_owner(
+            turn_state=turn_state,
+            api_key=None,
+            fail_on_missing=True,
+        )
+    assert _proxy_error_code(exc_info.value) == "turn_state_owner_unavailable"
+
+    with pytest.raises(proxy_module.ProxyResponseError) as exc_info:
+        await service._resolve_compact_turn_state_owner(
+            turn_state="http_turn_retired_registered",
+            api_key=None,
+            fail_on_missing=False,
+        )
+    assert _proxy_error_code(exc_info.value) == "turn_state_owner_unavailable"
+
+    assert (
+        await service._resolve_compact_turn_state_owner(
+            turn_state=turn_state,
+            api_key=None,
+            fail_on_missing=True,
+            allow_retired_owner_recovery=True,
+        )
+        is None
+    )
+
+    service._durable_bridge = SimpleNamespace(
+        lookup_turn_state_target=AsyncMock(
+            return_value=SimpleNamespace(
+                account_id=None,
+                session_id="durable-ownerless",
+                continuity_abandoned=False,
+                retired_account_id=None,
+            )
+        )
+    )
+
+    for fail_on_missing, allow_retired in ((True, False), (False, False), (False, True)):
+        with pytest.raises(proxy_module.ProxyResponseError) as exc_info:
+            await service._resolve_compact_turn_state_owner(
+                turn_state="http_turn_ownerless_registered" if not fail_on_missing else "opaque-ownerless-turn-state",
+                api_key=None,
+                fail_on_missing=fail_on_missing,
+                allow_retired_owner_recovery=allow_retired,
+            )
+        assert _proxy_error_code(exc_info.value) == "turn_state_owner_unavailable"
+
+    # An unregistered synthesized placeholder (no durable row) preserves fallback.
+    service._durable_bridge = SimpleNamespace(lookup_turn_state_target=AsyncMock(return_value=None))
+    assert (
+        await service._resolve_compact_turn_state_owner(
+            turn_state="http_turn_unregistered_placeholder",
+            api_key=None,
+            fail_on_missing=False,
+        )
+        is None
+    )
 
 
 @pytest.mark.asyncio

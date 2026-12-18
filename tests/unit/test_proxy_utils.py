@@ -21200,7 +21200,7 @@ async def test_stream_with_retry_token_revoked_without_replacement_preserves_aut
 
 
 @pytest.mark.asyncio
-async def test_clear_revoked_routing_block_if_repaired_snapshots_inside_session(monkeypatch):
+async def test_clear_revoked_routing_block_if_repaired_snapshots_inside_session():
     from contextlib import asynccontextmanager
     from types import SimpleNamespace
 
@@ -21220,14 +21220,10 @@ async def test_clear_revoked_routing_block_if_repaired_snapshots_inside_session(
                 raise DetachedInstanceError("detached")
             return self._attrs[name]
 
-    marked: list[str] = []
-    cleared: list[str] = []
-    invalidated: list[bool] = []
-    monkeypatch.setattr(account_cache, "mark_account_routing_unavailable", marked.append)
-    monkeypatch.setattr(account_cache, "clear_account_routing_unavailable", cleared.append)
-
     updates: list[tuple[tuple[object, ...], dict[str, object]]] = []
+    invalidated: list[bool] = []
     cas_result = True
+    on_update = None
 
     def make_repo_factory(row: _DetachedRow):
         class _Repo:
@@ -21236,6 +21232,8 @@ async def test_clear_revoked_routing_block_if_repaired_snapshots_inside_session(
 
             async def update_status_if_current(self, *args: object, **kwargs: object) -> bool:
                 updates.append((args, kwargs))
+                if on_update is not None:
+                    on_update()
                 return cas_result
 
         @asynccontextmanager
@@ -21247,78 +21245,121 @@ async def test_clear_revoked_routing_block_if_repaired_snapshots_inside_session(
 
         return _factory
 
-    row_revoked = _DetachedRow(
-        delete_requested_at=None,
-        status=AccountStatus.REAUTH_REQUIRED,
-        deactivation_reason=PERMANENT_FAILURE_CODES["refresh_token_invalidated"],
-        refresh_token_encrypted=b"rt1",
-        access_token_encrypted=b"at1",
-        reset_at=None,
-        blocked_at=None,
-    )
-    proxy = SimpleNamespace(
-        _encryptor=None,
-        _load_balancer=SimpleNamespace(
-            _repo_factory=make_repo_factory(row_revoked),
-            _encryptor=None,
-            _selection_inputs_cache=SimpleNamespace(invalidate=lambda: invalidated.append(True)),
-        ),
-    )
     account = SimpleNamespace(id="acc_detached_1", refresh_token_encrypted=b"rt1", access_token_encrypted=b"at1")
-
-    await streaming_helpers._clear_revoked_routing_block_if_repaired(proxy, cast(Account, account))
-    assert marked == ["acc_detached_1"]
-    assert cleared == []
-    assert invalidated == [True]
-    assert len(updates) == 1
-    assert updates[0][0][2] == PERMANENT_FAILURE_CODES["token_revoked"]
-
-    # Concurrent re-auth winning the CAS must not mark the account unavailable.
-    marked.clear()
-    invalidated.clear()
-    updates.clear()
-    cas_result = False
-    row_race = _DetachedRow(
-        delete_requested_at=None,
-        status=AccountStatus.REAUTH_REQUIRED,
-        deactivation_reason=PERMANENT_FAILURE_CODES["refresh_token_invalidated"],
-        refresh_token_encrypted=b"rt1",
-        access_token_encrypted=b"at1",
-        reset_at=None,
-        blocked_at=None,
-    )
-    proxy_race = SimpleNamespace(
-        _encryptor=None,
-        _load_balancer=SimpleNamespace(
-            _repo_factory=make_repo_factory(row_race),
+    account_cache.clear_all_account_routing_unavailable()
+    try:
+        row_revoked = _DetachedRow(
+            delete_requested_at=None,
+            status=AccountStatus.REAUTH_REQUIRED,
+            deactivation_reason=PERMANENT_FAILURE_CODES["refresh_token_invalidated"],
+            refresh_token_encrypted=b"rt1",
+            access_token_encrypted=b"at1",
+            reset_at=1700000000,
+            blocked_at=1699999900,
+        )
+        proxy = SimpleNamespace(
             _encryptor=None,
-            _selection_inputs_cache=SimpleNamespace(invalidate=lambda: invalidated.append(True)),
-        ),
-    )
-    await streaming_helpers._clear_revoked_routing_block_if_repaired(proxy_race, cast(Account, account))
-    assert marked == []
-    assert invalidated == []
+            _load_balancer=SimpleNamespace(
+                _repo_factory=make_repo_factory(row_revoked),
+                _encryptor=None,
+                _selection_inputs_cache=SimpleNamespace(invalidate=lambda: invalidated.append(True)),
+            ),
+        )
 
-    # Repaired credentials clear the routing block.
-    row_repaired = _DetachedRow(
-        delete_requested_at=None,
-        status=AccountStatus.ACTIVE,
-        deactivation_reason=None,
-        refresh_token_encrypted=b"rt2",
-        access_token_encrypted=b"at2",
-        reset_at=None,
-        blocked_at=None,
-    )
-    proxy_repaired = SimpleNamespace(
-        _encryptor=None,
-        _load_balancer=SimpleNamespace(
-            _repo_factory=make_repo_factory(row_repaired),
+        await streaming_helpers._clear_revoked_routing_block_if_repaired(proxy, cast(Account, account))
+        assert account_cache.is_account_routing_unavailable("acc_detached_1") is True
+        assert invalidated == [True]
+        assert updates == [
+            (
+                ("acc_detached_1", AccountStatus.REAUTH_REQUIRED, PERMANENT_FAILURE_CODES["token_revoked"], 1700000000),
+                {
+                    "blocked_at": 1699999900,
+                    "expected_status": AccountStatus.REAUTH_REQUIRED,
+                    "expected_deactivation_reason": PERMANENT_FAILURE_CODES["refresh_token_invalidated"],
+                    "expected_reset_at": 1700000000,
+                    "expected_blocked_at": 1699999900,
+                    "expected_refresh_token_encrypted": b"rt1",
+                },
+            )
+        ]
+
+        # Intervening credential repair after CAS write must not be overwritten.
+        account_cache.clear_all_account_routing_unavailable()
+        invalidated.clear()
+        updates.clear()
+
+        def _clear_on_update() -> None:
+            account_cache.clear_account_routing_unavailable("acc_detached_1")
+
+        on_update = _clear_on_update
+        row_intervened = _DetachedRow(
+            delete_requested_at=None,
+            status=AccountStatus.REAUTH_REQUIRED,
+            deactivation_reason=PERMANENT_FAILURE_CODES["refresh_token_invalidated"],
+            refresh_token_encrypted=b"rt1",
+            access_token_encrypted=b"at1",
+            reset_at=None,
+            blocked_at=None,
+        )
+        proxy_intervened = SimpleNamespace(
             _encryptor=None,
-            _selection_inputs_cache=None,
-        ),
-    )
-    await streaming_helpers._clear_revoked_routing_block_if_repaired(proxy_repaired, cast(Account, account))
-    assert cleared == ["acc_detached_1"]
+            _load_balancer=SimpleNamespace(
+                _repo_factory=make_repo_factory(row_intervened),
+                _encryptor=None,
+                _selection_inputs_cache=SimpleNamespace(invalidate=lambda: invalidated.append(True)),
+            ),
+        )
+        await streaming_helpers._clear_revoked_routing_block_if_repaired(proxy_intervened, cast(Account, account))
+        assert account_cache.is_account_routing_unavailable("acc_detached_1") is False
+        assert invalidated == []
+
+        # Concurrent re-auth winning the CAS must not mark the account unavailable.
+        on_update = None
+        cas_result = False
+        row_race = _DetachedRow(
+            delete_requested_at=None,
+            status=AccountStatus.REAUTH_REQUIRED,
+            deactivation_reason=PERMANENT_FAILURE_CODES["refresh_token_invalidated"],
+            refresh_token_encrypted=b"rt1",
+            access_token_encrypted=b"at1",
+            reset_at=None,
+            blocked_at=None,
+        )
+        proxy_race = SimpleNamespace(
+            _encryptor=None,
+            _load_balancer=SimpleNamespace(
+                _repo_factory=make_repo_factory(row_race),
+                _encryptor=None,
+                _selection_inputs_cache=SimpleNamespace(invalidate=lambda: invalidated.append(True)),
+            ),
+        )
+        await streaming_helpers._clear_revoked_routing_block_if_repaired(proxy_race, cast(Account, account))
+        assert account_cache.is_account_routing_unavailable("acc_detached_1") is False
+        assert invalidated == []
+
+        # Repaired credentials clear an existing routing block.
+        account_cache.mark_account_routing_unavailable("acc_detached_1")
+        row_repaired = _DetachedRow(
+            delete_requested_at=None,
+            status=AccountStatus.ACTIVE,
+            deactivation_reason=None,
+            refresh_token_encrypted=b"rt2",
+            access_token_encrypted=b"at2",
+            reset_at=None,
+            blocked_at=None,
+        )
+        proxy_repaired = SimpleNamespace(
+            _encryptor=None,
+            _load_balancer=SimpleNamespace(
+                _repo_factory=make_repo_factory(row_repaired),
+                _encryptor=None,
+                _selection_inputs_cache=None,
+            ),
+        )
+        await streaming_helpers._clear_revoked_routing_block_if_repaired(proxy_repaired, cast(Account, account))
+        assert account_cache.is_account_routing_unavailable("acc_detached_1") is False
+    finally:
+        account_cache.clear_all_account_routing_unavailable()
 
 
 @pytest.mark.asyncio

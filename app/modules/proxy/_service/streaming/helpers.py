@@ -1262,13 +1262,15 @@ def _credential_rotated(encryptor: Any, previous: bytes | None, current: bytes |
 
 async def _clear_revoked_routing_block_if_repaired(proxy: Any, account: Account) -> None:
     from app.modules.proxy.account_cache import (
+        account_routing_clear_generation,
         clear_account_routing_unavailable,
-        mark_account_routing_unavailable,
+        mark_account_routing_unavailable_if_unrepaired,
     )
 
     repo_factory = getattr(proxy._load_balancer, "_repo_factory", None)
     if repo_factory is None:
         return
+    clear_gen = account_routing_clear_generation(account.id)
     async with repo_factory() as repos:
         accounts_repo = repos.accounts
         get_fresh = getattr(accounts_repo, "get_by_id_fresh", None) or accounts_repo.get_by_id
@@ -1289,7 +1291,7 @@ async def _clear_revoked_routing_block_if_repaired(proxy: Any, account: Account)
     if latest_status in (AccountStatus.PAUSED, AccountStatus.DEACTIVATED) or reauth_reason_blocks_routing(
         latest_reason
     ):
-        mark_account_routing_unavailable(account.id)
+        mark_account_routing_unavailable_if_unrepaired(account.id, clear_gen)
         return
     encryptor = getattr(proxy, "_encryptor", None) or getattr(proxy._load_balancer, "_encryptor", None)
     repaired_credentials = _credential_rotated(
@@ -1321,8 +1323,7 @@ async def _clear_revoked_routing_block_if_repaired(proxy: Any, account: Account)
                     expected_blocked_at=latest_blocked_at,
                     expected_refresh_token_encrypted=latest_refresh,
                 )
-        if updated:
-            mark_account_routing_unavailable(account.id)
+        if updated and mark_account_routing_unavailable_if_unrepaired(account.id, clear_gen):
             cache = getattr(proxy._load_balancer, "_selection_inputs_cache", None)
             if cache is not None:
                 cache.invalidate()

@@ -137,6 +137,7 @@ class RoutingAvailabilityCache:
         self._snapshot_credentials: dict[str, tuple[bytes | None, bytes | None]] = {}
         self._local_marks: dict[str, object] = {}
         self._local_clears: dict[str, object] = {}
+        self._clear_generations: dict[str, int] = {}
         self._pending_persist_marks: dict[str, tuple[bytes | None, bytes | None] | None] = {}
         self._refresh_lock = anyio.Lock()
         self._cleanup_tasks: set[asyncio.Task[None]] = set()
@@ -173,10 +174,20 @@ class RoutingAvailabilityCache:
         self._pending_persist_marks[account_id] = expected_credentials
         _request_account_routing_bump()
 
+    def clear_generation(self, account_id: str) -> int:
+        return self._clear_generations.get(account_id, 0)
+
+    def mark_unavailable_if_clear_generation(self, account_id: str, expected_clear_generation: int) -> bool:
+        if self._clear_generations.get(account_id, 0) != expected_clear_generation:
+            return False
+        self.mark_unavailable(account_id)
+        return True
+
     def clear_unavailable(self, account_id: str) -> None:
         self._local_marks.pop(account_id, None)
         self._pending_persist_marks.pop(account_id, None)
         self._local_clears[account_id] = object()
+        self._clear_generations[account_id] = self._clear_generations.get(account_id, 0) + 1
         if self._snapshot is not None:
             self._snapshot[account_id] = AccountStatus.ACTIVE
             self._snapshot_reasons.pop(account_id, None)
@@ -376,6 +387,7 @@ class RoutingAvailabilityCache:
         self._snapshot_credentials.clear()
         self._local_marks.clear()
         self._local_clears.clear()
+        self._clear_generations.clear()
         self._pending_persist_marks.clear()
 
 
@@ -412,6 +424,14 @@ def _request_account_routing_bump() -> None:
 
 def mark_account_routing_unavailable(account_id: str) -> None:
     _routing_availability_cache.mark_unavailable(account_id)
+
+
+def account_routing_clear_generation(account_id: str) -> int:
+    return _routing_availability_cache.clear_generation(account_id)
+
+
+def mark_account_routing_unavailable_if_unrepaired(account_id: str, expected_clear_generation: int) -> bool:
+    return _routing_availability_cache.mark_unavailable_if_clear_generation(account_id, expected_clear_generation)
 
 
 def mark_account_routing_unavailable_pending_persist(

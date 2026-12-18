@@ -3479,6 +3479,198 @@ def test_apply_api_key_enforcement_to_chat_payload_aliases_ultra_to_max():
     assert payload["reasoning"] == {"effort": "max"}
 
 
+def test_persistent_alias_is_never_restored_for_a_source():
+    payload = _payload_with_effort("qwen3.8-max", "persistent")
+    registry = _build_registry_with_model("gpt-5.6-sol", ["low", "medium", "high", "persistent"])
+
+    replaced = proxy_request_policy.normalize_unsupported_reasoning_effort(payload, registry=registry)
+
+    assert payload.reasoning is not None and payload.reasoning.effort == "disabled"
+    assert replaced is None
+
+    proxy_request_policy.restore_source_reasoning_effort(
+        payload,
+        _reasoning_model_source(["persistent", "high"]),
+        pre_normalization_effort=replaced,
+    )
+    assert payload.reasoning.effort == "disabled"
+
+
+def test_normalize_unsupported_reasoning_effort_aliases_persistent_to_disabled(caplog):
+    from app.core.openai.requests import ResponsesReasoning
+
+    payload = ResponsesRequest.model_validate(
+        {
+            "model": "gpt-5.6-sol",
+            "instructions": "hello",
+            "input": [],
+        }
+    )
+    payload.reasoning = ResponsesReasoning(effort="persistent")
+    registry = _build_registry_with_model("gpt-5.6-sol", ["low", "medium", "high", "persistent"])
+
+    with caplog.at_level(logging.INFO, logger="app.modules.proxy.request_policy"):
+        proxy_request_policy.normalize_unsupported_reasoning_effort(payload, registry=registry)
+
+    assert payload.reasoning is not None
+    assert payload.reasoning.effort == "disabled"
+    assert any("reasoning_effort_wire_aliased" in record.message for record in caplog.records)
+
+
+def test_normalize_unsupported_reasoning_effort_preserves_disabled():
+    from app.core.openai.requests import ResponsesReasoning
+
+    payload = ResponsesRequest.model_validate(
+        {
+            "model": "gpt-5.6-sol",
+            "instructions": "hello",
+            "input": [],
+        }
+    )
+    payload.reasoning = ResponsesReasoning(effort="disabled")
+    registry = _build_registry_with_model("gpt-5.6-sol", ["low", "medium", "high", "persistent"])
+
+    proxy_request_policy.normalize_unsupported_reasoning_effort(payload, registry=registry)
+
+    assert payload.reasoning is not None
+    assert payload.reasoning.effort == "disabled"
+
+
+def test_apply_api_key_enforcement_aliases_enforced_persistent_to_disabled():
+    payload = ResponsesRequest.model_validate(
+        {
+            "model": "gpt-5.6-sol",
+            "instructions": "hello",
+            "input": [],
+        }
+    )
+    api_key = proxy_service.ApiKeyData(
+        id="key_persistent",
+        name="persistent-key",
+        key_prefix="sk-clb-test",
+        allowed_models=None,
+        enforced_model=None,
+        enforced_reasoning_effort="persistent",
+        enforced_service_tier=None,
+        expires_at=None,
+        is_active=True,
+        created_at=utcnow(),
+        last_used_at=None,
+    )
+
+    proxy_request_policy.apply_api_key_enforcement(payload, api_key)
+
+    assert payload.reasoning is not None
+    assert payload.reasoning.effort == "disabled"
+
+
+def test_apply_api_key_enforcement_to_chat_payload_aliases_persistent_to_disabled():
+    payload: dict[str, JsonValue] = {
+        "model": "source-reasoning-model",
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    api_key = proxy_service.ApiKeyData(
+        id="key_persistent_chat",
+        name="persistent-chat-key",
+        key_prefix="sk-clb-test",
+        allowed_models=None,
+        enforced_model=None,
+        enforced_reasoning_effort="persistent",
+        enforced_service_tier=None,
+        expires_at=None,
+        is_active=True,
+        created_at=utcnow(),
+        last_used_at=None,
+    )
+
+    proxy_request_policy.apply_api_key_enforcement_to_chat_payload(payload, api_key)
+
+    assert payload["reasoning_effort"] == "disabled"
+    assert payload["reasoning"] == {"effort": "disabled"}
+
+
+def test_prepare_response_bridge_request_state_normalizes_persistent_configuration_update_on_copy():
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    persistent_item: dict[str, JsonValue] = {
+        "type": "configuration_update",
+        "reasoning": {"effort": "persistent"},
+    }
+    disabled_item: dict[str, JsonValue] = {
+        "type": "configuration_update",
+        "reasoning": {"effort": "disabled"},
+    }
+    payload = ResponsesRequest.model_validate(
+        {
+            "model": "gpt-5.6-sol",
+            "instructions": "hello",
+            "reasoning": {"effort": "persistent"},
+            "input": [persistent_item, disabled_item],
+        }
+    )
+    proxy_request_policy.apply_api_key_enforcement(payload, None)
+
+    raw_base: dict[str, JsonValue] = {
+        "model": "gpt-5.6-sol",
+        "instructions": "hello",
+        "reasoning": {"effort": "disabled"},
+        "input": [persistent_item, disabled_item],
+    }
+
+    request_state, text_data = service._prepare_response_bridge_request_state(
+        payload,
+        api_key=None,
+        api_key_reservation=None,
+        include_type_field=True,
+        attach_event_queue=False,
+        transport=proxy_service._REQUEST_TRANSPORT_HTTP,
+        client_metadata=None,
+        upstream_payload_base=raw_base,
+    )
+
+    wire_payload = json.loads(text_data)
+    assert wire_payload["reasoning"] == {"effort": "disabled"}
+    assert wire_payload["input"] == [
+        {"type": "configuration_update", "reasoning": {"effort": "disabled"}},
+        {"type": "configuration_update", "reasoning": {"effort": "disabled"}},
+    ]
+    assert cast(dict[str, object], persistent_item["reasoning"])["effort"] == "persistent"
+    assert request_state.reasoning_effort == "disabled"
+
+
+def test_to_codex_model_entry_preserves_persistent_reasoning_level():
+    from app.core.openai.model_registry import ReasoningLevel, UpstreamModel
+    from app.modules.proxy.api import _to_codex_model_entry
+
+    model = UpstreamModel(
+        slug="gpt-5.6-sol",
+        display_name="GPT-5.6-Sol",
+        description="Test model",
+        context_window=272_000,
+        input_modalities=("text",),
+        supported_reasoning_levels=(
+            ReasoningLevel(effort="low", description="Low"),
+            ReasoningLevel(effort="persistent", description="Persistent"),
+            ReasoningLevel(effort="provider-specific", description="Ignored"),
+        ),
+        default_reasoning_level="persistent",
+        supports_reasoning_summaries=True,
+        support_verbosity=False,
+        default_verbosity=None,
+        prefer_websockets=True,
+        supports_parallel_tool_calls=True,
+        supported_in_api=True,
+        minimal_client_version="0.144.0",
+        priority=1,
+        available_in_plans=frozenset({"plus"}),
+        raw={"visibility": "list"},
+    )
+
+    entry = _to_codex_model_entry(model, context_window_overrides={})
+
+    assert [level.effort for level in entry.supported_reasoning_levels] == ["low", "persistent"]
+    assert entry.default_reasoning_level == "persistent"
+
+
 def test_normalize_responses_request_payload_preserves_backend_codex_image_generation_with_function_tools():
     function_tool = {
         "type": "function",

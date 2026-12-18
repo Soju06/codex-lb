@@ -921,19 +921,29 @@ def project_verified_context_outputs(payload: JsonObject, trusted_ciphertexts: s
     # transferable. Native reasoning and all unknown ciphertext stay fenced.
     input_value = payload.get("input")
     if trusted_ciphertexts and isinstance(input_value, list):
-        for item in input_value:
+        projected_items: list[JsonValue] | None = None
+        for item_index, item in enumerate(input_value):
             if not isinstance(item, dict) or item.get("type") != "function_call_output":
                 continue
             output = item.get("output")
             if not isinstance(output, list):
                 continue
+            projected_output: list[JsonValue] | None = None
             for index, part in enumerate(output):
                 if not isinstance(part, dict) or set(part) != {"type", "encrypted_content"}:
                     continue
                 ciphertext = part.get("encrypted_content")
                 if part.get("type") == "encrypted_content" and isinstance(ciphertext, str):
                     if hashlib.sha256(ciphertext.encode()).hexdigest() in trusted_ciphertexts:
-                        output[index] = {"type": "input_text", "text": "Verified context tool output"}
+                        if projected_output is None:
+                            projected_output = list(output)
+                        projected_output[index] = {"type": "input_text", "text": "Verified context tool output"}
+            if projected_output is not None:
+                if projected_items is None:
+                    projected_items = list(input_value)
+                projected_items[item_index] = {**item, "output": projected_output}
+        if projected_items is not None:
+            payload = {**payload, "input": projected_items}
     return payload
 
 
@@ -1076,6 +1086,45 @@ _COMPACT_OMITTED_INLINE_IMAGE_TEXT = (
 )
 
 
+def normalize_configuration_update_wire_reasoning_efforts(
+    input_value: JsonValue | None,
+) -> list[JsonValue] | None:
+    """Return a copy of ``input_value`` with ``configuration_update`` ``persistent`` efforts mapped to ``disabled``.
+
+    Returns ``None`` when no item required normalization so callers avoid
+    unnecessary copies and leave existing ``"disabled"`` entries untouched.
+    """
+    if not is_json_list(input_value):
+        return None
+    normalized_items: list[JsonValue] | None = None
+    for index, item in enumerate(input_value):
+        if not is_json_mapping(item) or item.get("type") != "configuration_update":
+            continue
+        item_reasoning = item.get("reasoning")
+        if not is_json_mapping(item_reasoning):
+            continue
+        item_effort = item_reasoning.get("effort")
+        if not isinstance(item_effort, str) or item_effort.strip().lower() != "persistent":
+            continue
+        if normalized_items is None:
+            normalized_items = list(input_value)
+        copied_reasoning = dict(item_reasoning)
+        copied_reasoning["effort"] = "disabled"
+        copied_item = dict(item)
+        copied_item["reasoning"] = copied_reasoning
+        normalized_items[index] = copied_item
+    return normalized_items
+
+
+def normalize_configuration_update_wire_reasoning_efforts_in_payload(
+    payload: MutableJsonObject,
+) -> None:
+    """Normalize ``configuration_update`` ``persistent`` efforts to ``disabled`` on an outbound payload copy."""
+    normalized_input = normalize_configuration_update_wire_reasoning_efforts(payload.get("input"))
+    if normalized_input is not None:
+        payload["input"] = normalized_input
+
+
 def _strip_unsupported_fields(
     payload: MutableJsonObject,
     *,
@@ -1085,6 +1134,7 @@ def _strip_unsupported_fields(
     _normalize_service_tier_aliases(payload)
     _strip_subscription_prompt_cache_controls(payload)
     _sanitize_interleaved_reasoning_input(payload)
+    normalize_configuration_update_wire_reasoning_efforts_in_payload(payload)
     _strip_poisoned_local_compact_fallback_items(payload)
     if strip_replayed_tool_call_namespaces:
         strip_replayed_tool_call_namespaces_from_payload(payload)
@@ -2070,8 +2120,8 @@ def normalize_reasoning_aliases(payload: MutableJsonObject) -> None:
         reasoning_map = {}
 
     existing_effort = reasoning_map.get("effort")
-    if isinstance(existing_effort, str) and not existing_effort.strip():
-        reasoning_map.pop("effort")
+    if existing_effort is None or (isinstance(existing_effort, str) and not existing_effort.strip()):
+        reasoning_map.pop("effort", None)
 
     alias_effort = next(
         (
@@ -2110,7 +2160,7 @@ def _normalize_thinking_alias(
             return {"effort": "medium"}
     if isinstance(thinking, str):
         normalized = thinking.strip().lower()
-        if normalized in {"minimal", "low", "medium", "high", "xhigh", "max", "ultra"}:
+        if normalized in {"minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"}:
             return {"effort": normalized}
         if normalized in {"enabled", "true", "on"}:
             return {"effort": "medium"}

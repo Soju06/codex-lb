@@ -58,7 +58,15 @@ const DEFAULT_SCHEDULE_TIME = "05:00";
 const DEFAULT_SCHEDULE_THRESHOLD_MINUTES = 0;
 const MAX_SCHEDULE_THRESHOLD_MINUTES = 240;
 const DEFAULT_REASONING_EFFORT_VALUE = "__default__";
-const FALLBACK_REASONING_EFFORTS: AutomationReasoningEffort[] = ["low", "medium", "high", "xhigh", "max", "ultra"];
+const FALLBACK_REASONING_EFFORTS: AutomationReasoningEffort[] = [
+  "low",
+  "medium",
+  "high",
+  "xhigh",
+  "max",
+  "ultra",
+  "persistent",
+];
 const REASONING_LABELS: Record<AutomationReasoningEffort, string> = {
   minimal: "Minimal",
   low: "Low",
@@ -67,6 +75,7 @@ const REASONING_LABELS: Record<AutomationReasoningEffort, string> = {
   xhigh: "XHigh",
   max: "Max",
   ultra: "Ultra",
+  persistent: "Persistent",
 };
 
 type CreateFormField = "name" | "model" | "time" | "threshold" | "accounts";

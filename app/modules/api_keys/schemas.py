@@ -31,7 +31,7 @@ class ApiKeyCreateRequest(DashboardModel):
     auto_enable_astra_notes: bool = False
     enforced_model: str | None = Field(default=None, min_length=1)
     enforced_reasoning_effort: str | None = Field(
-        default=None, pattern=r"(?i)^(none|minimal|low|medium|high|xhigh|max|ultra)$"
+        default=None, pattern=r"(?i)^(none|minimal|low|medium|high|xhigh|max|ultra|persistent)$"
     )
     allowed_reasoning_efforts: list[str] | None = None
     enforced_service_tier: str | None = Field(default=None, pattern=r"(?i)^(auto|default|priority|flex|(ultra)?fast)$")
@@ -53,7 +53,7 @@ class ApiKeyUpdateRequest(DashboardModel):
     auto_enable_astra_notes: bool | None = None
     enforced_model: str | None = Field(default=None, min_length=1)
     enforced_reasoning_effort: str | None = Field(
-        default=None, pattern=r"(?i)^(none|minimal|low|medium|high|xhigh|max|ultra)$"
+        default=None, pattern=r"(?i)^(none|minimal|low|medium|high|xhigh|max|ultra|persistent)$"
     )
     allowed_reasoning_efforts: list[str] | None = None
     enforced_service_tier: str | None = Field(default=None, pattern=r"(?i)^(auto|default|priority|flex|(ultra)?fast)$")

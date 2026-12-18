@@ -528,7 +528,7 @@ def test_provider_thinking_string_alias_accepts_catalog_advertised_efforts():
     # GPT-5.6 catalog entries advertise ``max`` and ``ultra``
     # (codex-rs/models-manager/models.json at rust-v0.144.1); the string-form
     # thinking alias must accept every catalog-advertised effort.
-    for effort in ("minimal", "low", "medium", "high", "xhigh", "max", "ultra"):
+    for effort in ("minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"):
         payload = {
             "model": "gpt-5.6-sol",
             "instructions": "hi",
@@ -540,6 +540,41 @@ def test_provider_thinking_string_alias_accepts_catalog_advertised_efforts():
         dumped = request.to_payload()
         assert dumped["reasoning"] == {"effort": effort}
         assert "thinking" not in dumped
+
+
+@pytest.mark.parametrize(
+    "alias_payload",
+    [
+        {"reasoningEffort": "disabled"},
+        {"reasoning_effort": "disabled"},
+        {"thinking": {"effort": "disabled"}},
+    ],
+)
+def test_reasoning_alias_fields_preserve_wire_disabled_value(alias_payload: dict[str, JsonValue]):
+    payload: dict[str, JsonValue] = {
+        "model": "gpt-5.6-sol",
+        "instructions": "hi",
+        "input": [],
+        **alias_payload,
+    }
+    request = ResponsesRequest.model_validate(payload)
+
+    dumped = request.to_payload()
+    assert dumped["reasoning"] == {"effort": "disabled"}
+
+
+def test_disabled_thinking_string_remains_inactive_beside_enable_thinking():
+    payload: dict[str, JsonValue] = {
+        "model": "gpt-5.6-sol",
+        "instructions": "hi",
+        "input": [],
+        "thinking": "disabled",
+        "enable_thinking": True,
+    }
+    request = ResponsesRequest.model_validate(payload)
+
+    dumped = request.to_payload()
+    assert dumped["reasoning"] == {"effort": "medium"}
 
 
 def test_explicit_reasoning_wins_over_provider_thinking_aliases():
@@ -3802,3 +3837,54 @@ def test_extract_input_image_file_references_collects_tool_output_paths():
         (0, None, "file_tool"),
         (0, None, "file_nested"),
     ]
+
+
+def test_to_payload_normalizes_persistent_configuration_update_on_outbound_copy():
+    persistent_update = {"type": "configuration_update", "reasoning": {"effort": " PERSISTENT ", "summary": "auto"}}
+    disabled_update = {"type": "configuration_update", "reasoning": {"effort": "disabled"}}
+    high_update = {"type": "configuration_update", "reasoning": {"effort": "high"}}
+    raw_input: list[JsonValue] = [
+        {"role": "user", "content": [{"type": "input_text", "text": "hello"}]},
+        persistent_update,
+        disabled_update,
+        high_update,
+    ]
+    request = ResponsesRequest.model_validate(
+        {
+            "model": "gpt-5.6-sol",
+            "instructions": "hi",
+            "input": raw_input,
+        }
+    )
+
+    outbound = request.to_payload()
+    outbound_input = cast(list[dict[str, object]], outbound["input"])
+
+    assert outbound_input[1] == {
+        "type": "configuration_update",
+        "reasoning": {"effort": "disabled", "summary": "auto"},
+    }
+    assert outbound_input[2] == {"type": "configuration_update", "reasoning": {"effort": "disabled"}}
+    assert outbound_input[3] == {"type": "configuration_update", "reasoning": {"effort": "high"}}
+    # Caller objects and parsed model input stay untouched.
+    assert cast(dict[str, object], persistent_update["reasoning"])["effort"] == " PERSISTENT "
+    assert cast(dict[str, object], cast(list[object], request.input)[1])["reasoning"] == {
+        "effort": " PERSISTENT ",
+        "summary": "auto",
+    }
+
+    compact = ResponsesCompactRequest.model_validate(
+        {
+            "model": "gpt-5.6-sol",
+            "instructions": "hi",
+            "input": [persistent_update, disabled_update],
+        }
+    )
+    compact_outbound = compact.to_payload()
+    compact_input = cast(list[dict[str, object]], compact_outbound["input"])
+    assert compact_input[0] == {
+        "type": "configuration_update",
+        "reasoning": {"effort": "disabled", "summary": "auto"},
+    }
+    assert compact_input[1] == {"type": "configuration_update", "reasoning": {"effort": "disabled"}}
+    assert cast(dict[str, object], persistent_update["reasoning"])["effort"] == " PERSISTENT "

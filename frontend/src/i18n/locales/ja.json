@@ -684,6 +684,7 @@
   "common.reasoning.medium": "中",
   "common.reasoning.minimal": "最小",
   "common.reasoning.none": "なし",
+  "common.reasoning.persistent": "永続",
   "common.reasoning.ultra": "Ultra",
   "common.reasoning.xhigh": "非常に高い",
   "common.routingPolicies.burnFirst": "優先消費",

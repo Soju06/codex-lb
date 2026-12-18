@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 from types import SimpleNamespace
 from typing import cast
 
@@ -8,7 +9,7 @@ import pytest
 from app.core.exceptions import ProxyModelNotAllowed, ProxyReasoningEffortNotAllowed
 from app.core.openai.exceptions import ClientPayloadError
 from app.core.openai.model_registry import ModelRegistry
-from app.core.openai.requests import ResponsesCompactRequest, ResponsesRequest
+from app.core.openai.requests import ResponsesCompactRequest, ResponsesRequest, normalize_reasoning_aliases
 from app.core.types import JsonValue
 from app.db.models import ModelSource
 from app.modules.api_keys.service import ApiKeyData
@@ -584,7 +585,10 @@ def test_reasoning_effort_allowlist_checks_enabled_thinking_with_metadata(
 
 
 @pytest.mark.parametrize("request_type", [ResponsesRequest, ResponsesCompactRequest])
-@pytest.mark.parametrize(("alias_effort", "wire_effort"), [("minimal", "low"), ("ultra", "max")])
+@pytest.mark.parametrize(
+    ("alias_effort", "wire_effort"),
+    [("minimal", "low"), ("ultra", "max"), ("persistent", "disabled")],
+)
 def test_reasoning_aliases_receive_wire_normalization_after_allowlist(
     request_type,
     alias_effort: str,
@@ -1306,3 +1310,622 @@ def test_enforced_model_alias_keeps_allowed_configuration_update_effort() -> Non
 
     assert request.model == "gpt-5.6-sol"
     assert client_reasoning_effort_for_log(request) == "low"
+
+
+def test_resolve_wire_reasoning_effort_handles_persistent_disabled_and_none() -> None:
+    from app.modules.proxy.request_policy import resolve_wire_reasoning_effort
+
+    assert resolve_wire_reasoning_effort("persistent") == "disabled"
+    assert resolve_wire_reasoning_effort(" PERSISTENT ") == "disabled"
+    assert resolve_wire_reasoning_effort("disabled") == "disabled"
+    assert resolve_wire_reasoning_effort("none") == "none"
+
+
+@pytest.mark.parametrize("wire_effort", ["persistent", "disabled", "DISABLED"])
+def test_reasoning_effort_allowlist_accepts_persistent_and_disabled_when_persistent_allowed(
+    wire_effort: str,
+) -> None:
+    request = ResponsesRequest.model_validate(
+        {
+            "model": "gpt-5.6-sol",
+            "instructions": "",
+            "input": [],
+            "reasoning": {"effort": wire_effort},
+        }
+    )
+    api_key = cast(
+        ApiKeyData,
+        SimpleNamespace(
+            id="key-persistent-allowed",
+            enforced_model=None,
+            enforced_reasoning_effort=None,
+            allowed_reasoning_efforts=["low", "persistent"],
+            enforced_service_tier=None,
+        ),
+    )
+
+    apply_api_key_enforcement(request, api_key)
+
+    assert request.reasoning is not None
+    assert request.reasoning.effort == "disabled"
+    assert client_reasoning_effort_for_log(request) == "disabled"
+
+
+@pytest.mark.parametrize("wire_effort", ["persistent", "disabled", "none"])
+def test_reasoning_effort_allowlist_rejects_persistent_disabled_and_none_when_disallowed(
+    wire_effort: str,
+) -> None:
+    request = ResponsesRequest.model_validate(
+        {
+            "model": "gpt-5.6-sol",
+            "instructions": "",
+            "input": [],
+            "reasoning": {"effort": wire_effort},
+        }
+    )
+    api_key = cast(
+        ApiKeyData,
+        SimpleNamespace(
+            id="key-persistent-disallowed",
+            enforced_model=None,
+            enforced_reasoning_effort=None,
+            allowed_reasoning_efforts=["low", "medium"],
+            enforced_service_tier=None,
+        ),
+    )
+
+    with pytest.raises(ProxyReasoningEffortNotAllowed) as raised:
+        apply_api_key_enforcement(request, api_key)
+
+    assert raised.value.code == "reasoning_effort_not_allowed"
+
+
+def test_reasoning_effort_allowlist_rejects_none_even_when_persistent_is_allowed() -> None:
+    request = ResponsesRequest.model_validate(
+        {
+            "model": "gpt-5.6-sol",
+            "instructions": "",
+            "input": [],
+            "reasoning": {"effort": "none"},
+        }
+    )
+    api_key = cast(
+        ApiKeyData,
+        SimpleNamespace(
+            id="key-persistent-not-none",
+            enforced_model=None,
+            enforced_reasoning_effort=None,
+            allowed_reasoning_efforts=["low", "persistent"],
+            enforced_service_tier=None,
+        ),
+    )
+
+    with pytest.raises(ProxyReasoningEffortNotAllowed, match="none"):
+        apply_api_key_enforcement(request, api_key)
+
+
+def test_reasoning_effort_allowlist_and_enforcement_with_disabled_configuration_update() -> None:
+    allowed_key = cast(
+        ApiKeyData,
+        SimpleNamespace(
+            id="key-update-persistent-allowed",
+            enforced_model=None,
+            enforced_reasoning_effort=None,
+            allowed_reasoning_efforts=["low", "persistent"],
+            enforced_service_tier=None,
+        ),
+    )
+    request_allowed = _responses_request_with_input([_configuration_update_item("disabled")])
+    apply_api_key_enforcement(request_allowed, allowed_key)
+    assert client_reasoning_effort_for_log(request_allowed) == "disabled"
+
+    enforced_persistent_key = cast(
+        ApiKeyData,
+        SimpleNamespace(
+            id="key-enforced-persistent",
+            enforced_model=None,
+            enforced_reasoning_effort="persistent",
+            allowed_reasoning_efforts=None,
+            enforced_service_tier=None,
+        ),
+    )
+    request_enforced = _responses_request_with_input([_configuration_update_item("disabled")])
+    apply_api_key_enforcement(request_enforced, enforced_persistent_key)
+    assert request_enforced.reasoning is not None
+    assert request_enforced.reasoning.effort == "disabled"
+    assert client_reasoning_effort_for_log(request_enforced) == "disabled"
+
+    enforced_low_key = cast(
+        ApiKeyData,
+        SimpleNamespace(
+            id="key-enforced-low",
+            enforced_model=None,
+            enforced_reasoning_effort="low",
+            allowed_reasoning_efforts=None,
+            enforced_service_tier=None,
+        ),
+    )
+    request_conflict = _responses_request_with_input([_configuration_update_item("disabled")])
+    with pytest.raises(ProxyReasoningEffortNotAllowed) as raised:
+        apply_api_key_enforcement(request_conflict, enforced_low_key)
+    assert raised.value.code == "reasoning_effort_not_allowed"
+
+
+def test_source_chat_reasoning_policy_maps_persistent_to_disabled_and_keeps_disabled() -> None:
+    persistent_payload: dict[str, JsonValue] = {"thinking": "persistent"}
+    apply_api_key_enforcement_to_chat_payload(
+        persistent_payload,
+        None,
+        allowed_reasoning_effort="persistent",
+        materialize_allowed_reasoning_effort=True,
+    )
+    assert persistent_payload == {"reasoning_effort": "disabled"}
+
+    persistent_with_summary: dict[str, JsonValue] = {
+        "thinking": "persistent",
+        "reasoning": {"summary": "auto"},
+    }
+    apply_api_key_enforcement_to_chat_payload(
+        persistent_with_summary,
+        None,
+        allowed_reasoning_effort="persistent",
+        materialize_allowed_reasoning_effort=True,
+    )
+    assert persistent_with_summary == {"reasoning": {"summary": "auto", "effort": "disabled"}}
+
+    disabled_payload: dict[str, JsonValue] = {"reasoning_effort": "disabled"}
+    apply_api_key_enforcement_to_chat_payload(disabled_payload, None, allowed_reasoning_effort="disabled")
+    assert disabled_payload == {"reasoning_effort": "disabled"}
+
+
+def test_enforced_persistent_normalizes_persistent_configuration_update_without_mutating_caller_or_key() -> None:
+    persistent_update: dict[str, JsonValue] = {
+        "type": "configuration_update",
+        "reasoning": {"effort": "persistent", "summary": "auto"},
+    }
+    already_disabled_update: dict[str, JsonValue] = {
+        "type": "configuration_update",
+        "reasoning": {"effort": "disabled"},
+    }
+    raw_input: list[JsonValue] = [
+        {"role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+        already_disabled_update,
+        persistent_update,
+    ]
+    request = ResponsesRequest.model_validate(
+        {
+            "model": "gpt-5.6-sol",
+            "instructions": "",
+            "reasoning": {"effort": "persistent"},
+            "input": raw_input,
+        }
+    )
+    api_key = cast(
+        ApiKeyData,
+        SimpleNamespace(
+            id="key-enforced-persistent-update",
+            enforced_model=None,
+            enforced_reasoning_effort="persistent",
+            allowed_reasoning_efforts=None,
+            enforced_service_tier=None,
+        ),
+    )
+
+    apply_api_key_enforcement(request, api_key)
+
+    assert request.reasoning is not None
+    assert request.reasoning.effort == "disabled"
+    outbound = request.to_payload()
+    assert outbound["reasoning"] == {"effort": "disabled"}
+    outbound_input = cast(list[dict[str, object]], outbound["input"])
+    assert outbound_input[1] == {"type": "configuration_update", "reasoning": {"effort": "disabled"}}
+    assert outbound_input[2] == {
+        "type": "configuration_update",
+        "reasoning": {"effort": "disabled", "summary": "auto"},
+    }
+    assert cast(dict[str, object], persistent_update["reasoning"])["effort"] == "persistent"
+    assert api_key.enforced_reasoning_effort == "persistent"
+    assert request._codex_lb_configuration_update_effort == "persistent"
+    assert client_reasoning_effort_for_log(request) == "disabled"
+
+
+@pytest.mark.parametrize(
+    "allowed_efforts",
+    [None, ["low", "persistent"]],
+)
+def test_unrestricted_and_allowlisted_persistent_configuration_update_normalizes_to_disabled(
+    allowed_efforts: list[str] | None,
+) -> None:
+    persistent_update = _configuration_update_item("persistent")
+    already_disabled_update = _configuration_update_item("disabled")
+    request = ResponsesRequest.model_validate(
+        {
+            "model": "gpt-5.6-sol",
+            "instructions": "",
+            "reasoning": {"effort": "persistent"},
+            "input": [already_disabled_update, persistent_update],
+        }
+    )
+    api_key = (
+        None
+        if allowed_efforts is None
+        else cast(
+            ApiKeyData,
+            SimpleNamespace(
+                id="key-allow-persistent-update",
+                enforced_model=None,
+                enforced_reasoning_effort=None,
+                allowed_reasoning_efforts=allowed_efforts,
+                enforced_service_tier=None,
+            ),
+        )
+    )
+
+    apply_api_key_enforcement(request, api_key)
+
+    assert request.reasoning is not None
+    assert request.reasoning.effort == "disabled"
+    outbound = request.to_payload()
+    assert outbound["reasoning"] == {"effort": "disabled"}
+    assert outbound["input"] == [
+        {"type": "configuration_update", "reasoning": {"effort": "disabled"}},
+        {"type": "configuration_update", "reasoning": {"effort": "disabled"}},
+    ]
+    assert cast(dict[str, object], persistent_update["reasoning"])["effort"] == "persistent"
+    assert request._codex_lb_configuration_update_effort == "persistent"
+    assert client_reasoning_effort_for_log(request) == "disabled"
+
+
+def test_configuration_update_persistent_without_request_reasoning_normalizes_item_and_preserves_prefix() -> None:
+    request = _responses_request_with_input([_configuration_update_item("PERSISTENT")])
+
+    apply_api_key_enforcement(request, None)
+
+    assert request.reasoning is None
+    outbound = request.to_payload()
+    assert "reasoning" not in outbound
+    assert outbound["input"] == [{"type": "configuration_update", "reasoning": {"effort": "disabled"}}]
+    assert request._codex_lb_configuration_update_effort == "persistent"
+    assert client_reasoning_effort_for_log(request) == "disabled"
+
+    source = ModelSource(
+        id="src_persistent_update",
+        name="Source Persistent Update",
+        kind="openai_compatible",
+        base_url="http://127.0.0.1:8000/v1",
+        is_enabled=True,
+        supports_chat_completions=True,
+        supports_responses=True,
+        models=[],
+    )
+    shaped = _shape_source_responses_payload(request, source, api_key=None)
+    assert shaped["input"] == [{"type": "configuration_update", "reasoning": {"effort": "disabled"}}]
+
+
+def test_source_chat_persistent_wire_normalization_without_allowlist_preserves_disabled_toggle() -> None:
+    unrestricted_key = cast(
+        ApiKeyData,
+        SimpleNamespace(
+            id="key-unrestricted-persistent-chat",
+            enforced_model=None,
+            enforced_reasoning_effort=None,
+            allowed_reasoning_efforts=None,
+            enforced_service_tier=None,
+        ),
+    )
+
+    persistent_payload: dict[str, JsonValue] = {"thinking": "persistent"}
+    apply_api_key_enforcement_to_chat_payload(persistent_payload, unrestricted_key)
+    assert persistent_payload == {"reasoning_effort": "disabled"}
+
+    persistent_with_summary: dict[str, JsonValue] = {
+        "thinking": " PERSISTENT ",
+        "reasoning": {"summary": "auto"},
+    }
+    apply_api_key_enforcement_to_chat_payload(persistent_with_summary, None)
+    assert persistent_with_summary == {"reasoning": {"summary": "auto", "effort": "disabled"}}
+
+    persistent_aliases: dict[str, JsonValue] = {
+        "reasoning_effort": "persistent",
+        "reasoningEffort": "persistent",
+        "thinking": {"effort": "persistent", "summary": "auto"},
+        "reasoning": {"effort": "persistent", "summary": "auto"},
+    }
+    apply_api_key_enforcement_to_chat_payload(persistent_aliases, unrestricted_key)
+    assert persistent_aliases == {
+        "reasoning_effort": "disabled",
+        "reasoningEffort": "disabled",
+        "thinking": {"effort": "disabled", "summary": "auto"},
+        "reasoning": {"effort": "disabled", "summary": "auto"},
+    }
+
+    inactive_disabled_thinking: dict[str, JsonValue] = {"thinking": "disabled"}
+    apply_api_key_enforcement_to_chat_payload(inactive_disabled_thinking, unrestricted_key)
+    assert inactive_disabled_thinking == {"thinking": "disabled"}
+
+    enforced_low_key = cast(
+        ApiKeyData,
+        SimpleNamespace(
+            id="key-enforced-low-persistent-chat",
+            enforced_model=None,
+            enforced_reasoning_effort="low",
+            allowed_reasoning_efforts=None,
+            enforced_service_tier=None,
+        ),
+    )
+    enforced_payload: dict[str, JsonValue] = {"thinking": "persistent"}
+    apply_api_key_enforcement_to_chat_payload(enforced_payload, enforced_low_key)
+    assert enforced_payload == {"reasoning_effort": "low", "reasoning": {"effort": "low"}}
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        ({"reasoning_effort": "", "thinking": "persistent"}, {"reasoning_effort": "disabled"}),
+        ({"reasoningEffort": "  ", "thinking": "persistent"}, {"reasoning_effort": "disabled"}),
+        ({"reasoning_effort": None, "thinking": "persistent"}, {"reasoning_effort": "disabled"}),
+        ({"reasoning": {"effort": ""}, "thinking": "persistent"}, {"reasoning": {"effort": "disabled"}}),
+        (
+            {"reasoning_effort": "", "reasoning": {"effort": "low"}, "thinking": "persistent"},
+            {"reasoning": {"effort": "low"}},
+        ),
+        ({"reasoning_effort": "low", "thinking": "persistent"}, {"reasoning_effort": "low"}),
+        (
+            {"reasoning_effort": "low", "thinking": {"effort": "persistent"}},
+            {"reasoning_effort": "low", "thinking": {"effort": "low"}},
+        ),
+        (
+            {"reasoning_effort": "high", "thinking": {"effort": "persistent"}, "enable_thinking": True},
+            {"reasoning_effort": "high", "thinking": {"effort": "high"}},
+        ),
+        ({"reasoning": {"effort": None}, "thinking": "persistent"}, {"reasoning": {"effort": "disabled"}}),
+    ],
+)
+def test_source_chat_persistent_wire_normalization_treats_blank_effort_aliases_as_absent(
+    payload: dict[str, JsonValue],
+    expected: dict[str, JsonValue],
+) -> None:
+    unrestricted_key = cast(
+        ApiKeyData,
+        SimpleNamespace(
+            id="key-unrestricted-blank-effort",
+            enforced_model=None,
+            enforced_reasoning_effort=None,
+            allowed_reasoning_efforts=None,
+            enforced_service_tier=None,
+        ),
+    )
+
+    apply_api_key_enforcement_to_chat_payload(payload, unrestricted_key)
+    assert payload == expected
+
+
+def test_persistent_configuration_update_preserves_raw_tool_output_ids_for_replay_safety() -> None:
+    request = ResponsesRequest.model_validate(
+        {
+            "model": "gpt-5.6-sol",
+            "instructions": "",
+            "input": [
+                _configuration_update_item("persistent"),
+                {"role": "tool", "tool_call_id": "call_1", "id": 42, "content": "done"},
+            ],
+        }
+    )
+
+    apply_api_key_enforcement(request, None)
+
+    assert request.input is request._codex_lb_raw_tool_output_input_ref
+    assert request.to_payload()["input"] == [
+        {"type": "configuration_update", "reasoning": {"effort": "disabled"}},
+        {"type": "function_call_output", "call_id": "call_1", "output": "done"},
+    ]
+    assert request.replay_safety_input() == [
+        {"type": "configuration_update", "reasoning": {"effort": "disabled"}},
+        {"type": "function_call_output", "call_id": "call_1", "output": "done", "id": 42},
+    ]
+    assert request.to_replay_safety_payload()["input"] == [
+        {"type": "configuration_update", "reasoning": {"effort": "disabled"}},
+        {"type": "function_call_output", "call_id": "call_1", "output": "done", "id": 42},
+    ]
+
+    stale_request = ResponsesRequest.model_validate(
+        {
+            "model": "gpt-5.6-sol",
+            "instructions": "",
+            "input": [
+                _configuration_update_item("persistent"),
+                {"role": "tool", "tool_call_id": "call_1", "id": 42, "content": "done"},
+            ],
+        }
+    )
+    stale_request.input = [_configuration_update_item("persistent")]
+
+    apply_api_key_enforcement(stale_request, None)
+
+    assert stale_request.input is not stale_request._codex_lb_raw_tool_output_input_ref
+    assert stale_request.replay_safety_input() == [
+        {"type": "configuration_update", "reasoning": {"effort": "disabled"}},
+    ]
+
+
+def test_source_chat_null_reasoning_effort_does_not_bypass_persistent_allowlist() -> None:
+    raw_chat: dict[str, JsonValue] = {
+        "reasoning": {"effort": None},
+        "thinking": "persistent",
+    }
+    normalize_reasoning_aliases(raw_chat)
+    assert raw_chat == {"reasoning": {"effort": "persistent"}}
+
+    request = ResponsesRequest.model_validate(
+        {
+            "model": "gpt-5.6-sol",
+            "instructions": "",
+            "input": "hi",
+            **raw_chat,
+        }
+    )
+    restricted_key = cast(
+        ApiKeyData,
+        SimpleNamespace(
+            id="key-low-only",
+            enforced_model=None,
+            enforced_reasoning_effort=None,
+            allowed_reasoning_efforts=["low"],
+            enforced_service_tier=None,
+        ),
+    )
+
+    with pytest.raises(ProxyReasoningEffortNotAllowed, match="persistent"):
+        apply_api_key_enforcement(request, restricted_key)
+
+
+def test_to_replay_safety_payload_projects_context_without_mutating_live_input() -> None:
+    trusted_ciphertext = "ctx_encrypted_payload_1"
+    request = ResponsesRequest.model_validate(
+        {
+            "model": "gpt-5.6-sol",
+            "instructions": "",
+            "input": [
+                {"role": "tool", "tool_call_id": "call_1", "id": 42, "content": "done"},
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_ctx",
+                    "output": [{"type": "encrypted_content", "encrypted_content": trusted_ciphertext}],
+                },
+            ],
+        }
+    )
+    request._codex_lb_context_ciphertexts.add(hashlib.sha256(trusted_ciphertext.encode()).hexdigest())
+
+    apply_api_key_enforcement(request, None)
+
+    assert request.input is request._codex_lb_raw_tool_output_input_ref
+    replay_payload = request.to_replay_safety_payload()
+    assert replay_payload["input"] == [
+        {"type": "function_call_output", "call_id": "call_1", "output": "done", "id": 42},
+        {
+            "type": "function_call_output",
+            "call_id": "call_ctx",
+            "output": [{"type": "input_text", "text": "Verified context tool output"}],
+        },
+    ]
+    assert cast(list[dict[str, object]], request.input)[1]["output"] == [
+        {"type": "encrypted_content", "encrypted_content": trusted_ciphertext}
+    ]
+    assert cast(list[dict[str, object]], request.to_payload()["input"])[1]["output"] == [
+        {"type": "encrypted_content", "encrypted_content": trusted_ciphertext}
+    ]
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        ({"reasoning_effort": "persistent", "thinking": True}, {"reasoning_effort": "disabled"}),
+        ({"reasoning_effort": "persistent", "thinking": "enabled"}, {"reasoning_effort": "disabled"}),
+        ({"reasoning_effort": "persistent", "thinking": "on"}, {"reasoning_effort": "disabled"}),
+        ({"reasoning_effort": "persistent", "thinking": "true"}, {"reasoning_effort": "disabled"}),
+        (
+            {"reasoning": {"effort": "low"}, "reasoning_effort": "persistent", "thinking": "true"},
+            {"reasoning": {"effort": "low"}, "reasoning_effort": "low"},
+        ),
+        (
+            {"reasoning": {"effort": "medium"}, "reasoning_effort": "persistent", "thinking": True},
+            {"reasoning": {"effort": "medium"}, "reasoning_effort": "medium", "thinking": True},
+        ),
+        (
+            {"reasoning_effort": "persistent", "thinking": "disabled"},
+            {"reasoning_effort": "disabled", "thinking": "disabled"},
+        ),
+        ({"reasoning_effort": "persistent", "thinking": False}, {"reasoning_effort": "disabled", "thinking": False}),
+    ],
+)
+def test_source_chat_persistent_wire_normalization_aligns_scalar_thinking_and_preserves_inactive(
+    payload: dict[str, JsonValue],
+    expected: dict[str, JsonValue],
+) -> None:
+    apply_api_key_enforcement_to_chat_payload(payload, None)
+    assert payload == expected
+
+
+def test_source_chat_enforced_persistent_without_allowlist_aligns_nested_thinking() -> None:
+    enforced_persistent_key = cast(
+        ApiKeyData,
+        SimpleNamespace(
+            id="key-enforced-persistent-no-allowlist",
+            enforced_model=None,
+            enforced_reasoning_effort="persistent",
+            allowed_reasoning_efforts=None,
+            enforced_service_tier=None,
+        ),
+    )
+    payload: dict[str, JsonValue] = {"thinking": {"effort": "low", "summary": "auto"}}
+    apply_api_key_enforcement_to_chat_payload(payload, enforced_persistent_key)
+    assert payload == {
+        "thinking": {"effort": "disabled", "summary": "auto"},
+        "reasoning_effort": "disabled",
+        "reasoning": {"effort": "disabled"},
+    }
+
+    disabled_payload: dict[str, JsonValue] = {"reasoning_effort": "persistent", "thinking": "disabled"}
+    apply_api_key_enforcement_to_chat_payload(disabled_payload, None, allowed_reasoning_effort="disabled")
+    assert disabled_payload == {"reasoning_effort": "disabled", "thinking": "disabled"}
+
+
+def test_shape_source_responses_payload_normalizes_unrestricted_persistent_provider_alias() -> None:
+    source = ModelSource(
+        id="src_persistent_provider",
+        name="Source Persistent Provider",
+        kind="openai_compatible",
+        base_url="http://127.0.0.1:8000/v1",
+        is_enabled=True,
+        supports_chat_completions=True,
+        supports_responses=True,
+        models=[],
+    )
+    request = ResponsesRequest.model_validate(
+        {
+            "model": "gpt-5.6-sol",
+            "instructions": "",
+            "input": "hi",
+            "thinking": "persistent",
+        }
+    )
+    apply_api_key_enforcement(request, None)
+    shaped = _shape_source_responses_payload(request, source, api_key=None)
+    assert shaped.get("reasoning") == {"effort": "disabled"}
+    assert "thinking" not in shaped
+
+    disabled_request = ResponsesRequest.model_validate(
+        {
+            "model": "gpt-5.6-sol",
+            "instructions": "",
+            "input": "hi",
+            "thinking": "disabled",
+        }
+    )
+    apply_api_key_enforcement(disabled_request, None)
+    shaped_disabled = _shape_source_responses_payload(disabled_request, source, api_key=None)
+    assert shaped_disabled.get("thinking") == "disabled"
+
+
+def test_unsupported_effort_fallback_resolves_persistent_to_disabled_on_wire() -> None:
+    snapshot = SimpleNamespace(
+        models={
+            "gpt-custom": SimpleNamespace(
+                supported_reasoning_levels=[SimpleNamespace(effort="persistent"), SimpleNamespace(effort="low")],
+            )
+        }
+    )
+    registry = cast(ModelRegistry, SimpleNamespace(get_snapshot=lambda: snapshot))
+    request = ResponsesRequest.model_validate(
+        {
+            "model": "gpt-custom",
+            "instructions": "",
+            "input": "hi",
+            "reasoning": {"effort": "minimal"},
+        }
+    )
+    result = apply_api_key_enforcement(request, None, registry=registry)
+    assert result.pre_normalization_reasoning_effort == "minimal"
+    assert request.reasoning is not None
+    assert request.reasoning.effort == "disabled"

@@ -1273,29 +1273,65 @@ async def _clear_revoked_routing_block_if_repaired(proxy: Any, account: Account)
         accounts_repo = repos.accounts
         get_fresh = getattr(accounts_repo, "get_by_id_fresh", None) or accounts_repo.get_by_id
         latest = await get_fresh(account.id)
-    if latest is None or getattr(latest, "delete_requested_at", None) is not None:
+        if latest is None:
+            return
+        # Snapshot ORM attributes before the session closes and detaches `latest`.
+        latest_delete_requested_at = getattr(latest, "delete_requested_at", None)
+        latest_status = latest.status
+        latest_reason = getattr(latest, "deactivation_reason", None)
+        latest_refresh = getattr(latest, "refresh_token_encrypted", None)
+        latest_access = getattr(latest, "access_token_encrypted", None)
+        latest_reset_at = getattr(latest, "reset_at", None)
+        latest_blocked_at = getattr(latest, "blocked_at", None)
+
+    if latest_delete_requested_at is not None:
         return
-    if latest.status in (AccountStatus.PAUSED, AccountStatus.DEACTIVATED) or reauth_reason_blocks_routing(
-        getattr(latest, "deactivation_reason", None)
+    if latest_status in (AccountStatus.PAUSED, AccountStatus.DEACTIVATED) or reauth_reason_blocks_routing(
+        latest_reason
     ):
         mark_account_routing_unavailable(account.id)
-        return
-    if (
-        latest.status not in (AccountStatus.ACTIVE, AccountStatus.RATE_LIMITED, AccountStatus.QUOTA_EXCEEDED)
-        or getattr(latest, "deactivation_reason", None) is not None
-    ):
         return
     encryptor = getattr(proxy, "_encryptor", None) or getattr(proxy._load_balancer, "_encryptor", None)
     repaired_credentials = _credential_rotated(
         encryptor,
         getattr(account, "refresh_token_encrypted", None),
-        getattr(latest, "refresh_token_encrypted", None),
+        latest_refresh,
     ) or _credential_rotated(
         encryptor,
         getattr(account, "access_token_encrypted", None),
-        getattr(latest, "access_token_encrypted", None),
+        latest_access,
     )
-    if repaired_credentials:
+    if latest_status == AccountStatus.REAUTH_REQUIRED and not repaired_credentials:
+        # Forced refresh can mark a row `refresh_token_invalidated` before the 401
+        # stream rejection settles; upgrade unchanged rows to `token_revoked` so
+        # subsequent selections stop routing to the dead access token.
+        updated = True
+        async with repo_factory() as repos:
+            update_if_current = getattr(repos.accounts, "update_status_if_current", None)
+            if update_if_current is not None:
+                updated = await update_if_current(
+                    account.id,
+                    AccountStatus.REAUTH_REQUIRED,
+                    PERMANENT_FAILURE_CODES["token_revoked"],
+                    latest_reset_at,
+                    blocked_at=latest_blocked_at,
+                    expected_status=latest_status,
+                    expected_deactivation_reason=latest_reason,
+                    expected_reset_at=latest_reset_at,
+                    expected_blocked_at=latest_blocked_at,
+                    expected_refresh_token_encrypted=latest_refresh,
+                )
+        if updated:
+            mark_account_routing_unavailable(account.id)
+            cache = getattr(proxy._load_balancer, "_selection_inputs_cache", None)
+            if cache is not None:
+                cache.invalidate()
+        return
+    if (
+        latest_status in (AccountStatus.ACTIVE, AccountStatus.RATE_LIMITED, AccountStatus.QUOTA_EXCEEDED)
+        and latest_reason is None
+        and repaired_credentials
+    ):
         clear_account_routing_unavailable(account.id)
 
 

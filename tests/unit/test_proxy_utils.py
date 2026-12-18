@@ -21200,6 +21200,128 @@ async def test_stream_with_retry_token_revoked_without_replacement_preserves_aut
 
 
 @pytest.mark.asyncio
+async def test_clear_revoked_routing_block_if_repaired_snapshots_inside_session(monkeypatch):
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+
+    from sqlalchemy.orm.exc import DetachedInstanceError
+
+    from app.core.balancer import PERMANENT_FAILURE_CODES
+    from app.modules.proxy import account_cache
+    from app.modules.proxy._service.streaming import helpers as streaming_helpers
+
+    class _DetachedRow:
+        def __init__(self, **attrs: object) -> None:
+            self._attrs = attrs
+            self.detached = False
+
+        def __getattr__(self, name: str) -> object:
+            if self.detached:
+                raise DetachedInstanceError("detached")
+            return self._attrs[name]
+
+    marked: list[str] = []
+    cleared: list[str] = []
+    invalidated: list[bool] = []
+    monkeypatch.setattr(account_cache, "mark_account_routing_unavailable", marked.append)
+    monkeypatch.setattr(account_cache, "clear_account_routing_unavailable", cleared.append)
+
+    updates: list[tuple[tuple[object, ...], dict[str, object]]] = []
+    cas_result = True
+
+    def make_repo_factory(row: _DetachedRow):
+        class _Repo:
+            async def get_by_id_fresh(self, _aid: str) -> _DetachedRow:
+                return row
+
+            async def update_status_if_current(self, *args: object, **kwargs: object) -> bool:
+                updates.append((args, kwargs))
+                return cas_result
+
+        @asynccontextmanager
+        async def _factory():
+            try:
+                yield SimpleNamespace(accounts=_Repo())
+            finally:
+                row.detached = True
+
+        return _factory
+
+    row_revoked = _DetachedRow(
+        delete_requested_at=None,
+        status=AccountStatus.REAUTH_REQUIRED,
+        deactivation_reason=PERMANENT_FAILURE_CODES["refresh_token_invalidated"],
+        refresh_token_encrypted=b"rt1",
+        access_token_encrypted=b"at1",
+        reset_at=None,
+        blocked_at=None,
+    )
+    proxy = SimpleNamespace(
+        _encryptor=None,
+        _load_balancer=SimpleNamespace(
+            _repo_factory=make_repo_factory(row_revoked),
+            _encryptor=None,
+            _selection_inputs_cache=SimpleNamespace(invalidate=lambda: invalidated.append(True)),
+        ),
+    )
+    account = SimpleNamespace(id="acc_detached_1", refresh_token_encrypted=b"rt1", access_token_encrypted=b"at1")
+
+    await streaming_helpers._clear_revoked_routing_block_if_repaired(proxy, cast(Account, account))
+    assert marked == ["acc_detached_1"]
+    assert cleared == []
+    assert invalidated == [True]
+    assert len(updates) == 1
+    assert updates[0][0][2] == PERMANENT_FAILURE_CODES["token_revoked"]
+
+    # Concurrent re-auth winning the CAS must not mark the account unavailable.
+    marked.clear()
+    invalidated.clear()
+    updates.clear()
+    cas_result = False
+    row_race = _DetachedRow(
+        delete_requested_at=None,
+        status=AccountStatus.REAUTH_REQUIRED,
+        deactivation_reason=PERMANENT_FAILURE_CODES["refresh_token_invalidated"],
+        refresh_token_encrypted=b"rt1",
+        access_token_encrypted=b"at1",
+        reset_at=None,
+        blocked_at=None,
+    )
+    proxy_race = SimpleNamespace(
+        _encryptor=None,
+        _load_balancer=SimpleNamespace(
+            _repo_factory=make_repo_factory(row_race),
+            _encryptor=None,
+            _selection_inputs_cache=SimpleNamespace(invalidate=lambda: invalidated.append(True)),
+        ),
+    )
+    await streaming_helpers._clear_revoked_routing_block_if_repaired(proxy_race, cast(Account, account))
+    assert marked == []
+    assert invalidated == []
+
+    # Repaired credentials clear the routing block.
+    row_repaired = _DetachedRow(
+        delete_requested_at=None,
+        status=AccountStatus.ACTIVE,
+        deactivation_reason=None,
+        refresh_token_encrypted=b"rt2",
+        access_token_encrypted=b"at2",
+        reset_at=None,
+        blocked_at=None,
+    )
+    proxy_repaired = SimpleNamespace(
+        _encryptor=None,
+        _load_balancer=SimpleNamespace(
+            _repo_factory=make_repo_factory(row_repaired),
+            _encryptor=None,
+            _selection_inputs_cache=None,
+        ),
+    )
+    await streaming_helpers._clear_revoked_routing_block_if_repaired(proxy_repaired, cast(Account, account))
+    assert cleared == ["acc_detached_1"]
+
+
+@pytest.mark.asyncio
 async def test_stream_with_retry_keyed_queued_penalty_flushes_on_cancel(monkeypatch):
     """Cancel after a queued keyed mid-loop penalty must still flush health.
 

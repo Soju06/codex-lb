@@ -71,6 +71,7 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _active_http_bridge_instance_ring,
     _alias_fallback_key,
     _claim_durable_http_bridge_session_for_marker,
+    _detach_http_bridge_session_retiring_locked,
     _durable_bridge_lookup_active_owner,
     _durable_bridge_lookup_allows_local_reuse,
     _fail_http_bridge_owner_unavailable_after_probe,
@@ -110,7 +111,6 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _http_bridge_reconnect_turn_state,
     _http_bridge_request_budget_seconds,
     _http_bridge_request_needs_unanchored_handoff,
-    _http_bridge_retiring_on_detach,
     _http_bridge_session_account_active,
     _http_bridge_session_allows_api_key,
     _http_bridge_session_generation_count,
@@ -730,11 +730,10 @@ class _HTTPBridgeMixin(
                     or (not existing.closed and existing.account.status in ROUTABLE_STATUSES)
                 ):
                     old_account_id = existing.account.id
-                    retiring_with_visible_requests = _http_bridge_retiring_on_detach(existing)
-                    detached = self._detach_http_bridge_session_locked(
+                    detached, retiring_with_visible_requests = _detach_http_bridge_session_retiring_locked(
+                        self,
                         key,
                         expected_session=existing,
-                        mark_closed=not retiring_with_visible_requests,
                     )
                     if detached is not None:
                         force_durable_takeover = True
@@ -1462,12 +1461,11 @@ class _HTTPBridgeMixin(
                     not session.closed and session.account.status in ROUTABLE_STATUSES
                 ):
                     old_account_id = session.account.id
-                    retiring_with_visible_requests = _http_bridge_retiring_on_detach(session)
                     async with self._http_bridge_lock:
-                        detached = self._detach_http_bridge_session_locked(
+                        detached, retiring_with_visible_requests = _detach_http_bridge_session_retiring_locked(
+                            self,
                             key,
                             expected_session=session,
-                            mark_closed=not retiring_with_visible_requests,
                         )
                     if detached is not None:
                         force_durable_takeover_after_detach = True

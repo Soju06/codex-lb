@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 from types import SimpleNamespace
 from typing import cast
 
@@ -8,7 +9,7 @@ import pytest
 from app.core.exceptions import ProxyModelNotAllowed, ProxyReasoningEffortNotAllowed
 from app.core.openai.exceptions import ClientPayloadError
 from app.core.openai.model_registry import ModelRegistry
-from app.core.openai.requests import ResponsesCompactRequest, ResponsesRequest
+from app.core.openai.requests import ResponsesCompactRequest, ResponsesRequest, normalize_reasoning_aliases
 from app.core.types import JsonValue
 from app.db.models import ModelSource
 from app.modules.api_keys.service import ApiKeyData
@@ -1669,6 +1670,15 @@ def test_source_chat_persistent_wire_normalization_without_allowlist_preserves_d
             {"reasoning": {"effort": "low"}},
         ),
         ({"reasoning_effort": "low", "thinking": "persistent"}, {"reasoning_effort": "low"}),
+        (
+            {"reasoning_effort": "low", "thinking": {"effort": "persistent"}},
+            {"reasoning_effort": "low", "thinking": {"effort": "low"}},
+        ),
+        (
+            {"reasoning_effort": "high", "thinking": {"effort": "persistent"}, "enable_thinking": True},
+            {"reasoning_effort": "high", "thinking": {"effort": "high"}},
+        ),
+        ({"reasoning": {"effort": None}, "thinking": "persistent"}, {"reasoning": {"effort": "disabled"}}),
     ],
 )
 def test_source_chat_persistent_wire_normalization_treats_blank_effort_aliases_as_absent(
@@ -1735,4 +1745,73 @@ def test_persistent_configuration_update_preserves_raw_tool_output_ids_for_repla
     assert stale_request.input is not stale_request._codex_lb_raw_tool_output_input_ref
     assert stale_request.replay_safety_input() == [
         {"type": "configuration_update", "reasoning": {"effort": "disabled"}},
+    ]
+
+
+def test_source_chat_null_reasoning_effort_does_not_bypass_persistent_allowlist() -> None:
+    raw_chat: dict[str, JsonValue] = {
+        "reasoning": {"effort": None},
+        "thinking": "persistent",
+    }
+    normalize_reasoning_aliases(raw_chat)
+    assert raw_chat == {"reasoning": {"effort": "persistent"}}
+
+    request = ResponsesRequest.model_validate(
+        {
+            "model": "gpt-5.6-sol",
+            "instructions": "",
+            "input": "hi",
+            **raw_chat,
+        }
+    )
+    restricted_key = cast(
+        ApiKeyData,
+        SimpleNamespace(
+            id="key-low-only",
+            enforced_model=None,
+            enforced_reasoning_effort=None,
+            allowed_reasoning_efforts=["low"],
+            enforced_service_tier=None,
+        ),
+    )
+
+    with pytest.raises(ProxyReasoningEffortNotAllowed, match="persistent"):
+        apply_api_key_enforcement(request, restricted_key)
+
+
+def test_to_replay_safety_payload_projects_context_without_mutating_live_input() -> None:
+    trusted_ciphertext = "ctx_encrypted_payload_1"
+    request = ResponsesRequest.model_validate(
+        {
+            "model": "gpt-5.6-sol",
+            "instructions": "",
+            "input": [
+                {"role": "tool", "tool_call_id": "call_1", "id": 42, "content": "done"},
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_ctx",
+                    "output": [{"type": "encrypted_content", "encrypted_content": trusted_ciphertext}],
+                },
+            ],
+        }
+    )
+    request._codex_lb_context_ciphertexts.add(hashlib.sha256(trusted_ciphertext.encode()).hexdigest())
+
+    apply_api_key_enforcement(request, None)
+
+    assert request.input is request._codex_lb_raw_tool_output_input_ref
+    replay_payload = request.to_replay_safety_payload()
+    assert replay_payload["input"] == [
+        {"type": "function_call_output", "call_id": "call_1", "output": "done", "id": 42},
+        {
+            "type": "function_call_output",
+            "call_id": "call_ctx",
+            "output": [{"type": "input_text", "text": "Verified context tool output"}],
+        },
+    ]
+    assert cast(list[dict[str, object]], request.input)[1]["output"] == [
+        {"type": "encrypted_content", "encrypted_content": trusted_ciphertext}
+    ]
+    assert cast(list[dict[str, object]], request.to_payload()["input"])[1]["output"] == [
+        {"type": "encrypted_content", "encrypted_content": trusted_ciphertext}
     ]

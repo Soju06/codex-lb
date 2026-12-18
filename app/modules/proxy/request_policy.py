@@ -631,33 +631,94 @@ def _materialize_disabled_chat_thinking(payload: dict[str, JsonValue]) -> None:
         payload["reasoning_effort"] = "disabled"
 
 
-def _normalize_persistent_chat_wire_reasoning(payload: dict[str, JsonValue]) -> None:
-    """Rewrite client-plane ``persistent`` values to wire ``disabled`` on chat payloads."""
+def _has_persistent_chat_reasoning_control(payload: dict[str, JsonValue]) -> bool:
     for key in ("reasoning_effort", "reasoningEffort"):
         value = payload.get(key)
         if isinstance(value, str) and value.strip().lower() == "persistent":
-            payload[key] = "disabled"
+            return True
+    thinking = payload.get("thinking")
+    if isinstance(thinking, str) and thinking.strip().lower() == "persistent":
+        return True
+    if isinstance(thinking, dict):
+        thinking_effort = thinking.get("effort")
+        if isinstance(thinking_effort, str) and thinking_effort.strip().lower() == "persistent":
+            return True
     reasoning = payload.get("reasoning")
     if isinstance(reasoning, dict):
         reasoning_effort = reasoning.get("effort")
         if isinstance(reasoning_effort, str) and reasoning_effort.strip().lower() == "persistent":
-            reasoning = {**reasoning, "effort": "disabled"}
-            payload["reasoning"] = reasoning
+            return True
+    return False
+
+
+def _align_chat_dict_thinking(payload: dict[str, JsonValue], thinking: dict[str, JsonValue], wire_effort: str) -> None:
+    thinking_effort = thinking.get("effort")
+    if _is_blank_chat_reasoning_effort(thinking_effort):
+        thinking = {**thinking}
+        thinking.pop("effort", None)
+        payload["thinking"] = thinking
+    if isinstance(thinking_effort, str) and thinking_effort.strip():
+        aligned_thinking = {**thinking, "effort": wire_effort}
+        thinking_type = aligned_thinking.get("type")
+        if isinstance(thinking_type, str) and thinking_type.strip().lower() == "disabled":
+            aligned_thinking.pop("type")
+        if aligned_thinking.get("enabled") is False:
+            aligned_thinking.pop("enabled")
+        payload["thinking"] = aligned_thinking
+        return
+    thinking_type = thinking.get("type")
+    is_inactive = thinking.get("enabled") is False or (
+        isinstance(thinking_type, str) and thinking_type.strip().lower() == "disabled"
+    )
+    selects_implicit_medium = thinking.get("enabled") is True or (
+        isinstance(thinking_type, str) and thinking_type.strip().lower() == "enabled"
+    )
+    if is_inactive or (selects_implicit_medium and wire_effort != "medium"):
+        payload.pop("thinking")
+
+
+def _align_chat_enable_thinking_and_reasoning(payload: dict[str, JsonValue], wire_effort: str) -> None:
+    if "enable_thinking" in payload:
+        if wire_effort == "medium":
+            payload["enable_thinking"] = True
+        else:
+            payload.pop("enable_thinking", None)
+    reasoning = payload.get("reasoning")
+    if isinstance(reasoning, dict):
+        payload["reasoning"] = {**reasoning, "effort": wire_effort}
+
+
+def _normalize_persistent_chat_wire_reasoning(payload: dict[str, JsonValue]) -> None:
+    """Rewrite client-plane ``persistent`` controls to wire ``disabled`` and align retained aliases."""
+    if not _has_persistent_chat_reasoning_control(payload):
+        return
+    probe: dict[str, JsonValue] = dict(payload)
+    normalize_reasoning_aliases(probe)
+    probe_reasoning = probe.get("reasoning")
+    selected_effort = probe_reasoning.get("effort") if isinstance(probe_reasoning, dict) else None
+    wire_effort = (
+        resolve_wire_reasoning_effort(selected_effort)
+        if isinstance(selected_effort, str) and selected_effort.strip()
+        else "disabled"
+    )
+    for key in ("reasoning_effort", "reasoningEffort"):
+        if key in payload:
+            if _is_blank_chat_reasoning_effort(payload[key]):
+                payload.pop(key, None)
+            else:
+                payload[key] = wire_effort
     thinking = payload.get("thinking")
     if isinstance(thinking, dict):
-        thinking_effort = thinking.get("effort")
-        if isinstance(thinking_effort, str) and thinking_effort.strip().lower() == "persistent":
-            payload["thinking"] = {**thinking, "effort": "disabled"}
-    elif isinstance(thinking, str) and thinking.strip().lower() == "persistent":
-        # String-form ``thinking: "persistent"`` must become canonical
-        # ``reasoning_effort: "disabled"`` even for unrestricted keys, whereas
-        # inactive ``thinking: "disabled"`` stays untouched.
-        _materialize_disabled_chat_thinking(payload)
-        reasoning = payload.get("reasoning")
-        if "reasoning_effort" not in payload and "reasoningEffort" not in payload and isinstance(reasoning, dict):
-            existing_effort = reasoning.get("effort")
-            if _is_blank_chat_reasoning_effort(existing_effort):
-                payload["reasoning"] = {**reasoning, "effort": "disabled"}
+        _align_chat_dict_thinking(payload, thinking, wire_effort)
+    elif isinstance(thinking, str):
+        if wire_effort == "disabled":
+            # String-form ``thinking: "persistent"`` must become canonical
+            # ``reasoning_effort: "disabled"`` even for unrestricted keys, whereas
+            # inactive ``thinking: "disabled"`` stays untouched.
+            _materialize_disabled_chat_thinking(payload)
+        elif thinking.strip().lower() == "persistent":
+            payload.pop("thinking", None)
+    _align_chat_enable_thinking_and_reasoning(payload, wire_effort)
 
 
 def apply_api_key_enforcement_to_chat_payload(
@@ -687,29 +748,7 @@ def apply_api_key_enforcement_to_chat_payload(
         if "thinking" in payload:
             thinking = payload["thinking"]
             if isinstance(thinking, dict):
-                thinking_effort = thinking.get("effort")
-                if isinstance(thinking_effort, str) and not thinking_effort.strip():
-                    thinking = {**thinking}
-                    thinking.pop("effort")
-                    payload["thinking"] = thinking
-                if isinstance(thinking_effort, str) and thinking_effort.strip():
-                    aligned_thinking = {**thinking, "effort": wire_effort}
-                    thinking_type = aligned_thinking.get("type")
-                    if isinstance(thinking_type, str) and thinking_type.strip().lower() == "disabled":
-                        aligned_thinking.pop("type")
-                    if aligned_thinking.get("enabled") is False:
-                        aligned_thinking.pop("enabled")
-                    payload["thinking"] = aligned_thinking
-                else:
-                    thinking_type = thinking.get("type")
-                    is_inactive = thinking.get("enabled") is False or (
-                        isinstance(thinking_type, str) and thinking_type.strip().lower() == "disabled"
-                    )
-                    selects_implicit_medium = thinking.get("enabled") is True or (
-                        isinstance(thinking_type, str) and thinking_type.strip().lower() == "enabled"
-                    )
-                    if is_inactive or (selects_implicit_medium and wire_effort != "medium"):
-                        payload.pop("thinking")
+                _align_chat_dict_thinking(payload, thinking, wire_effort)
             elif wire_effort == "disabled":
                 # String-form ``thinking: "disabled"`` is treated as an inactive
                 # toggle by ``_normalize_thinking_alias``; materialize canonical
@@ -717,14 +756,7 @@ def apply_api_key_enforcement_to_chat_payload(
                 _materialize_disabled_chat_thinking(payload)
             else:
                 payload["thinking"] = wire_effort
-        if "enable_thinking" in payload:
-            if wire_effort == "medium":
-                payload["enable_thinking"] = True
-            else:
-                payload.pop("enable_thinking", None)
-        reasoning = payload.get("reasoning")
-        if isinstance(reasoning, dict):
-            payload["reasoning"] = {**reasoning, "effort": wire_effort}
+        _align_chat_enable_thinking_and_reasoning(payload, wire_effort)
         if materialize_allowed_reasoning_effort and not any(
             key in payload
             for key in ("reasoning_effort", "reasoningEffort", "thinking", "enable_thinking", "reasoning")

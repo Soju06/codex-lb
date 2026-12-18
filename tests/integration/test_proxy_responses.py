@@ -1460,8 +1460,13 @@ async def test_backend_responses_image_bypass_accepts_echoed_proxy_turn_state(as
     response = await async_client.post("/api/accounts/import", files=files)
     assert response.status_code == 200
 
+    # Under allow-bounded-inline-images-on-bridge (default ON), bounded inline
+    # images ride the bridge; pin inline_images_enabled=False so this
+    # bypass-contract test keeps exercising the image-bypass path.
     app_settings = Settings(
+        _env_file=None,
         http_responses_session_bridge_enabled=True,
+        http_responses_session_bridge_inline_images_enabled=False,
         proxy_request_budget_seconds=75.0,
         compact_request_budget_seconds=75.0,
         transcription_request_budget_seconds=120.0,

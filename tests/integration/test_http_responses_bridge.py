@@ -230,8 +230,18 @@ def _make_app_settings(
     codex_prewarm_enabled: bool = False,
     instance_id: str = "instance-a",
     instance_ring: list[str] | None = None,
+    inline_images_enabled: bool | None = None,
 ) -> Settings:
+    # ``inline_images_enabled=None`` (the default) OMITS the field so the
+    # production default (True, allow-bounded-inline-images-on-bridge)
+    # applies; passing an explicit bool pins the field (False = rollback).
+    overrides: dict[str, Any] = (
+        {}
+        if inline_images_enabled is None
+        else {"http_responses_session_bridge_inline_images_enabled": inline_images_enabled}
+    )
     return Settings(
+        _env_file=None,
         http_responses_session_bridge_enabled=enabled,
         http_responses_session_bridge_codex_prewarm_enabled=codex_prewarm_enabled,
         http_responses_session_bridge_max_sessions=max_sessions,
@@ -242,6 +252,7 @@ def _make_app_settings(
         compact_request_budget_seconds=75.0,
         transcription_request_budget_seconds=120.0,
         stream_idle_timeout_seconds=300.0,
+        **overrides,
     )
 
 
@@ -705,6 +716,31 @@ class _ErrorOnlyUpstreamWebSocket(_FakeBridgeUpstreamWebSocket):
                                 "The 'gpt-5.3-codex-spark' model is not supported when using Codex "
                                 "with a ChatGPT account."
                             ),
+                        },
+                    },
+                    separators=(",", ":"),
+                ),
+            )
+        )
+
+
+class _ModelNotFoundOnlyUpstreamWebSocket(_FakeBridgeUpstreamWebSocket):
+    message = "The model `gpt-5.5` does not exist or you do not have access to it."
+
+    async def send_text(self, text: str) -> None:
+        self.sent_text.append(text)
+        await self._messages.put(
+            _FakeUpstreamMessage(
+                "text",
+                text=json.dumps(
+                    {
+                        "type": "error",
+                        "status": 404,
+                        "error": {
+                            "type": "invalid_request_error",
+                            "code": "model_not_found",
+                            "message": self.message,
+                            "param": "model",
                         },
                     },
                     separators=(",", ":"),
@@ -8397,6 +8433,64 @@ async def test_v1_responses_http_bridge_refresh_failure_returns_proxy_error(asyn
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/v1/responses", "/backend-api/codex/responses"])
+@pytest.mark.parametrize("full_resend", [True, False])
+@pytest.mark.parametrize("permanent", [True, False], ids=["permanent", "transient"])
+async def test_bridge_owner_rejection_preserves_401_after_refresh_failure(
+    async_client, app_instance, monkeypatch, path, full_resend, permanent
+):
+    _install_bridge_settings(monkeypatch, enabled=True)
+    owner = await _import_account(async_client, "acc_refresh_owner", "refresh-owner@example.com")
+    upstream = _ClosingBridgeUpstreamWebSocket("resp_owner")
+    attempts: list[str] = []
+    code = "refresh_token_expired" if permanent else "invalid_response"
+
+    async def refresh(self, account, *, force=False, **kwargs):
+        assert account.id == owner
+        if force:
+            attempts.append(account.id)
+            raise proxy_module.RefreshError(code, "private refresh detail", permanent)
+        return account
+
+    async def connect(headers, access_token, account_id_header, **kwargs):
+        if upstream.sent_text:
+            raise ProxyResponseError(
+                401, openai_error("invalid_api_key", "Rejected", error_type="authentication_error")
+            )
+        return upstream
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", refresh)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", connect)
+    first = [{"role": "user", "content": [{"type": "input_text", "text": "first"}]}]
+    body = {"model": "gpt-5.1", "instructions": "Reply OK.", "stream": True, "prompt_cache_key": "refresh-owner"}
+    events = await _collect_sse_events(async_client, path, json_body={**body, "input": first})
+    prior = events[-1]["response"]
+    await _import_account(async_client, "acc_refresh_other", "refresh-other@example.com")
+    balancer = get_proxy_service_for_app(app_instance)._load_balancer
+    release = AsyncMock(wraps=balancer.release_account_lease)
+    mark = AsyncMock(wraps=balancer.mark_permanent_failure)
+    monkeypatch.setattr(balancer, "release_account_lease", release)
+    monkeypatch.setattr(balancer, "mark_permanent_failure", mark)
+    items = [*first, prior["output"][0]] if full_resend else []
+    items.append({"role": "user", "content": [{"type": "input_text", "text": "next"}]})
+    response = await async_client.post(path, json={**body, "input": items, "previous_response_id": prior["id"]})
+
+    assert attempts == [owner]
+    assert [call.args[0].account_id for call in release.await_args_list if call.args[0] is not None] == [owner]
+    if permanent:
+        mark.assert_awaited_once()
+        assert mark.await_args is not None
+        assert mark.await_args.args[0].id == owner
+        assert mark.await_args.args[1] == code
+    else:
+        mark.assert_not_awaited()
+    assert response.status_code == 401
+    assert response.json()["error"]["code"] == "invalid_api_key"
+    assert "private refresh detail" not in response.text
+    assert "x-codex-turn-state" not in response.headers
+
+
+@pytest.mark.asyncio
 async def test_v1_responses_http_bridge_transient_refresh_failure_returns_upstream_error(async_client, monkeypatch):
     _install_bridge_settings(monkeypatch, enabled=True)
     account_id = await _import_account(
@@ -16041,6 +16135,236 @@ async def test_v1_responses_http_bridge_retries_stale_account_model_route_on_ano
 
 
 @pytest.mark.asyncio
+async def test_v1_responses_http_bridge_preserves_exhausted_model_not_found_error(async_client, monkeypatch):
+    _install_bridge_settings(monkeypatch, enabled=True)
+    account_id = await _import_account(
+        async_client,
+        "acc_http_bridge_model_not_found_only",
+        "http-bridge-model-not-found-only@example.com",
+    )
+    account = await _get_account(account_id)
+    upstream = _ModelNotFoundOnlyUpstreamWebSocket()
+    connect_calls: list[str | None] = []
+    selection_exclusions: list[set[str]] = []
+
+    async def fake_select_account_with_budget(self, deadline, **kwargs):
+        del self, deadline
+        excluded = set(cast(set[str], kwargs.get("exclude_account_ids") or set()))
+        selection_exclusions.append(excluded)
+        if account.id in excluded:
+            return AccountSelection(account=None, error_message="No eligible accounts", error_code="no_accounts")
+        return AccountSelection(account=account, error_message=None, error_code=None)
+
+    async def fake_ensure_fresh_with_budget(self, target, *, force=False, timeout_seconds):
+        del self, force, timeout_seconds
+        return target
+
+    async def fake_connect_responses_websocket(
+        headers,
+        access_token,
+        account_id_header,
+        *,
+        base_url=None,
+        session=None,
+    ):
+        del headers, access_token, base_url, session
+        connect_calls.append(account_id_header)
+        return upstream
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_select_account_with_budget", fake_select_account_with_budget)
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fake_ensure_fresh_with_budget)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", fake_connect_responses_websocket)
+
+    response = await async_client.post(
+        "/v1/responses",
+        json={"model": "gpt-5.5", "input": "hello", "stream": True},
+    )
+    assert response.status_code == 404
+    assert response.json() == {
+        "error": {
+            "code": "model_not_found",
+            "message": "The model `gpt-5.5` does not exist or you do not have access to it.",
+            "param": "model",
+            "type": "invalid_request_error",
+        }
+    }
+    assert len(connect_calls) == 1
+    assert len(selection_exclusions) >= 2
+    assert selection_exclusions[0] == set()
+    assert account.id in selection_exclusions[1]
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "The model `gpt-5.5` does not exist or you do not have access to it.",
+        "The selected model is at capacity.",
+    ],
+)
+@pytest.mark.asyncio
+async def test_v1_responses_http_bridge_owner_bound_model_not_found_is_not_replayed(async_client, monkeypatch, message):
+    _install_bridge_settings(monkeypatch, enabled=True)
+    account_id = await _import_account(async_client, "acc_bridge_model_owner", "bridge-model-owner@example.com")
+    account = await _get_account(account_id)
+    upstream = _ModelNotFoundOnlyUpstreamWebSocket()
+    upstream.message = message
+    connect_calls: list[str | None] = []
+    selection_exclusions: list[set[str]] = []
+    terminal_slots: list[tuple[int, int]] = []
+    detach_request = proxy_module.ProxyService._detach_http_bridge_request
+
+    async def observe_terminal_slots(self, session, *, request_state):
+        async with session.pending_lock:
+            terminal_slots.append((len(session.pending_requests), session.queued_request_count))
+        return await detach_request(self, session, request_state=request_state)
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_detach_http_bridge_request", observe_terminal_slots)
+
+    async def fake_select_account_with_budget(self, deadline, **kwargs):
+        del self, deadline
+        selection_exclusions.append(set(kwargs.get("exclude_account_ids") or set()))
+        return AccountSelection(account=account, error_message=None, error_code=None)
+
+    async def fake_ensure_fresh_with_budget(self, target, *, force=False, timeout_seconds):
+        del self, force, timeout_seconds
+        return target
+
+    async def fake_connect_responses_websocket(
+        headers,
+        access_token,
+        account_id_header,
+        *,
+        base_url=None,
+        session=None,
+    ):
+        del headers, access_token, base_url, session
+        connect_calls.append(account_id_header)
+        return upstream
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_select_account_with_budget", fake_select_account_with_budget)
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fake_ensure_fresh_with_budget)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", fake_connect_responses_websocket)
+    response = await async_client.post(
+        "/v1/responses",
+        json={
+            "model": "gpt-5.5",
+            "input": [{"type": "reasoning", "id": "rs_owner", "encrypted_content": "owner-bound"}],
+            "stream": True,
+        },
+    )
+    assert response.status_code == 404
+    assert response.json()["error"] == {
+        "code": "model_not_found",
+        "message": message,
+        "param": "model",
+        "type": "invalid_request_error",
+    }
+    assert len(selection_exclusions) == 1
+    assert len(connect_calls) == 1
+    assert len(upstream.sent_text) == 1
+    assert terminal_slots == [(0, 0)]
+
+
+@pytest.mark.asyncio
+async def test_v1_responses_http_bridge_preserves_client_previous_response_model_not_found_with_capacity_message(
+    async_client,
+    monkeypatch,
+):
+    _install_bridge_settings(monkeypatch, enabled=True)
+    account_id = await _import_account(
+        async_client,
+        "acc_bridge_client_anchor_model_not_found",
+        "client-anchor-model-not-found@example.com",
+    )
+    account = await _get_account(account_id)
+
+    class _ModelNotFoundAfterFirstResponseUpstreamWebSocket(_FakeBridgeUpstreamWebSocket):
+        async def send_text(self, text: str) -> None:
+            if not self.sent_text:
+                await super().send_text(text)
+                return
+
+            self.sent_text.append(text)
+            await self._messages.put(
+                _FakeUpstreamMessage(
+                    "text",
+                    text=json.dumps(
+                        {
+                            "type": "error",
+                            "status": 404,
+                            "error": {
+                                "type": "invalid_request_error",
+                                "code": "model_not_found",
+                                "message": "The selected model is at capacity.",
+                                "param": "model",
+                            },
+                        },
+                        separators=(",", ":"),
+                    ),
+                )
+            )
+
+    upstream = _ModelNotFoundAfterFirstResponseUpstreamWebSocket()
+    connect_calls: list[tuple[str, str | None]] = []
+
+    async def fake_select_account_with_budget(self, deadline, **kwargs):
+        del self, deadline, kwargs
+        return AccountSelection(account=account, error_message=None, error_code=None)
+
+    async def fake_ensure_fresh_with_budget(self, target, *, force=False, timeout_seconds):
+        del self, force, timeout_seconds
+        return target
+
+    async def fake_connect_responses_websocket(
+        headers,
+        access_token,
+        account_id_header,
+        *,
+        base_url=None,
+        session=None,
+    ):
+        del headers, access_token, base_url, session
+        connect_calls.append((account_id, account_id_header))
+        return upstream
+
+    async def fail_legacy_stream(*args, **kwargs):
+        raise AssertionError("legacy core_stream_responses path must not be used when HTTP bridge is enabled")
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_select_account_with_budget", fake_select_account_with_budget)
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fake_ensure_fresh_with_budget)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", fake_connect_responses_websocket)
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fail_legacy_stream)
+
+    first = await async_client.post(
+        "/v1/responses",
+        json={"model": "gpt-5.5", "input": "hello"},
+    )
+    assert first.status_code == 200
+    first_response_id = first.json()["id"]
+
+    second = await async_client.post(
+        "/v1/responses",
+        json={
+            "model": "gpt-5.5",
+            "input": "follow up",
+            "previous_response_id": first_response_id,
+        },
+    )
+
+    assert second.status_code == 404
+    assert second.json()["error"] == {
+        "code": "model_not_found",
+        "message": "The selected model is at capacity.",
+        "param": "model",
+        "type": "invalid_request_error",
+    }
+    assert connect_calls == [(account_id, account.chatgpt_account_id)]
+    assert len(upstream.sent_text) == 2
+    second_upstream_payload = json.loads(upstream.sent_text[1])
+    assert second_upstream_payload["previous_response_id"] == first_response_id
+
+
+@pytest.mark.asyncio
 async def test_v1_responses_http_bridge_surfaces_selected_replacement_failure(async_client, monkeypatch):
     _install_bridge_settings(monkeypatch, enabled=True)
     first_account_id = await _import_account(
@@ -22457,6 +22781,78 @@ async def test_v1_responses_http_bridge_retries_accepted_output_free_capacity_er
     assert len(retry_upstream.sent_text) == 1
 
 
+@pytest.mark.parametrize(
+    ("accepted", "failover_enabled"),
+    [(True, True), (False, True), (False, False)],
+    ids=["accepted-capacity-message", "precreated-enabled", "precreated-dashboard-disabled"],
+)
+@pytest.mark.asyncio
+async def test_v1_responses_http_bridge_model_not_found_replay_policy(
+    async_client, monkeypatch, accepted, failover_enabled
+):
+    dashboard_settings = _make_dashboard_settings()
+    dashboard_settings.deterministic_failover_enabled = failover_enabled
+    app_settings = _make_app_settings(enabled=True)
+    app_settings.deterministic_failover_enabled = not failover_enabled
+    _install_proxy_settings(
+        monkeypatch,
+        app_settings=app_settings,
+        dashboard_settings=dashboard_settings,
+    )
+    monkeypatch.setattr(http_bridge_upstream_events_module, "_ACCOUNT_SELECTION_RECOVERY_DEFAULT_SLEEP_SECONDS", 0.01)
+    first = await _get_account(await _import_account(async_client, "acc_bridge_missing_a", "bridge-missing-a@test.com"))
+    second = await _get_account(
+        await _import_account(async_client, "acc_bridge_missing_b", "bridge-missing-b@test.com")
+    )
+    message = "Selected model is at capacity. Please try a different model."
+    if accepted:
+        failing_upstream = _AcceptedOutputFreeCapacityErrorUpstreamWebSocket(
+            error_code="model_not_found", error_message=message
+        )
+    else:
+        failing_upstream = _ModelNotFoundOnlyUpstreamWebSocket()
+        failing_upstream.message = message
+    replacement = _FakeBridgeUpstreamWebSocket("resp_bridge_missing_replacement")
+    connects, exclusions = _install_two_account_bridge_failover(
+        monkeypatch, first_account=first, second_account=second, upstreams=[failing_upstream, replacement]
+    )
+    response = await async_client.post(
+        "/v1/responses",
+        json={"model": "gpt-5.5", "input": "hello", "stream": True, "prompt_cache_key": "bridge-missing-replay"},
+    )
+
+    assert len(failing_upstream.sent_text) == 1
+    if not accepted and failover_enabled:
+        assert response.status_code == 200
+        events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: {")]
+        assert _assert_single_response_lifecycle_completed(events) == "resp_bridge_missing_replacement_1"
+        assert connects == [first.chatgpt_account_id, second.chatgpt_account_id]
+        assert first.id in exclusions[-1]
+        assert len(replacement.sent_text) == 1
+        return
+
+    assert connects == [first.chatgpt_account_id]
+    assert exclusions == [frozenset()]
+    assert replacement.sent_text == []
+    if accepted:
+        assert response.status_code == 200
+        events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: {")]
+        assert [event["type"] for event in events] == ["response.created", "response.in_progress", "response.failed"]
+        assert events[-1]["response"]["error"] == {
+            "code": "model_not_found",
+            "message": message,
+            "type": "service_unavailable_error",
+        }
+    else:
+        assert response.status_code == 404
+        assert response.json()["error"] == {
+            "code": "model_not_found",
+            "message": message,
+            "param": "model",
+            "type": "invalid_request_error",
+        }
+
+
 class _PromotionUpstreamWebSocket(_FakeBridgeUpstreamWebSocket):
     async def send_text(self, text: str) -> None:
         await super().send_text(text)
@@ -22482,6 +22878,7 @@ class _PromotionUpstreamWebSocket(_FakeBridgeUpstreamWebSocket):
 @pytest_asyncio.fixture
 async def promotion_transport(async_client, app_instance, monkeypatch):
     """Real routes, bridge/session/accounting; only replace upstream I/O."""
+    monkeypatch.delenv("CODEX_LB_HTTP_RESPONSES_SESSION_BRIDGE_INLINE_IMAGES_ENABLED", raising=False)
     dashboard = _make_dashboard_settings()
     dashboard.http_downstream_transport_policy = "smart"
     _install_proxy_settings(monkeypatch, app_settings=_make_app_settings(enabled=True), dashboard_settings=dashboard)
@@ -23156,7 +23553,7 @@ async def test_http_bridge_shared_admission_refuses_acknowledged_operation(app_i
     session = SimpleNamespace(
         pending_lock=asyncio.Lock(),
         pending_requests=deque([request_state]),
-        liveness_settlement_owner=None,
+        send_settlement_claimed=None,
         last_upstream_close_code=None,
         key=SimpleNamespace(affinity_kind="session_header", affinity_key="k", strength="soft"),
         account=SimpleNamespace(id="acct"),

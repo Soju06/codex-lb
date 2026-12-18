@@ -25,18 +25,22 @@ from app.core.clients.proxy import (
     filter_inbound_headers,
 )
 from app.core.clients.proxy import codex_control_request as core_codex_control_request
+from app.core.clock import scheduler_for
 from app.core.config.settings import get_settings
 from app.core.config.settings_cache import get_settings_cache
 from app.core.errors import openai_error
+from app.core.openai.images import V1ImageUsage
 from app.core.resilience.toggles import bind_resilience_toggles
 from app.core.upstream_proxy import ResolvedUpstreamRoute, UpstreamProxyRouteError
 from app.core.utils.request_id import ensure_request_id, get_request_id
+from app.core.utils.shared_future import _await_cleanup_deferring_cancellation
 from app.db.models import Account
 from app.modules.api_keys.service import ApiKeyData
 from app.modules.proxy._service.support import _request_log_client_fields, _RequestLogFailureMetadata
 from app.modules.proxy.affinity import _AffinityPolicy, _sticky_key_for_codex_control_request
 from app.modules.proxy.helpers import _header_account_id, _normalize_error_code, _parse_openai_error
 from app.modules.proxy.load_balancer import (
+    AccountLease,
     AccountSelection,
     effective_account_concurrency_caps,
     effective_routing_tunables,
@@ -267,6 +271,8 @@ class _CodexControlMixin:
         allow_cross_account_retry: bool = True,
         api_key: ApiKeyData | None = None,
         success_gate: Callable[[str, CodexControlResponse], Awaitable[bool]] | None = None,
+        image_model: str | None = None,
+        image_usage: V1ImageUsage | None = None,
         privacy_policy: CodexControlRequestPrivacyPolicy = CodexControlRequestPrivacyPolicy.STANDARD,
     ) -> CodexControlResponse:
         proxy = cast(_CodexControlServiceProtocol, self)
@@ -288,7 +294,8 @@ class _CodexControlMixin:
             codex_session_affinity=codex_session_affinity,
             body_session_id=body_session_id,
         )
-        selection_model = api_key.enforced_model if api_key is not None else None
+        # Image models are not text catalog entries. The API has already enforced the image model.
+        selection_model = api_key.enforced_model if api_key is not None and image_model is None else None
         routing_strategy = _routing_strategy(settings)
         account_id_value: str | None = None
         log_status = "error"
@@ -301,6 +308,18 @@ class _CodexControlMixin:
         route_fallback_used: bool | None = None
         route_fail_closed_reason: str | None = None
         request_kind = f"codex_control_{normalized_path.replace('/', '_')}"
+
+        lease: AccountLease | None = None
+
+        async def _release_image_slot() -> None:
+            nonlocal lease
+            if lease is not None:
+                current, lease = lease, None
+                cancelled = await _await_cleanup_deferring_cancellation(
+                    proxy._load_balancer.release_account_lease(current), scheduler=scheduler_for(proxy)
+                )
+                if cancelled is not None:
+                    raise cancelled
 
         def _account_id_for_log(account_id: str) -> str:
             if not sensitive_realtime_request:
@@ -323,7 +342,9 @@ class _CodexControlMixin:
         ) -> CodexControlResponse:
             nonlocal account_id_value, log_status
             account_id_value = successful_account.id
-            gate_succeeded = success_gate is None or await success_gate(successful_account.id, response)
+            gate_succeeded = (
+                image_model is not None or success_gate is None or await success_gate(successful_account.id, response)
+            )
             log_status = "success" if gate_succeeded else "error"
             return response
 
@@ -338,10 +359,12 @@ class _CodexControlMixin:
                 prefer_earlier_reset_window=_prefer_earlier_reset_window(settings),
                 routing_strategy=routing_strategy,
                 model=selection_model,
+                lease_kind="stream" if image_model is not None else None,
                 redact_sensitive_details=sensitive_realtime_request,
             )
+            lease = selection.lease
             account = selection.account
-            if not account:
+            if not account and image_model is None:
                 account = await proxy._select_codex_control_account_without_budget(
                     affinity=affinity,
                     api_key=api_key,
@@ -351,11 +374,11 @@ class _CodexControlMixin:
                     prefer_earlier_reset_window=_prefer_earlier_reset_window(settings),
                     privacy_policy=effective_privacy_policy,
                 )
-                if account is None:
-                    log_error_code = selection.error_code or "no_accounts"
-                    log_error_message = selection.error_message or "No active accounts available"
-                    status_code, error_payload = selection_failure_response(selection)
-                    raise ProxyResponseError(status_code, error_payload)
+            if account is None:
+                log_error_code = selection.error_code or "no_accounts"
+                log_error_message = selection.error_message or "No active accounts available"
+                status_code, error_payload = selection_failure_response(selection)
+                raise ProxyResponseError(status_code, error_payload)
             account_id_value = account.id
 
             async def _call_control(target: Account) -> CodexControlResponse:
@@ -379,7 +402,7 @@ class _CodexControlMixin:
                     route_endpoint_id = route.endpoint_id
                 route_trace = UpstreamProxyRouteTrace()
                 try:
-                    return await _service_core_codex_control_request()(
+                    result = await _service_core_codex_control_request()(
                         path,
                         method=method,
                         payload=payload,
@@ -393,6 +416,16 @@ class _CodexControlMixin:
                         route_trace=route_trace,
                         privacy_policy=effective_privacy_policy,
                     )
+                    # Validate here, before any initial or replacement account is credited with success.
+                    if (
+                        image_model is not None
+                        and success_gate is not None
+                        and not await success_gate(target.id, result)
+                    ):
+                        raise ProxyResponseError(
+                            502, openai_error("invalid_response", "Invalid native Images response")
+                        )
+                    return result
                 finally:
                     if route_trace.mode is not None:
                         route_mode = route_trace.mode
@@ -401,7 +434,9 @@ class _CodexControlMixin:
                         route_fallback_used = route_trace.fallback_used
 
             async def _select_control_failover(excluded_account_ids: set[str]) -> AccountSelection:
-                return await proxy._select_account_with_budget(
+                nonlocal lease
+                await _release_image_slot()
+                selection = await proxy._select_account_with_budget(
                     deadline,
                     request_id=request_id,
                     kind=request_kind,
@@ -416,11 +451,16 @@ class _CodexControlMixin:
                     sticky_seed_kind=affinity.seed_selection_kind,
                     sticky_max_age_seconds=affinity.max_age_seconds,
                     prefer_earlier_reset_accounts=settings.prefer_earlier_reset_accounts,
+                    prefer_earlier_reset_window=_prefer_earlier_reset_window(settings),
                     routing_strategy=routing_strategy,
                     model=selection_model,
+                    lease_kind="stream" if image_model is not None else None,
                     exclude_account_ids=excluded_account_ids,
                     redact_sensitive_details=sensitive_realtime_request,
                 )
+
+                lease = selection.lease
+                return selection
 
             try:
                 if allow_cross_account_retry:
@@ -461,7 +501,8 @@ class _CodexControlMixin:
                     account_id_value = failed_account.id
                     await _handle_proxy_error(failed_account, exc)
                     raise
-                if exc.status_code != 401:
+                # A disconnect before headers does not prove the image POST was never processed.
+                if exc.status_code != 401 and image_model is None:
                     failover = await proxy._retry_previsible_unary_call_failover(
                         exc,
                         account,
@@ -508,27 +549,7 @@ class _CodexControlMixin:
                         except ProxyResponseError as retry_exc:
                             await _handle_proxy_error(account, retry_exc)
                             if retry_exc.status_code == 401:
-                                selection = await proxy._select_account_with_budget(
-                                    deadline,
-                                    request_id=request_id,
-                                    kind=request_kind,
-                                    api_key=api_key,
-                                    sticky_key=affinity.selection_key,
-                                    sticky_kind=affinity.kind,
-                                    reallocate_sticky=affinity.reallocate_sticky,
-                                    sticky_source=affinity.codex_session_source,
-                                    legacy_sticky_key=affinity.legacy_selection_key,
-                                    legacy_continuity_source=affinity.legacy_continuity_source,
-                                    sticky_seed_key=affinity.seed_selection_key,
-                                    sticky_seed_kind=affinity.seed_selection_kind,
-                                    sticky_max_age_seconds=affinity.max_age_seconds,
-                                    prefer_earlier_reset_accounts=settings.prefer_earlier_reset_accounts,
-                                    prefer_earlier_reset_window=_prefer_earlier_reset_window(settings),
-                                    routing_strategy=routing_strategy,
-                                    model=selection_model,
-                                    exclude_account_ids={account.id},
-                                    redact_sensitive_details=sensitive_realtime_request,
-                                )
+                                selection = await _select_control_failover({account.id})
                                 if selection.account is not None:
                                     account = selection.account
                                     account_id_value = account.id
@@ -595,32 +616,40 @@ class _CodexControlMixin:
                 openai_error("upstream_proxy_unavailable", f"Upstream proxy route unavailable: {exc.reason}"),
             ) from exc
         finally:
-            await proxy._write_request_log(
-                account_id=None if sensitive_realtime_request else account_id_value,
-                api_key=api_key,
-                request_id=request_id,
-                model=None,
-                latency_ms=int((_service_time().monotonic() - start) * 1000),
-                status=log_status,
-                error_code=None if sensitive_realtime_request else log_error_code,
-                error_message=None if sensitive_realtime_request else log_error_message,
-                transport=_REQUEST_TRANSPORT_HTTP,
-                failure_phase=None if sensitive_realtime_request else failure_metadata.failure_phase,
-                failure_detail=None if sensitive_realtime_request else failure_metadata.failure_detail,
-                failure_exception_type=(
-                    None if sensitive_realtime_request else failure_metadata.failure_exception_type
-                ),
-                upstream_status_code=None if sensitive_realtime_request else failure_metadata.upstream_status_code,
-                upstream_error_code=None if sensitive_realtime_request else failure_metadata.upstream_error_code,
-                bridge_stage=None if sensitive_realtime_request else failure_metadata.bridge_stage,
-                upstream_proxy_route_mode=None if sensitive_realtime_request else route_mode,
-                upstream_proxy_pool_id=None if sensitive_realtime_request else route_pool_id,
-                upstream_proxy_endpoint_id=None if sensitive_realtime_request else route_endpoint_id,
-                upstream_proxy_fallback_used=(
-                    None if sensitive_realtime_request else (route_fallback_used if route_endpoint_id else None)
-                ),
-                upstream_proxy_fail_closed_reason=(None if sensitive_realtime_request else route_fail_closed_reason),
-                useragent=useragent,
-                useragent_group=useragent_group,
-                conversation_id=None if sensitive_realtime_request else conversation_id,
-            )
+            try:
+                await _release_image_slot()
+            finally:
+                await proxy._write_request_log(
+                    account_id=None if sensitive_realtime_request else account_id_value,
+                    api_key=api_key,
+                    request_id=request_id,
+                    model=image_model,
+                    input_tokens=image_usage.input_tokens if image_usage else None,
+                    output_tokens=image_usage.output_tokens if image_usage else None,
+                    cached_input_tokens=image_usage.cached_tokens if image_usage else None,
+                    latency_ms=int((_service_time().monotonic() - start) * 1000),
+                    status=log_status,
+                    error_code=None if sensitive_realtime_request else log_error_code,
+                    error_message=None if sensitive_realtime_request else log_error_message,
+                    transport=_REQUEST_TRANSPORT_HTTP,
+                    failure_phase=None if sensitive_realtime_request else failure_metadata.failure_phase,
+                    failure_detail=None if sensitive_realtime_request else failure_metadata.failure_detail,
+                    failure_exception_type=(
+                        None if sensitive_realtime_request else failure_metadata.failure_exception_type
+                    ),
+                    upstream_status_code=None if sensitive_realtime_request else failure_metadata.upstream_status_code,
+                    upstream_error_code=None if sensitive_realtime_request else failure_metadata.upstream_error_code,
+                    bridge_stage=None if sensitive_realtime_request else failure_metadata.bridge_stage,
+                    upstream_proxy_route_mode=None if sensitive_realtime_request else route_mode,
+                    upstream_proxy_pool_id=None if sensitive_realtime_request else route_pool_id,
+                    upstream_proxy_endpoint_id=None if sensitive_realtime_request else route_endpoint_id,
+                    upstream_proxy_fallback_used=(
+                        None if sensitive_realtime_request else (route_fallback_used if route_endpoint_id else None)
+                    ),
+                    upstream_proxy_fail_closed_reason=(
+                        None if sensitive_realtime_request else route_fail_closed_reason
+                    ),
+                    useragent=useragent,
+                    useragent_group=useragent_group,
+                    conversation_id=None if sensitive_realtime_request else conversation_id,
+                )

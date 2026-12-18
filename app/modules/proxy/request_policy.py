@@ -631,20 +631,30 @@ def _materialize_disabled_chat_thinking(payload: dict[str, JsonValue]) -> None:
         payload["reasoning_effort"] = "disabled"
 
 
-def _has_persistent_chat_reasoning_control(payload: dict[str, JsonValue]) -> bool:
+_ACTIVE_SCALAR_THINKING_STRINGS = frozenset({"enabled", "true", "on"})
+_INACTIVE_SCALAR_THINKING_STRINGS = frozenset({"disabled", "false", "off"})
+
+
+def _has_persistent_thinking_control(thinking: JsonValue) -> bool:
+    if isinstance(thinking, str) and thinking.strip().lower() == "persistent":
+        return True
+    if is_json_mapping(thinking):
+        thinking_effort = thinking.get("effort")
+        if isinstance(thinking_effort, str) and thinking_effort.strip().lower() == "persistent":
+            return True
+    return False
+
+
+def has_persistent_reasoning_control(payload: Mapping[str, JsonValue]) -> bool:
+    """Return whether a raw Responses/Chat dict contains any ``persistent`` reasoning control."""
     for key in ("reasoning_effort", "reasoningEffort"):
         value = payload.get(key)
         if isinstance(value, str) and value.strip().lower() == "persistent":
             return True
-    thinking = payload.get("thinking")
-    if isinstance(thinking, str) and thinking.strip().lower() == "persistent":
+    if _has_persistent_thinking_control(payload.get("thinking")):
         return True
-    if isinstance(thinking, dict):
-        thinking_effort = thinking.get("effort")
-        if isinstance(thinking_effort, str) and thinking_effort.strip().lower() == "persistent":
-            return True
     reasoning = payload.get("reasoning")
-    if isinstance(reasoning, dict):
+    if is_json_mapping(reasoning):
         reasoning_effort = reasoning.get("effort")
         if isinstance(reasoning_effort, str) and reasoning_effort.strip().lower() == "persistent":
             return True
@@ -688,9 +698,39 @@ def _align_chat_enable_thinking_and_reasoning(payload: dict[str, JsonValue], wir
         payload["reasoning"] = {**reasoning, "effort": wire_effort}
 
 
+def _align_chat_scalar_thinking_with_persistent(
+    payload: dict[str, JsonValue],
+    thinking: bool | str,
+    wire_effort: str,
+) -> None:
+    if isinstance(thinking, bool):
+        if not thinking:
+            return
+        if wire_effort == "disabled":
+            _materialize_disabled_chat_thinking(payload)
+        elif wire_effort != "medium":
+            payload.pop("thinking", None)
+        return
+    normalized_thinking = thinking.strip().lower()
+    if normalized_thinking == "disabled":
+        # Preserve an explicit inactive string control alongside another effort.
+        return
+    if normalized_thinking == "persistent":
+        if wire_effort == "disabled":
+            _materialize_disabled_chat_thinking(payload)
+        else:
+            payload.pop("thinking", None)
+        return
+    if normalized_thinking in _ACTIVE_SCALAR_THINKING_STRINGS:
+        if wire_effort == "disabled":
+            _materialize_disabled_chat_thinking(payload)
+        elif wire_effort != "medium":
+            payload.pop("thinking", None)
+
+
 def _normalize_persistent_chat_wire_reasoning(payload: dict[str, JsonValue]) -> None:
     """Rewrite client-plane ``persistent`` controls to wire ``disabled`` and align retained aliases."""
-    if not _has_persistent_chat_reasoning_control(payload):
+    if not has_persistent_reasoning_control(payload):
         return
     probe: dict[str, JsonValue] = dict(payload)
     normalize_reasoning_aliases(probe)
@@ -710,15 +750,37 @@ def _normalize_persistent_chat_wire_reasoning(payload: dict[str, JsonValue]) -> 
     thinking = payload.get("thinking")
     if isinstance(thinking, dict):
         _align_chat_dict_thinking(payload, thinking, wire_effort)
-    elif isinstance(thinking, str):
-        if wire_effort == "disabled":
-            # String-form ``thinking: "persistent"`` must become canonical
-            # ``reasoning_effort: "disabled"`` even for unrestricted keys, whereas
-            # inactive ``thinking: "disabled"`` stays untouched.
-            _materialize_disabled_chat_thinking(payload)
-        elif thinking.strip().lower() == "persistent":
-            payload.pop("thinking", None)
+    elif isinstance(thinking, (bool, str)):
+        _align_chat_scalar_thinking_with_persistent(payload, thinking, wire_effort)
     _align_chat_enable_thinking_and_reasoning(payload, wire_effort)
+
+
+def _align_chat_enforced_aliases(payload: dict[str, JsonValue], enforced_effort: str) -> None:
+    """Align caller-supplied chat aliases onto an API key's enforced effort."""
+    if "reasoningEffort" in payload:
+        payload["reasoningEffort"] = enforced_effort
+    thinking = payload.get("thinking")
+    if isinstance(thinking, dict):
+        _align_chat_dict_thinking(payload, thinking, enforced_effort)
+    elif isinstance(thinking, bool) and thinking and enforced_effort != "medium":
+        payload.pop("thinking", None)
+    elif isinstance(thinking, str):
+        normalized_thinking = thinking.strip().lower()
+        if normalized_thinking == "persistent" or (
+            normalized_thinking != "disabled"
+            and normalized_thinking in _ACTIVE_SCALAR_THINKING_STRINGS
+            and enforced_effort != "medium"
+        ):
+            payload.pop("thinking", None)
+        elif normalized_thinking not in _INACTIVE_SCALAR_THINKING_STRINGS and enforced_effort != "disabled":
+            payload["thinking"] = enforced_effort
+        elif normalized_thinking != "disabled" and enforced_effort == "disabled":
+            payload.pop("thinking", None)
+    if "enable_thinking" in payload:
+        if enforced_effort == "medium":
+            payload["enable_thinking"] = True
+        else:
+            payload.pop("enable_thinking", None)
 
 
 def apply_api_key_enforcement_to_chat_payload(
@@ -749,8 +811,11 @@ def apply_api_key_enforcement_to_chat_payload(
             thinking = payload["thinking"]
             if isinstance(thinking, dict):
                 _align_chat_dict_thinking(payload, thinking, wire_effort)
+            elif isinstance(thinking, str) and thinking.strip().lower() == "disabled":
+                # Keep an already inactive string toggle unchanged alongside another effort.
+                pass
             elif wire_effort == "disabled":
-                # String-form ``thinking: "disabled"`` is treated as an inactive
+                # String-form ``thinking: "persistent"`` is treated as an inactive
                 # toggle by ``_normalize_thinking_alias``; materialize canonical
                 # ``reasoning_effort`` instead of emitting an inactive toggle.
                 _materialize_disabled_chat_thinking(payload)
@@ -770,6 +835,7 @@ def apply_api_key_enforcement_to_chat_payload(
 
     if api_key.enforced_reasoning_effort is not None:
         enforced_effort = resolve_wire_reasoning_effort(api_key.enforced_reasoning_effort)
+        _align_chat_enforced_aliases(payload, enforced_effort)
         payload["reasoning_effort"] = enforced_effort
         reasoning = payload.get("reasoning")
         if isinstance(reasoning, dict):
@@ -965,9 +1031,11 @@ def normalize_unsupported_reasoning_effort(
     if normalized_effort not in _UNSUPPORTED_UPSTREAM_REASONING_EFFORTS:
         return None
 
-    fallback = _resolve_reasoning_effort_fallback(
-        payload.model,
-        registry=registry or get_model_registry(),
+    fallback = resolve_wire_reasoning_effort(
+        _resolve_reasoning_effort_fallback(
+            payload.model,
+            registry=registry or get_model_registry(),
+        )
     )
     payload.reasoning.effort = fallback
     logger.info(

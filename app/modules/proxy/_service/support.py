@@ -5,6 +5,7 @@ import inspect
 import logging
 import re
 import time
+import weakref
 from collections import deque
 from collections.abc import Awaitable, Callable, Coroutine, Mapping
 from contextvars import ContextVar, Token
@@ -46,6 +47,7 @@ from app.modules.api_keys.service import (
 from app.modules.model_sources.selection import ResponsesModelSourceOwnership
 from app.modules.proxy.affinity import _AffinityPolicy
 from app.modules.proxy.affinity_observation import AffinityObservation
+from app.modules.proxy.context_dispatch import ContextDispatchIdentity
 from app.modules.proxy.helpers import _normalize_error_code, _parse_openai_error, classify_upstream_failure
 from app.modules.proxy.load_balancer import (
     AccountLease,
@@ -733,6 +735,22 @@ class _WebSocketTransientRefreshFailover(Exception):
         self.account_id = account_id
 
 
+class _WebSocketPermanentRefreshFailover(Exception):
+    """Signals the WebSocket connect loop to fail over after a permanent refresh error.
+
+    Raised when a permanent ``RefreshError`` occurs on a movable request (not
+    hard-pinned to a required account). The loop releases the failed account's
+    stream lease, excludes it from remaining attempts, and continues with other
+    routable accounts, surfacing a 401 ``invalid_api_key`` if no replacement
+    account succeeds.
+    """
+
+    def __init__(self, account_id: str, message: str | None) -> None:
+        super().__init__(account_id)
+        self.account_id = account_id
+        self.message = message
+
+
 # ---- Refresh-claim contention failover helpers -----------------------------
 #
 # A transient cross-replica refresh contention (``is_transient_refresh_contention``:
@@ -1211,6 +1229,11 @@ class _WebSocketRequestState:
     # explicit turn-state header guarantees continuity for stale recovery.
     hard_continuity_anchor: bool = False
     proxy_injected_previous_response_id: bool = False
+    # Set when submit-time completed-operation lookup advances
+    # ``previous_response_id`` from the prepared anchor A to a newer completed
+    # response B; the original untrimmed client payload lacks B's completed
+    # output and must never fall back to an anchorless replay.
+    anchor_advanced_from_completed_operation: bool = False
     # Whether this request's input restates the whole context its response
     # builds on: no anchor, a proxy-injected anchor (the original full body is
     # retained), or a client full resend proven against stored context. A
@@ -1331,6 +1354,8 @@ class _WebSocketRequestState:
     legacy_lite_parallel_tool_calls: Literal["omitted", "true"] | None = None
     operation_parent_response_id: str | None = None
     operation_registered: bool = False
+    operation_session_id: str | None = None
+    operation_owner_epoch: int | None = None
     # Account-neutral durable recovery keeps the original operation identity
     # while asking request submission to rebind it to the replacement session.
     operation_rebind_required: bool = False
@@ -1360,6 +1385,13 @@ class _WebSocketRequestState:
     fresh_upstream_request_responses_lite_model: str | None = None
     request_stage: str = "first_turn"
     preferred_account_id: str | None = None
+    context_ciphertexts: set[str] = field(default_factory=set)
+    context_dispatch: ContextDispatchIdentity | None = None
+    # Participation is recorded only after the first classified upstream event
+    # confirms the request; the pre-send dispatch call is an ownership fence
+    # only. Prewarm requests never record participation at all.
+    record_context_participation: bool = True
+    context_participation_recorded: bool = False
     # Once an account-bound body has been dispatched, retries remain pinned to
     # that owner even when stale-anchor recovery removes previous_response_id.
     replay_required_account_id: str | None = None
@@ -1532,6 +1564,15 @@ class _HTTPBridgeOwnerForward:
     key: _HTTPBridgeSessionKey
 
 
+@dataclass(slots=True)
+class _DurableOperationLineage:
+    """Shared replacement lineage keeping promoted epoch and handoff waits across closed hops."""
+
+    session_id: str
+    promoted_epoch: int
+    pending_handoff_events: set[asyncio.Event] = field(default_factory=set)
+
+
 @dataclass(slots=True, weakref_slot=True)
 class _HTTPBridgeSession:
     key: _HTTPBridgeSessionKey
@@ -1547,11 +1588,17 @@ class _HTTPBridgeSession:
     queued_request_count: int
     last_used_at: float
     idle_ttl_seconds: float
+    # Monotonic timestamp when the current upstream WebSocket connected.
+    # Kept ``None`` by default so synthetic unit-test sessions without an
+    # explicit connection timestamp are not unexpectedly age-evicted.
+    connected_at: float | None = None
     # Wakes a reader that began an unbounded receive before the first request
     # was enqueued. The reader keeps one receive task alive across wakeups.
     upstream_reader_wakeup: asyncio.Event = field(default_factory=asyncio.Event)
     unanchored_reservation_id: str | None = None
     admission_waiter_count: int = 0
+    active_terminal_settlement_count: int = 0
+    pruned_idle_close: bool = False
     request_service_tier: str | None = None
     catalog_omission_quota_admission: CatalogOmissionQuotaAdmission | None = None
     lifecycle_lock: anyio.Lock = field(default_factory=fast_lock)
@@ -1637,6 +1684,18 @@ class _HTTPBridgeSession:
     # counter a pre-response bridge timeout cannot tell "upstream said nothing"
     # apart from "upstream spoke and our matching lost the frame".
     unmatched_upstream_liveness_count: int = 0
+    # One-shot flag set when a fresh replacement session supersedes a busy
+    # in-flight Codex bridge session for an unanchored full-history steer,
+    # preventing durable rehydration from injecting the superseded anchor.
+    skip_durable_anchor_rehydration_once: bool = False
+    # Same-instance successor that claimed a newer owner_epoch on this
+    # durable_session_id when retiring an active busy session. Used only for
+    # operation terminal settlement, never for lease renewal/release.
+    durable_operation_successor: "_HTTPBridgeSession | None" = None
+    durable_operation_promoted_epoch: int | None = None
+    durable_operation_predecessor_ref: weakref.ReferenceType["_HTTPBridgeSession"] | None = None
+    durable_operation_lineage: _DurableOperationLineage | None = None
+    pending_replacement_handoff_events: set[asyncio.Event] = field(default_factory=set)
 
     def require_send_settled(self) -> None:
         claim = self.send_settlement_claimed
@@ -1654,6 +1713,8 @@ class _HTTPBridgeSession:
         headers: dict[str, str],
         upstream: UpstreamWebSocket,
         access_token_expires_at: float | None,
+        *,
+        connected_at: float | None = None,
     ) -> None:
         """Replace account-bound transport state as one in-memory operation."""
         self.require_send_settled()
@@ -1662,6 +1723,76 @@ class _HTTPBridgeSession:
         self.upstream = upstream
         self.send_settlement_claimed = None
         self.access_token_expires_at = access_token_expires_at
+        if connected_at is not None:
+            self.connected_at = connected_at
+
+
+def _ensure_http_bridge_operation_lineage(session: Any) -> _DurableOperationLineage | None:
+    session_id = getattr(session, "durable_session_id", None)
+    owner_epoch = getattr(session, "durable_owner_epoch", None)
+    if session_id is None or not isinstance(owner_epoch, int):
+        return None
+    promoted_epoch = getattr(session, "durable_operation_promoted_epoch", None)
+    effective_epoch = max(owner_epoch, promoted_epoch) if isinstance(promoted_epoch, int) else owner_epoch
+    lineage = getattr(session, "durable_operation_lineage", None)
+    if isinstance(lineage, _DurableOperationLineage) and lineage.session_id == session_id:
+        if effective_epoch > lineage.promoted_epoch:
+            lineage.promoted_epoch = effective_epoch
+        return lineage
+    lineage = _DurableOperationLineage(session_id=session_id, promoted_epoch=effective_epoch)
+    session.durable_operation_lineage = lineage
+    return lineage
+
+
+def _http_bridge_operation_owner_epoch(session: Any) -> int | None:
+    """Return the owner epoch eligible to settle operations on ``session``."""
+    session_id = getattr(session, "durable_session_id", None)
+    owner_epoch = getattr(session, "durable_owner_epoch", None)
+    if session_id is None or owner_epoch is None:
+        return owner_epoch
+    promoted = getattr(session, "durable_operation_promoted_epoch", None)
+    if isinstance(promoted, int) and promoted > owner_epoch:
+        owner_epoch = promoted
+    root_lineage = getattr(session, "durable_operation_lineage", None)
+    if (
+        isinstance(root_lineage, _DurableOperationLineage)
+        and root_lineage.session_id == session_id
+        and root_lineage.promoted_epoch > owner_epoch
+    ):
+        owner_epoch = root_lineage.promoted_epoch
+    seen: set[int] = set()
+    curr: Any = session
+    while True:
+        successor = getattr(curr, "durable_operation_successor", None)
+        if successor is None or id(successor) in seen:
+            break
+        seen.add(id(successor))
+        successor_epoch = getattr(successor, "durable_owner_epoch", None)
+        if (
+            getattr(successor, "durable_session_id", None) == session_id
+            and isinstance(successor_epoch, int)
+            and successor_epoch > owner_epoch
+        ):
+            owner_epoch = successor_epoch
+        curr_promoted = getattr(curr, "durable_operation_promoted_epoch", None)
+        if isinstance(curr_promoted, int) and curr_promoted > owner_epoch:
+            owner_epoch = curr_promoted
+        succ_promoted = getattr(successor, "durable_operation_promoted_epoch", None)
+        if (
+            getattr(successor, "durable_session_id", None) == session_id
+            and isinstance(succ_promoted, int)
+            and succ_promoted > owner_epoch
+        ):
+            owner_epoch = succ_promoted
+        succ_lineage = getattr(successor, "durable_operation_lineage", None)
+        if (
+            isinstance(succ_lineage, _DurableOperationLineage)
+            and succ_lineage.session_id == session_id
+            and succ_lineage.promoted_epoch > owner_epoch
+        ):
+            owner_epoch = succ_lineage.promoted_epoch
+        curr = successor
+    return owner_epoch
 
 
 def _complete_http_bridge_handoff(
@@ -2163,6 +2294,7 @@ def _is_account_neutral_error_code(code: str | None) -> bool:
         "proxy_unavailable",
         "responses_compact_input_too_large",
         "stream_idle_timeout",
+        "context_scope_mismatch",
     }
 
 

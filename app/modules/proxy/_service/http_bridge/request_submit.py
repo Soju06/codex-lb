@@ -61,6 +61,7 @@ from app.core.errors import openai_error
 from app.core.openai.parsing import parse_sse_event
 from app.core.openai.requests import (
     ResponsesRequest,
+    normalize_configuration_update_wire_reasoning_efforts_in_payload,
 )
 from app.core.resilience.overload import is_local_overload_error_code
 from app.core.types import JsonObject, JsonValue
@@ -198,6 +199,7 @@ from app.modules.proxy._service.support import (
     _copy_websocket_route_metadata_from_session,
     _disarm_response_create_attempt,
     _event_type_from_payload,
+    _http_bridge_operation_owner_epoch,
     _HTTPBridgeResponseCreateAttempt,
     _HTTPBridgeRetryCircuitAttemptSelection,
     _HTTPBridgeSession,
@@ -248,6 +250,7 @@ from app.modules.proxy.affinity import (
 )
 from app.modules.proxy.affinity_observation import AffinityObservation
 from app.modules.proxy.api_key_usage import anchored_api_key_request_usage, estimate_api_key_request_usage
+from app.modules.proxy.context_dispatch import context_dispatch_identity, record_context_dispatch
 from app.modules.proxy.continuity import is_http_bridge_account_neutral_replay
 from app.modules.proxy.durable_bridge_repository import (
     DurableBridgeAliasRegistration,
@@ -1065,6 +1068,12 @@ async def _send_http_bridge_request_text_with_archive_id(
     # the exact frame that will cross the websocket so the metadata cannot
     # push an otherwise-valid response.create over the upstream limit.
     _enforce_http_bridge_response_create_text_size(request_state, text_data)
+    # Pre-send ownership fence only: participation is recorded after the first
+    # upstream event confirms the request, so a failed or cancelled send (or a
+    # prewarm) can never leave a false history participant behind.
+    await record_context_dispatch(
+        request_state.context_dispatch, session.api_key, session.account.id, record_participant=False
+    )
     if on_send_started is not None:
         on_send_started()
     token = set_request_id(request_state.archive_request_id)
@@ -1481,6 +1490,7 @@ class _HTTPBridgeRequestSubmitMixin:
         # Shallow copy: every mutation below rebinds top-level keys only, so
         # ``upstream_payload_base`` stays the pristine dump for the budget.
         upstream_payload = dict(upstream_payload_base)
+        normalize_configuration_update_wire_reasoning_efforts_in_payload(upstream_payload)
         upstream_payload.pop("stream", None)
         upstream_payload.pop("background", None)
         if include_type_field:
@@ -1523,6 +1533,10 @@ class _HTTPBridgeRequestSubmitMixin:
             request_log_id=request_log_id,
             archive_request_id=request_log_id or resolved_request_id,
             model=payload.model,
+            context_ciphertexts=set(payload._codex_lb_context_ciphertexts),
+            context_dispatch=context_dispatch_identity(
+                upstream_payload.get("reasoning"), upstream_payload.get("client_metadata")
+            ),
             service_tier=forwarded_service_tier,
             reasoning_effort=client_reasoning_effort_for_log(payload),
             api_key_reservation=api_key_reservation,
@@ -2110,14 +2124,44 @@ class _HTTPBridgeRequestSubmitMixin:
         # payload-too-large rejection cannot leave a submitted retry fence.
         text_data = self._http_bridge_text_with_account_installation_id(session, request_state, text_data)
         record_operation = getattr(self._durable_bridge, "record_operation", None)
+        operation_has_owner_binding = (
+            request_state.operation_session_id is not None or request_state.operation_owner_epoch is not None
+        )
+        operation_session_mismatch = (
+            (request_state.operation_registered or request_state.operation_id is not None)
+            and operation_has_owner_binding
+            and (
+                request_state.operation_session_id != session.durable_session_id
+                or request_state.operation_owner_epoch != session.durable_owner_epoch
+            )
+        )
+        requires_operation_rebind = request_state.operation_rebind_required or operation_session_mismatch
+        if requires_operation_rebind and (
+            not callable(record_operation) or session.durable_session_id is None or session.durable_owner_epoch is None
+        ):
+            session.closed = True
+            session.upstream_control.reconnect_requested = True
+            session.upstream_control.retire_after_drain = True
+            _record_continuity_fail_closed(
+                surface="http_bridge",
+                reason="operation_rebind_unavailable",
+                previous_response_id=request_state.previous_response_id,
+                session_id=request_state.session_id,
+                upstream_error_code="bridge_continuity_persistence_failed",
+            )
+            raise ProxyResponseError(
+                502,
+                openai_error(
+                    "bridge_continuity_persistence_failed",
+                    "Response operation continuity could not be persisted; retry the request.",
+                ),
+            )
         if (
             callable(record_operation)
             and (
-                request_state.previous_response_id is not None
-                or request_state.operation_rebind_required
-                or recovery_attempt_consumed
+                request_state.previous_response_id is not None or requires_operation_rebind or recovery_attempt_consumed
             )
-            and (request_state.operation_id is None or request_state.operation_rebind_required)
+            and (request_state.operation_id is None or requires_operation_rebind)
             and session.durable_session_id is not None
             and session.durable_owner_epoch is not None
         ):
@@ -2125,7 +2169,7 @@ class _HTTPBridgeRequestSubmitMixin:
             api_key_scope = durable_bridge_api_key_scope(session.key.api_key_id)
             operation_fingerprint = (
                 request_state.operation_fingerprint
-                if request_state.operation_rebind_required and request_state.operation_fingerprint is not None
+                if requires_operation_rebind and request_state.operation_fingerprint is not None
                 else _http_bridge_operation_fingerprint(
                     session_id=session.durable_session_id,
                     api_key_scope=api_key_scope,
@@ -2135,14 +2179,22 @@ class _HTTPBridgeRequestSubmitMixin:
             )
             operation_id = (
                 request_state.operation_id
-                if request_state.operation_rebind_required and request_state.operation_id is not None
+                if requires_operation_rebind and request_state.operation_id is not None
                 else durable_bridge_operation_id(session.durable_session_id, operation_fingerprint)
             )
             operation_parent_response_id = (
                 request_state.operation_parent_response_id
-                if request_state.operation_rebind_required
+                if requires_operation_rebind
                 else request_state.previous_response_id
             )
+            if requires_operation_rebind:
+                # Never carry a prior session's creation/rebind ownership flags
+                # into the replacement record_operation attempt; if this rebind
+                # fails or returns non-created/non-rebound, cleanup must not
+                # attempt rollback under the replacement session.
+                request_state.operation_registered = False
+                request_state.operation_created = False
+                request_state.operation_rebound = False
             # The operation row must not be committed until the exact
             # operation-tagged frame is known to fit. Otherwise a local size
             # rejection before ``send_text`` leaves a submitted ledger row
@@ -2170,7 +2222,7 @@ class _HTTPBridgeRequestSubmitMixin:
                 async def lookup_operation() -> Any:
                     nonlocal operation_fingerprint, operation_id, operation_tagged_text
                     operation = await lookup_operation_by_identity(operation_fingerprint, operation_id)
-                    if operation is not None or request_state.operation_rebind_required:
+                    if operation is not None or requires_operation_rebind:
                         return operation
                     legacy_fingerprint = _http_bridge_legacy_lite_operation_fingerprint(
                         api_key_scope=api_key_scope,
@@ -2229,6 +2281,7 @@ class _HTTPBridgeRequestSubmitMixin:
                             response_id=terminal_hard_turn_response_id,
                         )
                         request_state.hard_continuity_anchor = True
+                        request_state.anchor_advanced_from_completed_operation = True
                         operation_parent_response_id = terminal_hard_turn_response_id
                         operation_fingerprint = durable_bridge_operation_fingerprint(
                             api_key_scope=api_key_scope,
@@ -2288,6 +2341,7 @@ class _HTTPBridgeRequestSubmitMixin:
                                 hard_turn_chain_advanced = True
                                 seen_hard_turn_response_ids.add(completed_response_id)
                                 request_state.hard_continuity_anchor = True
+                                request_state.anchor_advanced_from_completed_operation = True
                                 operation_fingerprint = durable_bridge_operation_fingerprint(
                                     api_key_scope=api_key_scope,
                                     request_text=_text_without_account_installation_id(text_data),
@@ -2400,6 +2454,9 @@ class _HTTPBridgeRequestSubmitMixin:
                             request_state.operation_id = operation.operation_id
                             request_state.operation_fingerprint = operation_fingerprint
                             request_state.operation_registered = True
+                            request_state.operation_session_id = session.durable_session_id
+                            request_state.operation_owner_epoch = session.durable_owner_epoch
+                            request_state.operation_rebind_required = False
                             replay_queue: asyncio.Queue[str | None] = asyncio.Queue(maxsize=len(replay_events) + 1)
                             old_event_queue = request_state.event_queue
                             # The replay queue replaces the live queue after
@@ -2447,10 +2504,31 @@ class _HTTPBridgeRequestSubmitMixin:
                     ),
                     retry_after_seconds=retry_after_seconds,
                 )
+            operation_bound_session_id = getattr(operation, "session_id", None)
+            if operation_bound_session_id is not None and operation_bound_session_id != session.durable_session_id:
+                session.closed = True
+                session.upstream_control.reconnect_requested = True
+                session.upstream_control.retire_after_drain = True
+                _record_continuity_fail_closed(
+                    surface="http_bridge",
+                    reason="operation_session_binding_mismatch",
+                    previous_response_id=request_state.previous_response_id,
+                    session_id=request_state.session_id,
+                    upstream_error_code="bridge_continuity_persistence_failed",
+                )
+                raise ProxyResponseError(
+                    502,
+                    openai_error(
+                        "bridge_continuity_persistence_failed",
+                        "HTTP responses session ownership changed; retry the request.",
+                    ),
+                )
             request_state.operation_id = operation.operation_id
             request_state.operation_fingerprint = operation_fingerprint
             request_state.operation_parent_response_id = operation_parent_response_id
             request_state.operation_registered = True
+            request_state.operation_session_id = session.durable_session_id
+            request_state.operation_owner_epoch = session.durable_owner_epoch
             request_state.operation_rebind_required = False
             request_state.operation_created = operation.created
             request_state.operation_rebound = getattr(operation, "rebound", False)
@@ -2516,9 +2594,11 @@ class _HTTPBridgeRequestSubmitMixin:
             await self._release_http_bridge_admission_preregistration(session, request_state=request_state)
             if not session.upstream_close_attempted:
                 await self._retire_http_bridge_after_drain_if_ready(session)
+            request_state.awaiting_response_created = False
             raise ProxyResponseError(
                 502,
                 openai_error("upstream_unavailable", "HTTP responses session bridge is retiring"),
+                local_pre_dispatch_refusal=True,
             )
         if session.closed:
             async with session.lifecycle_lock:
@@ -2543,9 +2623,11 @@ class _HTTPBridgeRequestSubmitMixin:
                             cache_key_family=session.key.affinity_kind,
                             model_class=_extract_model_class(session.request_model) if session.request_model else None,
                         )
+                        request_state.awaiting_response_created = False
                         raise ProxyResponseError(
                             502,
                             openai_error("upstream_unavailable", "HTTP responses session bridge is closed"),
+                            local_pre_dispatch_refusal=True,
                         )
                     if current_session is not session:
                         _log_http_bridge_event(
@@ -2588,9 +2670,11 @@ class _HTTPBridgeRequestSubmitMixin:
                             cache_key_family=session.key.affinity_kind,
                             model_class=_extract_model_class(session.request_model) if session.request_model else None,
                         )
+                        request_state.awaiting_response_created = False
                         raise ProxyResponseError(
                             502,
                             openai_error("upstream_unavailable", "HTTP responses session bridge is closed"),
+                            local_pre_dispatch_refusal=True,
                         )
         text_data = self._http_bridge_text_with_account_installation_id(session, request_state, text_data)
         request_state.session_previous_gap_ms = int(max(0.0, request_state.started_at - session.last_used_at) * 1000)
@@ -2599,6 +2683,7 @@ class _HTTPBridgeRequestSubmitMixin:
         attributed_peer_rejection = False
         request_enqueued = False
         admission_waiter_registered = False
+        retiring_before_queue_admit = False
         try:
             # Register the submit as an admission waiter BEFORE any suspension
             # outside the lock: the waiter count keeps the idle sweeper and
@@ -2701,6 +2786,13 @@ class _HTTPBridgeRequestSubmitMixin:
                     request_state=request_state,
                     snapshot=reacquire_snapshot,
                 )
+                if session.upstream_control.retire_after_drain and not owned_unanchored_handoff:
+                    retiring_before_queue_admit = True
+                    raise ProxyResponseError(
+                        502,
+                        openai_error("upstream_unavailable", "HTTP responses session bridge is retiring"),
+                        local_pre_dispatch_refusal=True,
+                    )
                 session.queued_request_count += 1
                 if getattr(session, "unanchored_reservation_id", None) == request_scope_id:
                     session.unanchored_reservation_id = None
@@ -2718,6 +2810,8 @@ class _HTTPBridgeRequestSubmitMixin:
                 )
             )
             await _await_task_deferring_cancellation(cleanup_task)
+            if retiring_before_queue_admit and not session.upstream_close_attempted:
+                await self._retire_http_bridge_after_drain_if_ready(session)
             raise
         try:
             text_data = await self._inline_http_bridge_image_urls(text_data, request_state)
@@ -2795,6 +2889,7 @@ class _HTTPBridgeRequestSubmitMixin:
                     raise ProxyResponseError(
                         502,
                         openai_error("upstream_unavailable", "HTTP responses session bridge is closed"),
+                        local_pre_dispatch_refusal=True,
                     )
                 recovery_receipt: DurableBridgeAliasRegistrationReceipt | None = None
                 upstream_send_started = False
@@ -3070,6 +3165,39 @@ class _HTTPBridgeRequestSubmitMixin:
                                 retry_after_seconds=suppressed_retry_after_seconds,
                                 local_pre_dispatch_refusal=True,
                             )
+                    if request_state.operation_rebind_required or (
+                        request_state.operation_id is not None
+                        and (
+                            operation_has_owner_binding
+                            or (
+                                callable(record_operation)
+                                and session.durable_session_id is not None
+                                and session.durable_owner_epoch is not None
+                            )
+                        )
+                        and (
+                            not request_state.operation_registered
+                            or request_state.operation_session_id != session.durable_session_id
+                            or request_state.operation_owner_epoch != session.durable_owner_epoch
+                        )
+                    ):
+                        session.closed = True
+                        session.upstream_control.reconnect_requested = True
+                        session.upstream_control.retire_after_drain = True
+                        _record_continuity_fail_closed(
+                            surface="http_bridge",
+                            reason="operation_binding_missing_before_dispatch",
+                            previous_response_id=request_state.previous_response_id,
+                            session_id=request_state.session_id,
+                            upstream_error_code="bridge_continuity_persistence_failed",
+                        )
+                        raise ProxyResponseError(
+                            502,
+                            openai_error(
+                                "bridge_continuity_persistence_failed",
+                                "Response operation continuity could not be persisted; retry the request.",
+                            ),
+                        )
                     async with session.pending_lock:
                         session.pending_requests.append(request_state)
                         session.admission_waiter_count = max(0, session.admission_waiter_count - 1)
@@ -3317,6 +3445,8 @@ class _HTTPBridgeRequestSubmitMixin:
                                     )
                             if not marked_unknown:
                                 request_state.operation_registered = False
+                                request_state.operation_session_id = None
+                                request_state.operation_owner_epoch = None
                                 error_code = "bridge_continuity_persistence_failed"
                                 failure_error_message = (
                                     "Ambiguous response operation could not be persisted; retry the request."
@@ -3498,6 +3628,10 @@ class _HTTPBridgeRequestSubmitMixin:
             warmup_state = _WebSocketRequestState(
                 request_id=f"http_prewarm_{uuid4().hex}",
                 model=request_state.model,
+                context_dispatch=request_state.context_dispatch,
+                # A prewarm is not the real request: it must never record
+                # history participation.
+                record_context_participation=False,
                 service_tier=request_state.service_tier,
                 reasoning_effort=request_state.reasoning_effort,
                 api_key_reservation=None,
@@ -3789,27 +3923,32 @@ class _HTTPBridgeRequestSubmitMixin:
                 and request_state.operation_registered
                 and request_state.operation_id is not None
                 and not request_state.operation_dispatched
-                and session.durable_session_id is not None
-                and session.durable_owner_epoch is not None
             ):
                 rollback_operation = getattr(self._durable_bridge, "rollback_operation_before_dispatch", None)
-                if callable(rollback_operation):
+                rolled_back = False
+                if (
+                    callable(rollback_operation)
+                    and session.durable_session_id is not None
+                    and session.durable_owner_epoch is not None
+                ):
                     try:
-                        rolled_back = await _call_with_supported_optional_kwargs(
-                            rollback_operation,
-                            optional_kwargs={
-                                "restore_rebound": request_state.operation_rebound,
-                                "rebound_from_session_id": request_state.operation_rebound_from_session_id,
-                                "rebound_from_account_id": request_state.operation_rebound_from_account_id,
-                                "rebound_from_model": request_state.operation_rebound_from_model,
-                                "rebound_from_parent_response_id": (
-                                    request_state.operation_rebound_from_parent_response_id
-                                ),
-                            },
-                            operation_id=request_state.operation_id,
-                            session_id=session.durable_session_id,
-                            instance_id=_service_get_settings().http_responses_session_bridge_instance_id,
-                            owner_epoch=session.durable_owner_epoch,
+                        rolled_back = bool(
+                            await _call_with_supported_optional_kwargs(
+                                rollback_operation,
+                                optional_kwargs={
+                                    "restore_rebound": request_state.operation_rebound,
+                                    "rebound_from_session_id": request_state.operation_rebound_from_session_id,
+                                    "rebound_from_account_id": request_state.operation_rebound_from_account_id,
+                                    "rebound_from_model": request_state.operation_rebound_from_model,
+                                    "rebound_from_parent_response_id": (
+                                        request_state.operation_rebound_from_parent_response_id
+                                    ),
+                                },
+                                operation_id=request_state.operation_id,
+                                session_id=session.durable_session_id,
+                                instance_id=_service_get_settings().http_responses_session_bridge_instance_id,
+                                owner_epoch=session.durable_owner_epoch,
+                            )
                         )
                     except Exception:
                         rolled_back = False
@@ -3818,19 +3957,30 @@ class _HTTPBridgeRequestSubmitMixin:
                             request_state.operation_id,
                             exc_info=True,
                         )
-                    if rolled_back:
-                        request_state.operation_registered = False
-                        request_state.operation_created = False
-                        if request_state.operation_rebound:
-                            # The failed durable row was restored rather than
-                            # deleted. Preserve its identity so a capacity/gate
-                            # retry must rebind that exact fence before send.
-                            request_state.operation_rebind_required = True
-                            request_state.operation_rebound = False
-                        else:
-                            request_state.operation_id = None
-                            request_state.operation_fingerprint = None
-                            request_state.operation_parent_response_id = None
+                if rolled_back:
+                    request_state.operation_registered = False
+                    request_state.operation_created = False
+                    request_state.operation_session_id = None
+                    request_state.operation_owner_epoch = None
+                    if request_state.operation_rebound:
+                        # The failed durable row was restored rather than
+                        # deleted. Preserve its identity so a capacity/gate
+                        # retry must rebind that exact fence before send.
+                        request_state.operation_rebind_required = True
+                        request_state.operation_rebound = False
+                    else:
+                        request_state.operation_id = None
+                        request_state.operation_fingerprint = None
+                        request_state.operation_parent_response_id = None
+                else:
+                    # Rollback did not succeed (or was unavailable), so the
+                    # durable row may still belong to the retired session. Clear
+                    # active registration and require explicit rebinding before
+                    # any replacement session can dispatch.
+                    request_state.operation_registered = False
+                    request_state.operation_created = False
+                    request_state.operation_rebound = False
+                    request_state.operation_rebind_required = True
         finally:
             if getattr(session, "pending_durable_session_release", False) or request_state in getattr(
                 session, "pending_durable_session_release_request_states", ()
@@ -3859,6 +4009,13 @@ class _HTTPBridgeRequestSubmitMixin:
             await _release_websocket_response_create_gate(
                 request_state, session.response_create_gate, scheduler=scheduler_for(self)
             )
+        elif (
+            not request_enqueued
+            and not request_state.response_create_gate_acquired
+            and request_state.response_id is None
+            and request_state.response_event_count == 0
+        ):
+            request_state.awaiting_response_created = False
         if retire_closed_session:
             await self._retire_stale_pending_http_bridge_session(
                 session,
@@ -3987,9 +4144,12 @@ class _HTTPBridgeRequestSubmitMixin:
             _, cancellation = await _await_task_deferring_cancellation(release_task)
             if cancellation is not None:
                 raise cancellation
+            if request_state is not None:
+                request_state.awaiting_response_created = False
             raise ProxyResponseError(
                 502,
                 openai_error("upstream_unavailable", "HTTP responses session bridge is closed"),
+                local_pre_dispatch_refusal=True,
             )
         session.account_lease = lease
 
@@ -4626,7 +4786,11 @@ class _HTTPBridgeRequestSubmitMixin:
             caller_response_events_seen == 0 and (current_response_created or observed_new_completed_response)
         )
         should_close = False
-        async with self._http_bridge_lock:
+        bridge_lock = getattr(self, "_http_bridge_lock", None)
+        if bridge_lock is None:
+            session.closed = True
+            return
+        async with bridge_lock:
             if session.last_upstream_event_generation != baseline_event_generation:
                 became_healthy_during_suspend = True
             # A fence raised while this coroutine was suspended condemns the
@@ -5216,7 +5380,9 @@ class _HTTPBridgeRequestSubmitMixin:
                 # identity on its owner unless a dedicated rebind path has
                 # already replaced the operation ID.
                 candidate_portable = request_state.operation_id is None and (
-                    _websocket_request_text_is_account_neutral_fresh_replay(candidate_text)
+                    _websocket_request_text_is_account_neutral_fresh_replay(
+                        candidate_text, trusted_ciphertexts=request_state.context_ciphertexts
+                    )
                 )
                 request_text = _prepare_websocket_request_state_for_visible_output_replay(request_state)
                 if request_text is None or request_text != candidate_text:
@@ -5854,6 +6020,8 @@ class _HTTPBridgeRequestSubmitMixin:
                             "Security-work recovery operation could not be re-fenced; retry the request.",
                         ),
                     )
+                request_state.operation_session_id = session.durable_session_id
+                request_state.operation_owner_epoch = session.durable_owner_epoch
                 operation_rebound_for_retry = True
             retry_text = self._http_bridge_text_with_account_installation_id(session, request_state, retry_text)
             await _send_http_bridge_request_text_with_archive_id(
@@ -5869,12 +6037,13 @@ class _HTTPBridgeRequestSubmitMixin:
             raise
         except Exception as exc:
             logger.warning("HTTP bridge security-work retry failed", exc_info=True)
+            operation_owner_epoch = _http_bridge_operation_owner_epoch(session)
             if (
                 operation_rebound_for_retry
                 and not security_retry_send_started
                 and request_state.operation_id is not None
                 and session.durable_session_id is not None
-                and session.durable_owner_epoch is not None
+                and operation_owner_epoch is not None
             ):
                 update_operation = getattr(self._durable_bridge, "update_operation", None)
                 if callable(update_operation):
@@ -5883,7 +6052,7 @@ class _HTTPBridgeRequestSubmitMixin:
                             operation_id=request_state.operation_id,
                             session_id=session.durable_session_id,
                             instance_id=_service_get_settings().http_responses_session_bridge_instance_id,
-                            owner_epoch=session.durable_owner_epoch,
+                            owner_epoch=operation_owner_epoch,
                             state="failed",
                         )
                         if not restored:

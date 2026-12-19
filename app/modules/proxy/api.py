@@ -181,6 +181,7 @@ from app.core.openai.parsing import classify_event_type, parse_response_payload
 from app.core.openai.requests import (
     ResponsesCompactRequest,
     ResponsesRequest,
+    normalize_configuration_update_wire_reasoning_efforts_in_payload,
     normalize_tool_choice,
     normalize_tool_type,
     responses_request_has_explicit_prompt_cache_controls,
@@ -312,6 +313,7 @@ from app.modules.proxy.account_cache import get_account_selection_cache
 from app.modules.proxy.account_eligibility import account_access_token_expires_at
 from app.modules.proxy.api_key_usage import estimate_api_key_request_usage
 from app.modules.proxy.capability_routing import required_capability_metadata_values
+from app.modules.proxy.catalog_notes import with_astra_notes_default
 from app.modules.proxy.downstream_delivery import DeliveryTracedStreamingResponse
 from app.modules.proxy.helpers import (
     _apply_error_metadata,
@@ -339,6 +341,7 @@ from app.modules.proxy.request_policy import (
     apply_prohibit_fast_mode,
     enforce_strict_function_tools_format,
     enforce_strict_text_format,
+    has_persistent_reasoning_control,
     model_alias_requests_fast_mode,
     normalize_responses_request_payload,
     normalize_source_reasoning_aliases,
@@ -974,7 +977,7 @@ class _CodexControlAdapter(Protocol):
 
 
 class _PassthroughCodexControlAdapter:
-    privacy_policy: Final[CodexControlRequestPrivacyPolicy] = CodexControlRequestPrivacyPolicy.STANDARD
+    privacy_policy: Final = CodexControlRequestPrivacyPolicy.STANDARD
     success_gate: Final[None] = None
 
     async def finalize(
@@ -1058,51 +1061,12 @@ class _RealtimeCallCodexControlAdapter:
 _PASSTHROUGH_CODEX_CONTROL_ADAPTER = _PassthroughCodexControlAdapter()
 
 
-_NATIVE_HISTORY_NOTES_CONTROL_PATHS: Final[frozenset[str]] = frozenset(
-    {
-        "alpha/history/v2/list_windows",
-        "alpha/history/v2/list_items",
-        "alpha/history/v2/read_item",
-        "alpha/history/v2/search_contents",
-        "alpha/notes/v2/thread_hint",
-        "alpha/notes/v2/list_files_by_prefix",
-        "alpha/notes/v2/read_file",
-        "alpha/notes/v2/search_contents",
-        "alpha/notes/v2/append_to_file",
-        "alpha/notes/v2/write_file",
-    }
-)
-
-
-def _native_history_notes_session_id(payload: bytes) -> str | None:
-    """Read the plaintext ``context.session_id`` a native history/notes body carries.
-
-    codex-rs (``ext/history-notes/src/backend.rs``) always injects a plaintext
-    ``context`` object into the JSON body; ``x-openai-encrypted-tool-arguments``
-    is a flag header and does not encrypt the body. This mirrors the
-    thread-goal convention: a body that is not a JSON object is rejected
-    here, while routing only consumes a valid nonblank identity and the
-    upstream protocol stays authoritative for every other payload rule. A
-    JSON object without a usable identity is therefore forwarded unpinned.
-    """
-    try:
-        # Ignore integer token values when extracting ``context.session_id`` so
-        # oversized numeric fields in unrelated JSON members cannot trigger
-        # Python's int-string conversion limit (ValueError) before forwarding.
-        parsed = json.loads(payload, parse_int=lambda _raw: None)
-    except (JSONDecodeError, UnicodeDecodeError, ValueError) as exc:
-        raise HTTPException(status_code=400, detail="native history and notes payload must be valid JSON") from exc
-    if not isinstance(parsed, dict):
-        raise HTTPException(status_code=400, detail="native history and notes payload must be a JSON object")
-    context = parsed.get("context")
-    session_id = context.get("session_id") if isinstance(context, dict) else None
-    if not isinstance(session_id, str) or not session_id.strip():
-        return None
-    try:
-        session_id.encode("utf-8")
-    except UnicodeEncodeError:
-        return None
-    return session_id
+def _codex_context_error_response(request: Request, status_code: int) -> JSONResponse:
+    return _logged_error_json_response(
+        request,
+        status_code,
+        openai_error("context_backend_unavailable", "Codex context backend is unavailable", error_type="server_error"),
+    )
 
 
 async def _codex_control_proxy(
@@ -1120,14 +1084,6 @@ async def _codex_control_proxy(
             return capability_transport_denial
     try:
         payload = await request.body() if request.method.upper() not in {"GET", "HEAD"} else None
-        body_session_id = None
-        allow_cross_account_retry = True
-        if path in _NATIVE_HISTORY_NOTES_CONTROL_PATHS and payload is not None:
-            # History and notes are account-local upstream state with no
-            # idempotency contract, so they never fail over to another account,
-            # even when the body carries no usable identity.
-            body_session_id = _native_history_notes_session_id(payload)
-            allow_cross_account_retry = False
         response = await context.service.codex_control_request(
             path,
             method=request.method,
@@ -1135,8 +1091,6 @@ async def _codex_control_proxy(
             query_params=list(request.query_params.multi_items()),
             headers=request.headers,
             codex_session_affinity=True,
-            body_session_id=body_session_id,
-            allow_cross_account_retry=allow_cross_account_retry,
             api_key=api_key,
             privacy_policy=adapter.privacy_policy,
             success_gate=adapter.success_gate,
@@ -1154,6 +1108,49 @@ async def _codex_control_proxy(
         )
         return _realtime_call_error_response(request, status_code=503)
     return await adapter.finalize(request, context, response)
+
+
+@router.post("/alpha/history/v2/list_windows")
+@router.post("/alpha/history/v2/list_windows/", include_in_schema=False)
+@router.post("/alpha/history/v2/list_items")
+@router.post("/alpha/history/v2/list_items/", include_in_schema=False)
+@router.post("/alpha/history/v2/read_item")
+@router.post("/alpha/history/v2/read_item/", include_in_schema=False)
+@router.post("/alpha/history/v2/search_contents")
+@router.post("/alpha/history/v2/search_contents/", include_in_schema=False)
+@router.post("/alpha/notes/v2/thread_hint")
+@router.post("/alpha/notes/v2/thread_hint/", include_in_schema=False)
+@router.post("/alpha/notes/v2/list_files_by_prefix")
+@router.post("/alpha/notes/v2/list_files_by_prefix/", include_in_schema=False)
+@router.post("/alpha/notes/v2/read_file")
+@router.post("/alpha/notes/v2/read_file/", include_in_schema=False)
+@router.post("/alpha/notes/v2/search_contents")
+@router.post("/alpha/notes/v2/search_contents/", include_in_schema=False)
+@router.post("/alpha/notes/v2/append_to_file")
+@router.post("/alpha/notes/v2/append_to_file/", include_in_schema=False)
+@router.post("/alpha/notes/v2/write_file")
+@router.post("/alpha/notes/v2/write_file/", include_in_schema=False)
+async def codex_history_notes(
+    request: Request,
+    context: ProxyContext = Depends(get_proxy_context),
+    api_key: ApiKeyData = Security(validate_required_proxy_api_key),
+) -> Response:
+    capability_transport_denial = await _required_capability_http_transport_denial(request, api_key)
+    if capability_transport_denial is not None:
+        return capability_transport_denial
+    try:
+        response = await context.service.codex_context_request(
+            request.url.path.removeprefix("/backend-api/codex/").rstrip("/"),
+            payload=await request.body(),
+            headers=request.headers,
+            query_params=list(request.query_params.multi_items()),
+            api_key=api_key,
+        )
+    except ProxyResponseError as exc:
+        return _codex_context_error_response(request, exc.status_code)
+    except Exception:
+        return _codex_context_error_response(request, 503)
+    return _codex_control_response(response)
 
 
 @router.get("/thread/goal/get")
@@ -1233,25 +1230,6 @@ async def codex_alpha_search(
     api_key: ApiKeyData | None = Security(validate_proxy_api_key),
 ) -> Response:
     return await _codex_control_proxy(request, "alpha/search", context, api_key)
-
-
-@router.post("/alpha/history/v2/list_windows")
-@router.post("/alpha/history/v2/list_items")
-@router.post("/alpha/history/v2/read_item")
-@router.post("/alpha/history/v2/search_contents")
-@router.post("/alpha/notes/v2/thread_hint")
-@router.post("/alpha/notes/v2/list_files_by_prefix")
-@router.post("/alpha/notes/v2/read_file")
-@router.post("/alpha/notes/v2/search_contents")
-@router.post("/alpha/notes/v2/append_to_file")
-@router.post("/alpha/notes/v2/write_file")
-async def codex_native_history_notes(
-    request: Request,
-    context: ProxyContext = Depends(get_proxy_context),
-    api_key: ApiKeyData = Security(validate_required_proxy_api_key),
-) -> Response:
-    operation = request.scope["route"].path.removeprefix("/backend-api/codex/")
-    return await _codex_control_proxy(request, operation, context, api_key)
 
 
 @router.get("/agent-identities/jwks")
@@ -1931,6 +1909,7 @@ async def models(
 
 
 @v1_router.get("/models", response_model=None)
+@v1_router.get("/models/", response_model=None, include_in_schema=False)
 async def v1_models(
     request: Request,
     api_key: ApiKeyData | None = Security(validate_proxy_api_key),
@@ -1945,6 +1924,17 @@ async def v1_models(
     if request.query_params.get("client_version"):
         return await _build_codex_models_response(api_key)
     return await _build_models_response(api_key)
+
+
+@v1_router.get("/models/{model_id:path}", response_model=None)
+async def v1_model_retrieve(
+    request: Request,
+    model_id: str,
+    api_key: ApiKeyData | None = Security(validate_proxy_api_key),
+) -> Response:
+    # Always return the OpenAI-compatible single-model object regardless of
+    # `client_version`, matching OpenAI's GET /v1/models/{model} endpoint.
+    return await _build_model_response(request, model_id, api_key)
 
 
 @v1_router.get("/usage", response_model=V1UsageResponse)
@@ -3932,7 +3922,10 @@ async def _build_codex_models_response(api_key: ApiKeyData | None) -> Response:
         request_service_tier=None,
     )
     try:
-        return await _build_codex_models_response_body(api_key)
+        response = await _build_codex_models_response_body(api_key)
+        response.headers["Cache-Control"] = "private, no-cache"
+        response.headers["Vary"] = "Authorization"
+        return response
     finally:
         if reservation is not None:
             await _release_reservation_deferring_cancellation(reservation)
@@ -3945,6 +3938,7 @@ async def _build_codex_models_response_body(
     allowed_models = _allowed_models_for_api_key(api_key)
     exact_source_allowed_models = _exact_source_allowed_models_for_api_key(api_key)
     visibility_allowed_models = _codex_model_visibility_allowed_models(api_key)
+    auto_enable_astra_notes = api_key is not None and api_key.auto_enable_astra_notes
     context_window_overrides = await _effective_context_window_overrides()
 
     registry = get_model_registry()
@@ -3997,7 +3991,11 @@ async def _build_codex_models_response_body(
         if visibility_allowed_models is None:
             if allowed_models is not None and slug not in allowed_models:
                 continue
-            entry = _to_codex_model_entry(model, context_window_overrides=context_window_overrides)
+            entry = _to_codex_model_entry(
+                model,
+                context_window_overrides=context_window_overrides,
+                auto_enable_astra_notes=auto_enable_astra_notes,
+            )
             entries.append(entry)
             seen_slugs.add(slug)
             if is_public_model(model, allowed_models) and entry.visibility == "list":
@@ -4014,6 +4012,7 @@ async def _build_codex_models_response_body(
             model,
             context_window_overrides=context_window_overrides,
             visibility="list" if slug in visibility_allowed_models else "hide",
+            auto_enable_astra_notes=auto_enable_astra_notes,
         )
         entries.append(entry)
         seen_slugs.add(slug)
@@ -4088,13 +4087,28 @@ async def _build_models_response(api_key: ApiKeyData | None) -> Response:
             await _release_reservation_deferring_cancellation(reservation)
 
 
-async def _build_models_response_body(
+async def _build_model_response(
+    request: Request,
+    model_id: str,
     api_key: ApiKeyData | None,
 ) -> Response:
+    reservation = await _enforce_request_limits(
+        api_key,
+        request_model=None,
+        request_service_tier=None,
+    )
+    try:
+        return await _build_model_response_body(request, model_id, api_key)
+    finally:
+        if reservation is not None:
+            await _release_reservation_deferring_cancellation(reservation)
 
+
+async def _build_v1_model_items(
+    api_key: ApiKeyData | None,
+) -> list[ModelListItem]:
     allowed_models = _allowed_models_for_api_key(api_key)
     exact_source_allowed_models = _exact_source_allowed_models_for_api_key(api_key)
-    created = int(time.time())
     context_window_overrides = await _effective_context_window_overrides()
 
     registry = get_model_registry()
@@ -4102,7 +4116,7 @@ async def _build_models_response_body(
     source_models = await _list_enabled_source_catalog_models(api_key)
 
     if not models and not source_models:
-        return JSONResponse(content=_dump_v1_models_response(ModelListResponse(data=[])))
+        return []
 
     items: list[ModelListItem] = []
     seen_slugs: set[str] = set()
@@ -4110,7 +4124,12 @@ async def _build_models_response_body(
         if not is_public_model(model, allowed_models):
             continue
         items.append(
-            _to_model_list_item(slug, model, created=created, context_window_overrides=context_window_overrides)
+            _to_model_list_item(
+                slug,
+                model,
+                created=_model_list_created_at(model),
+                context_window_overrides=context_window_overrides,
+            )
         )
         seen_slugs.add(slug)
     for model in source_models:
@@ -4122,10 +4141,42 @@ async def _build_models_response_body(
         elif not is_public_model(model, allowed_models):
             continue
         items.append(
-            _to_model_list_item(model.slug, model, created=created, context_window_overrides=context_window_overrides)
+            _to_model_list_item(
+                model.slug,
+                model,
+                created=_model_list_created_at(model),
+                context_window_overrides=context_window_overrides,
+            )
         )
         seen_slugs.add(model.slug)
+    return items
+
+
+async def _build_models_response_body(
+    api_key: ApiKeyData | None,
+) -> Response:
+    items = await _build_v1_model_items(api_key)
     return JSONResponse(content=_dump_v1_models_response(ModelListResponse(data=items)))
+
+
+async def _build_model_response_body(
+    request: Request,
+    model_id: str,
+    api_key: ApiKeyData | None,
+) -> Response:
+    items = await _build_v1_model_items(api_key)
+    item = next((candidate for candidate in items if candidate.id == model_id), None)
+    if item is None:
+        return _logged_error_json_response(
+            request,
+            status_code=404,
+            content=openai_error(
+                "model_not_found",
+                f"The model '{model_id}' does not exist",
+                error_type="invalid_request_error",
+            ),
+        )
+    return JSONResponse(content=_dump_v1_model_item(item))
 
 
 async def _list_enabled_source_catalog_models(
@@ -4147,15 +4198,24 @@ async def _list_enabled_source_catalog_models(
     return source_models_to_upstream_models(sources)
 
 
-def _dump_v1_models_response(response: ModelListResponse) -> dict[str, JsonValue]:
-    payload = response.model_dump(mode="json")
-    for item in payload["data"]:
-        metadata = item.get("metadata")
-        if not isinstance(metadata, dict):
-            continue
+def _strip_null_model_metadata_fields(payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    metadata = payload.get("metadata")
+    if isinstance(metadata, dict):
         for key in ("additional_speed_tiers", "service_tiers", "default_service_tier"):
             if metadata.get(key) is None:
                 metadata.pop(key, None)
+    return payload
+
+
+def _dump_v1_model_item(item: ModelListItem) -> dict[str, JsonValue]:
+    return _strip_null_model_metadata_fields(item.model_dump(mode="json"))
+
+
+def _dump_v1_models_response(response: ModelListResponse) -> dict[str, JsonValue]:
+    payload = response.model_dump(mode="json")
+    for item in payload["data"]:
+        if isinstance(item, dict):
+            _strip_null_model_metadata_fields(item)
     return payload
 
 
@@ -4214,9 +4274,9 @@ def _to_model_list_item(
 def _model_list_created_at(model: UpstreamModel) -> int:
     for key in ("created", "created_at", "createdAt"):
         raw_value = model.raw.get(key)
-        if isinstance(raw_value, int):
+        if isinstance(raw_value, int) and not isinstance(raw_value, bool):
             return raw_value
-        if isinstance(raw_value, float):
+        if isinstance(raw_value, float) and math.isfinite(raw_value):
             return int(raw_value)
     return 0
 
@@ -4231,7 +4291,9 @@ def _is_codex_backend_catalog_model(model: UpstreamModel) -> bool:
     return model.supported_in_api or is_codex_shell_command_model(model)
 
 
-_CODEX_WIRE_REASONING_EFFORTS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"})
+_CODEX_WIRE_REASONING_EFFORTS = frozenset(
+    {"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"}
+)
 
 
 def _codex_model_truncation_policy(model: UpstreamModel) -> CodexTruncationPolicy:
@@ -4267,7 +4329,11 @@ def _codex_wire_default_reasoning_level(model: UpstreamModel) -> str | None:
 
 
 def _to_codex_model_entry(
-    model: UpstreamModel, *, context_window_overrides: Mapping[str, int], visibility: str | None = None
+    model: UpstreamModel,
+    *,
+    context_window_overrides: Mapping[str, int],
+    visibility: str | None = None,
+    auto_enable_astra_notes: bool = False,
 ) -> CodexModelEntry:
     raw = model.raw
     reasoning_levels = _codex_wire_reasoning_levels(model)
@@ -4304,7 +4370,7 @@ def _to_codex_model_entry(
     if effective_cw != model.context_window and "max_context_window" in extra:
         extra["max_context_window"] = effective_cw
 
-    return CodexModelEntry(
+    entry = CodexModelEntry(
         slug=model.slug,
         display_name=model.display_name,
         description=model.description,
@@ -4330,6 +4396,7 @@ def _to_codex_model_entry(
         experimental_supported_tools=_codex_model_experimental_supported_tools(model),
         **extra,
     )
+    return with_astra_notes_default(entry) if auto_enable_astra_notes else entry
 
 
 async def _effective_context_window_overrides() -> Mapping[str, int]:
@@ -4823,34 +4890,79 @@ async def _select_responses_model_source_with_continuity(
     raw_model: str | None = None,
     require_streaming: bool = False,
 ) -> tuple[tuple[ModelSource, str] | None, bool]:
-    """Select a source unless recorded subscription continuity owns the anchor.
+    """Select a source when the request has no subscription continuity constraint.
 
     Returns ``(selection, continuity_suppressed)``. ``continuity_suppressed``
-    is ``True`` when a recorded subscription owner for the turn state or
-    ``previous_response_id`` pinned the turn to a subscription account instead
-    of an enabled model source. Callers use it to tell that case apart from a
-    genuine lookup miss: only a genuine miss may consult the disabled-source
-    denial, because a continuity-suppressed turn already has a subscription
-    anchor that must keep being served.
+    is ``True`` when a recorded subscription owner, retired/unresolved
+    turn-state anchor, or ``previous_response_id`` pins the turn to the
+    subscription transport instead of an enabled model source. Callers use it
+    to tell that case apart from a genuine lookup miss: only a genuine miss may
+    consult the disabled-source denial, because a continuity-suppressed turn
+    is owned by the subscription transport, which resolves its continuity.
     """
+    turn_state = proxy_affinity_module._sticky_key_from_turn_state_header(request.headers)
     source_selection = await _select_responses_model_source(
         payload.model,
         api_key,
         raw_model=raw_model,
         require_streaming=require_streaming,
     )
-    if source_selection is None and payload.previous_response_id is None:
-        return None, False
+    requires_opaque_anchored_turn_state_check = (
+        payload.previous_response_id is not None
+        and turn_state is not None
+        and not proxy_affinity_module._is_synthesized_turn_state(turn_state)
+    )
+    if source_selection is None and not requires_opaque_anchored_turn_state_check:
+        if _source_probe_is_guaranteed_miss(api_key, payload.model, raw_model=raw_model):
+            return None, False
+        disabled = await _select_responses_model_source(
+            payload.model,
+            api_key,
+            raw_model=raw_model,
+            require_streaming=require_streaming,
+            only_disabled=True,
+        )
+        if disabled is None:
+            return None, False
 
-    turn_state = proxy_affinity_module._sticky_key_from_turn_state_header(request.headers)
     if turn_state is not None:
+        owner, durable_lookup = await context.service._lookup_turn_state_owner(
+            turn_state=turn_state,
+            api_key=api_key,
+            include_latest=True,
+        )
+        continuity_abandoned = (
+            durable_lookup is not None and getattr(durable_lookup, "continuity_abandoned", False) is True
+        )
+        if owner is not None and not continuity_abandoned:
+            payload._codex_lb_turn_state_owner_account_id = owner
+            payload._codex_lb_turn_state_owner_lookup_completed = True
+            return None, True
+        if continuity_abandoned:
+            payload._codex_lb_turn_state_owner_lookup_completed = True
+            return None, True
+        if durable_lookup is not None or not proxy_affinity_module._is_synthesized_turn_state(turn_state):
+            # The bridge applies the full continuity policy, including retired
+            # owners, request aliases and fresh reattaches. An opaque unresolved
+            # token or an unretired ownerless durable record must not enter
+            # source routing or bypass the direct-path guard.
+            if durable_lookup is not None and not continuity_abandoned:
+                payload._codex_lb_turn_state_owner_required = True
+            elif requires_opaque_anchored_turn_state_check:
+                turn_state_owner_account_id = await context.service._resolve_compact_turn_state_owner(
+                    turn_state=turn_state,
+                    api_key=api_key,
+                    fail_on_missing=True,
+                )
+                payload._codex_lb_turn_state_owner_account_id = turn_state_owner_account_id
+                payload._codex_lb_turn_state_owner_lookup_completed = True
+            return None, True
+        # Preserve the _resolve_compact_turn_state_owner hook for callers/tests
+        # that resolve a synthesized turn-state owner via that seam.
         turn_state_owner_account_id = await context.service._resolve_compact_turn_state_owner(
             turn_state=turn_state,
             api_key=api_key,
-            # Synthetic markers are compatibility placeholders when their
-            # bridge alias is unavailable; non-synthetic client values remain
-            # hard continuity constraints.
-            fail_on_missing=not proxy_affinity_module._is_synthesized_turn_state(turn_state),
+            fail_on_missing=False,
         )
         payload._codex_lb_turn_state_owner_account_id = turn_state_owner_account_id
         payload._codex_lb_turn_state_owner_lookup_completed = True
@@ -5042,6 +5154,7 @@ async def _disabled_model_source_denial(
                 turn_state=turn_state,
                 api_key=api_key,
                 fail_on_missing=not proxy_affinity_module._is_synthesized_turn_state(turn_state),
+                allow_retired_owner_recovery=True,
             )
             if turn_state_owner_account_id is not None:
                 return None
@@ -5412,15 +5525,20 @@ async def _source_responses_response(
         # the request that claimed it.
         if isinstance(payload, ResponsesCompactRequest):
             compact_source_payload = strip_source_telemetry(payload.model_dump(mode="json", exclude_none=True))
+            normalize_configuration_update_wire_reasoning_efforts_in_payload(compact_source_payload)
             compact_source_payload.pop("store", None)
             compact_source_payload.pop("stream", None)
-            if api_key is not None and (
-                api_key.enforced_reasoning_effort is not None
-                or (
-                    api_key.allowed_reasoning_efforts is not None
-                    and payload._codex_lb_client_reasoning_effort is not None
+            has_persistent_alias = has_persistent_reasoning_control(compact_source_payload)
+            if (
+                api_key is not None
+                and (
+                    api_key.enforced_reasoning_effort is not None
+                    or (
+                        api_key.allowed_reasoning_efforts is not None
+                        and payload._codex_lb_client_reasoning_effort is not None
+                    )
                 )
-            ):
+            ) or has_persistent_alias:
                 normalize_source_reasoning_aliases(compact_source_payload)
             reasoning = compact_source_payload.get("reasoning")
             if isinstance(reasoning, dict) and isinstance(effort := reasoning.get("effort"), str):
@@ -5563,8 +5681,14 @@ def _shape_source_responses_payload(
     """Project the client body onto what the source may see (telemetry stripped, reasoning aliases resolved)."""
 
     source_payload = strip_source_telemetry(payload.model_dump_for_forwarding())
-    preserve_materialized_provider_alias = payload._codex_lb_provider_reasoning_effort_materialized and (
-        api_key is None or (api_key.enforced_reasoning_effort is None and api_key.allowed_reasoning_efforts is None)
+    normalize_configuration_update_wire_reasoning_efforts_in_payload(source_payload)
+    has_persistent_alias = has_persistent_reasoning_control(source_payload)
+    preserve_materialized_provider_alias = (
+        payload._codex_lb_provider_reasoning_effort_materialized
+        and not has_persistent_alias
+        and (
+            api_key is None or (api_key.enforced_reasoning_effort is None and api_key.allowed_reasoning_efforts is None)
+        )
     )
     if preserve_materialized_provider_alias:
         reasoning = source_payload.get("reasoning")
@@ -5574,10 +5698,13 @@ def _shape_source_responses_payload(
                 source_payload["reasoning"] = reasoning
             else:
                 source_payload.pop("reasoning")
-    if api_key is not None and (
-        api_key.enforced_reasoning_effort is not None
-        or (api_key.allowed_reasoning_efforts is not None and payload._codex_lb_client_reasoning_effort is not None)
-    ):
+    if (
+        api_key is not None
+        and (
+            api_key.enforced_reasoning_effort is not None
+            or (api_key.allowed_reasoning_efforts is not None and payload._codex_lb_client_reasoning_effort is not None)
+        )
+    ) or has_persistent_alias:
         normalize_source_reasoning_aliases(source_payload)
     request_reasoning_effort = (
         payload._codex_lb_request_reasoning_effort

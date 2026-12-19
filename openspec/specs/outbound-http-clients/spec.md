@@ -1431,6 +1431,31 @@ The native WebSocket delivery queue MUST accept ordered frame bursts within a 32
 - **WHEN** the helper acknowledges a send or a close
 - **THEN** the acknowledgment completes without waiting for downstream to drain those frames
 
+### Requirement: Opaque native WebSocket messages fit IPC framing
+
+On a connection whose client explicitly opts in with `ipc_fragments`, the native
+helper MUST split opaque WebSocket messages into events within the IPC reader
+line limit. The client MUST confirm helper support before opting in and MUST
+reconstruct one message within the connection's configured receive bound.
+Without opt-in, the helper MUST retain protocol-v1 whole-message delivery.
+
+#### Scenario: An opaque message needs more than one IPC line
+
+- **WHEN** opaque text or binary arrives in multiple IPC fragments
+- **THEN** the receiver delivers one original message in order
+- **AND** send acknowledgements can complete between fragments
+
+#### Scenario: Fragment sequence breaks the contract
+
+- **WHEN** a message exceeds its receive bound or a different message interrupts its fragments
+- **THEN** the receiver fails only the affected native request
+
+#### Scenario: Legacy protocol-v1 client connects without opting in
+
+- **GIVEN** the helper advertises fragment support
+- **WHEN** the client opens a native WebSocket without requesting fragments
+- **THEN** the helper emits one event per original opaque message in the legacy event shape
+
 ### Requirement: Native helper command dispatch is bounded
 
 Python MUST bound native helper command dispatch, including waiting for the shared write lock and draining stdin, to two seconds. A dispatch timeout after writing starts MUST retire the affected helper generation. A dispatch timeout MUST NOT make any command eligible for replay. Stream cancellation MUST release the local registration within a bounded interval even when the helper cannot accept or acknowledge cancellation.
@@ -1441,3 +1466,30 @@ Python MUST bound native helper command dispatch, including waiting for the shar
 - **WHEN** a native stream is cancelled
 - **THEN** both the blocked command dispatch and the cancellation wait are bounded
 - **AND** Python releases the cancelled stream registration
+
+### Requirement: Native WebSocket send timeouts scale with payload size and abort stuck helper tasks
+
+`NativeEgressWebSocket` MUST scale WebSocket send timeouts from `_NATIVE_WEBSOCKET_COMMAND_TIMEOUT_SECONDS` (up to 64 KiB) to 180 seconds at 128 KiB/s. Timed-out sends MUST abort the helper stream via `cancel` and unregister it while keeping sibling helper streams intact. Cancelled unacknowledged sends MUST abort on `close()` without `websocket_close`, and `close()` MUST use `_NATIVE_CANCEL_TIMEOUT_SECONDS` and retain stream registration until `cancel` runs.
+
+#### Scenario: Send timeout scales with payload size and caps at 180 seconds
+
+- **WHEN** `_websocket_send_timeout_seconds` is evaluated for small, multi-megabyte, and oversized frames
+- **THEN** frames up to 64 KiB receive `_NATIVE_WEBSOCKET_COMMAND_TIMEOUT_SECONDS`
+- **AND** multi-megabyte frames scale linearly at 128 KiB/s above 64 KiB up to 180 seconds
+
+#### Scenario: Send acknowledgement timeout aborts the helper task and leaves close fast
+
+- **WHEN** `websocket_send_text` times out waiting for `websocket_sent`
+- **THEN** Python raises `NativeEgressTransportError` with `failure_phase="websocket_send"`
+- **AND** Python sends `cancel` to the native helper, unregisters the stream, completes a subsequent `close()` without sending `websocket_close`, and keeps sibling helper connections working
+
+#### Scenario: Cancelled mid-flight send aborts on close without waiting for close acknowledgement
+
+- **WHEN** a `send_text` call is cancelled after dispatching `websocket_send_text` and before receiving `websocket_sent`
+- **THEN** a subsequent `close()` skips `websocket_close`, sends `cancel` to the helper, and unregisters the stream
+
+#### Scenario: Close bounds its wait to cancel timeout and delivers cancel on failure
+
+- **WHEN** `close()` times out waiting for `websocket_close` acknowledgement after `_NATIVE_CANCEL_TIMEOUT_SECONDS`
+- **THEN** `close()` does not wait for `_NATIVE_WEBSOCKET_COMMAND_TIMEOUT_SECONDS`
+- **AND** Python delivers `cancel` to the helper and unregisters the stream

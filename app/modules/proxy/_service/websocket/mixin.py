@@ -26,6 +26,7 @@ from app.core.auth.refresh import (
 from app.core.balancer import (
     ResetPreferenceWindow,
     RoutingStrategy,
+    effective_forced_refresh_permanent_code,
     failover_decision,
 )
 from app.core.balancer.types import ClassifiedFailure, UpstreamError
@@ -366,6 +367,7 @@ from app.modules.proxy._service.support import (
     _websocket_unacknowledged_dispatch,
     _WebSocketConnectFailureEmitted,
     _WebSocketContinuityState,
+    _WebSocketPermanentRefreshFailover,
     _WebSocketReceiveTimeout,
     _WebSocketRequestState,
     _WebSocketTransientRefreshFailover,
@@ -505,6 +507,7 @@ from app.modules.proxy.capability_routing import (
     reject_capability_signal_outside_response_create,
     strip_capability_metadata,
 )
+from app.modules.proxy.context_dispatch import record_context_dispatch
 from app.modules.proxy.continuity import resolve_required_account_id
 from app.modules.proxy.durable_bridge_coordinator import (
     DurableBridgeLookup as DurableBridgeLookup,
@@ -3081,8 +3084,15 @@ class _WebSocketMixin:
                                         error_type="server_error",
                                     ),
                                 )
-                            request_state.response_create_sent_at = clock.monotonic()
                         with _websocket_archive_request_context(archive_request_id):
+                            if account is not None and payload is not None and _is_websocket_response_create(payload):
+                                await record_context_dispatch(payload, api_key, account.id)
+                            if (
+                                request_state is not None
+                                and payload is not None
+                                and _is_websocket_response_create(payload)
+                            ):
+                                request_state.response_create_sent_at = clock.monotonic()
                             await upstream.send_text(text_data)
                 except ProxyResponseError as exc:
                     error = _parse_openai_error(exc.payload)
@@ -4131,6 +4141,9 @@ class _WebSocketMixin:
                 request_state.force_refresh_account_id = None
                 if request_state.preferred_account_id == forced_refresh_account_id:
                     request_state.preferred_account_id = None
+            held_create_lease = request_state.account_response_create_lease
+            if held_create_lease is not None and getattr(held_create_lease, "account_id", account.id) != account.id:
+                await proxy._release_request_state_account_response_create_lease(request_state)
 
             selected_account_model_replacement = (
                 request_state.precreated_replay_reason == _ACCOUNT_MODEL_UNSUPPORTED_ERROR_CODE
@@ -4166,28 +4179,32 @@ class _WebSocketMixin:
                     # (require_preferred_account) still stay on their account.
                     can_transient_failover=not require_preferred_account,
                 )
-            except _WebSocketTransientRefreshFailover as failover:
-                # A transient, transport-level refresh failure (e.g. the
-                # account's refresh claim is held by another replica) reached
-                # the connect path. Release the skipped account's already-
-                # acquired stream lease so it does not keep consuming a
-                # stream-concurrency slot for a connection that never opens,
-                # exclude it, and reselect a healthy account.
+            except (_WebSocketTransientRefreshFailover, _WebSocketPermanentRefreshFailover) as failover:
+                # Release the skipped/failed account's already-acquired stream
+                # lease so it does not keep consuming a stream-concurrency slot
+                # for a connection that never opens, exclude it, and reselect a
+                # healthy account. Record a terminal fallback error so exhaustion
+                # still surfaces the appropriate error (503 upstream_unavailable
+                # for transient claim contention, 401 invalid_api_key for a
+                # permanent auth/refresh failure) instead of returning silently.
                 await proxy._load_balancer.release_account_lease(selected_stream_lease)
                 selected_stream_lease = None
-                # Record a capacity-style failure so that if every account
-                # attempt hits a transient refresh-claim failover, the loop
-                # still surfaces a proper terminal error after exhaustion
-                # instead of returning (None, None) silently. The account
-                # credentials are fine (its refresh claim is just held by
-                # another replica), so this must be a 503/capacity-style
-                # upstream error, NOT a bogus 401 invalid_api_key.
+                if isinstance(failover, _WebSocketPermanentRefreshFailover):
+                    failure_status = 401
+                    failure_code = "invalid_api_key"
+                    failure_type = "authentication_error"
+                    failure_message = failover.message or "Authentication failed"
+                else:
+                    failure_status = 503
+                    failure_code = "upstream_unavailable"
+                    failure_type = "server_error"
+                    failure_message = "Account refresh is temporarily unavailable; no healthy account could be reached."
                 refresh_failure = ProxyResponseError(
-                    503,
+                    failure_status,
                     openai_error(
-                        "upstream_unavailable",
-                        "Account refresh is temporarily unavailable; no healthy account could be reached.",
-                        error_type="server_error",
+                        failure_code,
+                        failure_message,
+                        error_type=failure_type,
                     ),
                 )
                 if selected_account_model_replacement:
@@ -4199,13 +4216,18 @@ class _WebSocketMixin:
                         request_state=request_state,
                         status_code=refresh_failure.status_code,
                         payload=refresh_failure.payload,
-                        error_code="upstream_unavailable",
-                        error_message=(
-                            "Account refresh is temporarily unavailable; no healthy account could be reached."
-                        ),
+                        error_code=failure_code,
+                        error_message=failure_message,
                         downstream_activity=downstream_activity,
                     )
                     return None, None
+                if isinstance(failover, _WebSocketPermanentRefreshFailover):
+                    if request_state.force_refresh_account_id == failover.account_id:
+                        request_state.force_refresh_account_id = None
+                    if request_state.preferred_account_id == failover.account_id:
+                        request_state.preferred_account_id = None
+                if request_state.account_response_create_lease is not None:
+                    await proxy._release_request_state_account_response_create_lease(request_state)
                 excluded_account_ids.add(failover.account_id)
                 last_failover_exc = refresh_failure
                 last_failover_account = account
@@ -4245,6 +4267,8 @@ class _WebSocketMixin:
                     # failed connection attempt.
                     await proxy._load_balancer.release_account_lease(selected_stream_lease)
                     selected_stream_lease = None
+                    if request_state.account_response_create_lease is not None:
+                        await proxy._release_request_state_account_response_create_lease(request_state)
                     if confirmed_pre_dispatch:
                         await _record_or_defer_confirmed_route_backoff(account)
                     last_failover_exc = exc
@@ -4422,7 +4446,9 @@ class _WebSocketMixin:
             account is not None
             and request_state.replay_required_account_id is None
             and request_state.request_text is not None
-            and not _facade()._websocket_request_text_is_account_neutral_fresh_replay(request_state.request_text)
+            and not _facade()._websocket_request_text_is_account_neutral_fresh_replay(
+                request_state.request_text, trusted_ciphertexts=request_state.context_ciphertexts
+            )
         ):
             request_state.preferred_account_id = account.id
             request_state.replay_required_account_id = account.id
@@ -4760,7 +4786,10 @@ class _WebSocketMixin:
                 proxy._retry_websocket_connect_after_401,
                 account,
                 headers,
-                optional_kwargs={"downstream_activity": downstream_activity},
+                optional_kwargs={
+                    "downstream_activity": downstream_activity,
+                    "upstream_error_code": _facade()._proxy_response_error_code(exc),
+                },
                 deadline=deadline,
                 api_key=api_key,
                 request_state=request_state,
@@ -4771,6 +4800,8 @@ class _WebSocketMixin:
         except RefreshError as exc:
             if exc.is_permanent:
                 await proxy._load_balancer.mark_permanent_failure(account, exc.code)
+                if can_transient_failover:
+                    raise _WebSocketPermanentRefreshFailover(account.id, exc.message) from exc
             elif can_transient_failover and is_transient_refresh_contention(exc):
                 # Transient CROSS-REPLICA refresh contention on the proactive
                 # freshness check: benign claim contention (the account's refresh
@@ -4876,6 +4907,7 @@ class _WebSocketMixin:
         websocket: WebSocket,
         downstream_activity: _DownstreamWebSocketActivity | None = None,
         can_transient_failover: bool = False,
+        upstream_error_code: str | None = None,
     ) -> tuple[Account, UpstreamWebSocket] | None:
         proxy = cast(_WebSocketServiceProtocol, self)
         _ = proxy
@@ -4898,7 +4930,13 @@ class _WebSocketMixin:
             )
         except RefreshError as refresh_exc:
             if refresh_exc.is_permanent:
-                await proxy._load_balancer.mark_permanent_failure(account, refresh_exc.code)
+                effective_code = effective_forced_refresh_permanent_code(
+                    refresh_exc.code,
+                    upstream_error_code=upstream_error_code,
+                )
+                await proxy._load_balancer.mark_permanent_failure(account, effective_code)
+                if can_transient_failover:
+                    raise _WebSocketPermanentRefreshFailover(account.id, refresh_exc.message) from refresh_exc
             elif can_transient_failover and is_transient_refresh_contention(refresh_exc):
                 # Transient CROSS-REPLICA refresh contention on the post-401 forced
                 # refresh: benign claim contention (the account's refresh claim is
@@ -6686,6 +6724,8 @@ class _WebSocketMixin:
             failure_code = _facade()._WEBSOCKET_AUTH_INVALIDATED_FAILURE_CODE
 
         await proxy._load_balancer.mark_permanent_failure(account, failure_code)
+        if request_state.account_response_create_lease is not None:
+            await proxy._release_request_state_account_response_create_lease(request_state)
         request_state.force_refresh_account_id = None
         request_state.preferred_account_id = None
         request_state.excluded_account_ids.add(account.id)

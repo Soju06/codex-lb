@@ -528,7 +528,7 @@ def test_provider_thinking_string_alias_accepts_catalog_advertised_efforts():
     # GPT-5.6 catalog entries advertise ``max`` and ``ultra``
     # (codex-rs/models-manager/models.json at rust-v0.144.1); the string-form
     # thinking alias must accept every catalog-advertised effort.
-    for effort in ("minimal", "low", "medium", "high", "xhigh", "max", "ultra"):
+    for effort in ("minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"):
         payload = {
             "model": "gpt-5.6-sol",
             "instructions": "hi",
@@ -540,6 +540,41 @@ def test_provider_thinking_string_alias_accepts_catalog_advertised_efforts():
         dumped = request.to_payload()
         assert dumped["reasoning"] == {"effort": effort}
         assert "thinking" not in dumped
+
+
+@pytest.mark.parametrize(
+    "alias_payload",
+    [
+        {"reasoningEffort": "disabled"},
+        {"reasoning_effort": "disabled"},
+        {"thinking": {"effort": "disabled"}},
+    ],
+)
+def test_reasoning_alias_fields_preserve_wire_disabled_value(alias_payload: dict[str, JsonValue]):
+    payload: dict[str, JsonValue] = {
+        "model": "gpt-5.6-sol",
+        "instructions": "hi",
+        "input": [],
+        **alias_payload,
+    }
+    request = ResponsesRequest.model_validate(payload)
+
+    dumped = request.to_payload()
+    assert dumped["reasoning"] == {"effort": "disabled"}
+
+
+def test_disabled_thinking_string_remains_inactive_beside_enable_thinking():
+    payload: dict[str, JsonValue] = {
+        "model": "gpt-5.6-sol",
+        "instructions": "hi",
+        "input": [],
+        "thinking": "disabled",
+        "enable_thinking": True,
+    }
+    request = ResponsesRequest.model_validate(payload)
+
+    dumped = request.to_payload()
+    assert dumped["reasoning"] == {"effort": "medium"}
 
 
 def test_explicit_reasoning_wins_over_provider_thinking_aliases():
@@ -872,8 +907,11 @@ def test_responses_input_system_message_moves_to_instructions():
     }
     request = ResponsesRequest.model_validate(payload)
 
-    assert request.instructions == "primary\nsys\ndev"
-    assert request.input == [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}]
+    assert request.instructions == "primary\nsys"
+    assert request.input == [
+        {"type": "message", "role": "developer", "content": "dev"},
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
+    ]
 
 
 _JSON_OBJECT_TEXT: JsonValue = {"format": {"type": "json_object"}}
@@ -885,7 +923,8 @@ def test_responses_json_object_keeps_json_instruction_in_input_as_developer():
         "instructions": "primary",
         "input": [
             {"type": "message", "role": "system", "content": [{"type": "input_text", "text": "Answer in JSON."}]},
-            {"type": "message", "role": "developer", "content": "Be brief."},
+            {"type": "message", "role": "system", "content": "Be brief."},
+            {"type": "message", "role": "developer", "content": "Keep formatting strict."},
             {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
         ],
         "text": _JSON_OBJECT_TEXT,
@@ -895,6 +934,7 @@ def test_responses_json_object_keeps_json_instruction_in_input_as_developer():
     assert request.instructions == "primary\nBe brief."
     assert request.input == [
         {"type": "message", "role": "developer", "content": [{"type": "input_text", "text": "Answer in JSON."}]},
+        {"type": "message", "role": "developer", "content": "Keep formatting strict."},
         {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
     ]
 
@@ -1056,11 +1096,13 @@ def test_responses_input_non_message_system_and_developer_items_are_preserved(re
         "role": "system",
         "directive": {"mode": "audit"},
     }
+    developer_message = {"type": "message", "role": "developer", "content": "dev"}
     payload = {
         "model": "gpt-5.1",
         "input": [
             developer_directive,
-            {"type": "message", "role": "developer", "content": "dev"},
+            developer_message,
+            {"type": "message", "role": "system", "content": "sys"},
             system_directive,
             {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
         ],
@@ -1068,9 +1110,10 @@ def test_responses_input_non_message_system_and_developer_items_are_preserved(re
 
     request = request_type.model_validate(payload)
 
-    assert request.instructions == "dev"
+    assert request.instructions == "sys"
     assert request.input == [
         developer_directive,
+        developer_message,
         system_directive,
         {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]},
     ]
@@ -1219,11 +1262,79 @@ def test_responses_input_developer_message_preserves_single_non_text_part():
     assert request.input == [
         {
             "type": "message",
-            "role": "user",
+            "role": "developer",
             "content": {"type": "input_file", "file_id": "file_123"},
         }
     ]
     assert extract_input_file_ids(request.input) == {"file_123"}
+
+
+@pytest.mark.parametrize("request_type", [ResponsesRequest, ResponsesCompactRequest])
+@pytest.mark.parametrize("instructions", ["primary", "", None])
+@pytest.mark.parametrize("previous_response_id", [None, "resp_prev_1"])
+def test_responses_input_developer_message_stays_in_input(
+    request_type,
+    instructions: str | None,
+    previous_response_id: str | None,
+):
+    """Developer messages must stay in input across prewarms and chained turns (#2563)."""
+    developer_message: JsonValue = {
+        "type": "message",
+        "role": "developer",
+        "content": [{"type": "input_text", "text": "AGENTS.md instructions"}],
+    }
+    typeless_developer: JsonValue = {"role": "developer", "content": "skill context"}
+    user_message: JsonValue = {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}
+    payload: dict[str, JsonValue] = {
+        "model": "gpt-5.4",
+        "input": [developer_message, typeless_developer, user_message],
+    }
+    if instructions is not None:
+        payload["instructions"] = instructions
+    if previous_response_id is not None and request_type is ResponsesRequest:
+        payload["previous_response_id"] = previous_response_id
+
+    request = request_type.model_validate(payload)
+
+    expected_instructions = instructions if instructions is not None else ""
+    assert request.instructions == expected_instructions
+    assert request.input == [developer_message, typeless_developer, user_message]
+    dumped = request.to_payload()
+    assert dumped["instructions"] == expected_instructions
+    assert dumped["input"] == [developer_message, typeless_developer, user_message]
+    if request_type is ResponsesRequest:
+        assert request._codex_lb_hoisted_instruction_positions == ()
+
+
+def test_responses_input_developer_message_sanitizes_interleaved_fields_and_tracks_system_hoist_positions():
+    """Retained developer message items still undergo input sanitization and anchor system hoist indices."""
+    payload: dict[str, JsonValue] = {
+        "model": "gpt-5.4",
+        "instructions": "primary",
+        "input": [
+            {
+                "type": "message",
+                "role": "developer",
+                "content": [{"type": "input_text", "text": "dev rule"}],
+                "reasoning_content": "strip me",
+                "tool_calls": [{"id": "call_1"}],
+            },
+            {"role": "system", "content": "sys rule"},
+            {"role": "user", "content": "hi"},
+        ],
+    }
+    request = ResponsesRequest.model_validate(payload)
+
+    assert request.instructions == "primary\nsys rule"
+    assert request.input == [
+        {
+            "type": "message",
+            "role": "developer",
+            "content": [{"type": "input_text", "text": "dev rule"}],
+        },
+        {"role": "user", "content": "hi"},
+    ]
+    assert request._codex_lb_hoisted_instruction_positions == (1,)
 
 
 def test_responses_compact_input_system_message_moves_to_instructions():
@@ -3613,6 +3724,13 @@ def test_extract_input_file_ids_string_input_returns_empty_set():
     assert extract_input_file_ids("Hello world") == set()
 
 
+@pytest.mark.parametrize("item_type", [[], {}])
+def test_extract_input_file_ids_preserves_content_references_with_non_string_item_type(item_type):
+    assert extract_input_file_ids(
+        [{"type": item_type, "content": [{"type": "input_file", "file_id": "file_123"}]}]
+    ) == {"file_123"}
+
+
 def test_extract_input_file_ids_finds_actual_input_references_but_not_tool_metadata():
     input_value: list[JsonValue] = [
         {
@@ -3719,3 +3837,54 @@ def test_extract_input_image_file_references_collects_tool_output_paths():
         (0, None, "file_tool"),
         (0, None, "file_nested"),
     ]
+
+
+def test_to_payload_normalizes_persistent_configuration_update_on_outbound_copy():
+    persistent_update = {"type": "configuration_update", "reasoning": {"effort": " PERSISTENT ", "summary": "auto"}}
+    disabled_update = {"type": "configuration_update", "reasoning": {"effort": "disabled"}}
+    high_update = {"type": "configuration_update", "reasoning": {"effort": "high"}}
+    raw_input: list[JsonValue] = [
+        {"role": "user", "content": [{"type": "input_text", "text": "hello"}]},
+        persistent_update,
+        disabled_update,
+        high_update,
+    ]
+    request = ResponsesRequest.model_validate(
+        {
+            "model": "gpt-5.6-sol",
+            "instructions": "hi",
+            "input": raw_input,
+        }
+    )
+
+    outbound = request.to_payload()
+    outbound_input = cast(list[dict[str, object]], outbound["input"])
+
+    assert outbound_input[1] == {
+        "type": "configuration_update",
+        "reasoning": {"effort": "disabled", "summary": "auto"},
+    }
+    assert outbound_input[2] == {"type": "configuration_update", "reasoning": {"effort": "disabled"}}
+    assert outbound_input[3] == {"type": "configuration_update", "reasoning": {"effort": "high"}}
+    # Caller objects and parsed model input stay untouched.
+    assert cast(dict[str, object], persistent_update["reasoning"])["effort"] == " PERSISTENT "
+    assert cast(dict[str, object], cast(list[object], request.input)[1])["reasoning"] == {
+        "effort": " PERSISTENT ",
+        "summary": "auto",
+    }
+
+    compact = ResponsesCompactRequest.model_validate(
+        {
+            "model": "gpt-5.6-sol",
+            "instructions": "hi",
+            "input": [persistent_update, disabled_update],
+        }
+    )
+    compact_outbound = compact.to_payload()
+    compact_input = cast(list[dict[str, object]], compact_outbound["input"])
+    assert compact_input[0] == {
+        "type": "configuration_update",
+        "reasoning": {"effort": "disabled", "summary": "auto"},
+    }
+    assert compact_input[1] == {"type": "configuration_update", "reasoning": {"effort": "disabled"}}
+    assert cast(dict[str, object], persistent_update["reasoning"])["effort"] == " PERSISTENT "

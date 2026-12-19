@@ -26,6 +26,7 @@ from app.modules.limit_warmup.service import (
     LimitWarmupService,
     StreamingLimitWarmupSender,
     UsageResetEvidence,
+    is_short_window_primary_sample,
     usage_reset_confirmed,
 )
 from app.modules.proxy.account_cache import get_account_selection_cache
@@ -177,6 +178,7 @@ class UsageRefreshScheduler:
     _task: asyncio.Task[None] | None = None
     _stop: asyncio.Event = field(default_factory=asyncio.Event)
     _lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    _stagger_short_window_eligible: dict[str, bool] = field(default_factory=dict)
 
     async def start(self) -> None:
         if not self.enabled:
@@ -297,6 +299,23 @@ class UsageRefreshScheduler:
                         monthly_entries=after_monthly,
                         secondary_entries=after_secondary,
                     )
+                    eligibility = is_short_window_primary_sample(
+                        selected_account.id,
+                        primary=after_primary,
+                        secondary=current_secondary,
+                    )
+                    if eligibility is not None:
+                        self._stagger_short_window_eligible[selected_account.id] = eligibility
+                    if stagger_accounts is not None:
+                        active_ids = {account.id for account in stagger_accounts}
+                        for stale_id in list(self._stagger_short_window_eligible):
+                            if stale_id not in active_ids:
+                                del self._stagger_short_window_eligible[stale_id]
+                        stagger_accounts = [
+                            account
+                            for account in stagger_accounts
+                            if self._stagger_short_window_eligible.get(account.id, True)
+                        ]
                     warmup_reset_evidence = {
                         (account_id, evidence.window): UsageResetEvidence(before=evidence.before, after=evidence.after)
                         for account_id, evidence in resolved.warmup.items()

@@ -559,9 +559,10 @@ def test_chat_response_format_json_object_keeps_json_instruction_in_input(conten
     responses = req.to_responses_request()
     dumped = responses.to_payload()
 
-    assert dumped["instructions"] == "Keep it short."
+    assert dumped["instructions"] == ""
     assert dumped["input"] == [
         {"role": "developer", "content": [{"type": "input_text", "text": content}]},
+        {"role": "developer", "content": [{"type": "input_text", "text": "Keep it short."}]},
         {"role": "user", "content": [{"type": "input_text", "text": "Say hello."}]},
     ]
     assert dumped["text"] == {"format": {"type": "json_object"}}

@@ -53,6 +53,27 @@ _TEST_MODELS = ["model-alpha", "model-beta"]
 _HIDDEN_MODEL = "model-hidden"
 
 
+@pytest.mark.asyncio
+async def test_astra_notes_preference_defaults_and_patch_semantics(async_client):
+    created = await async_client.post("/api/api-keys/", json={"name": "notes preference"})
+    assert created.status_code == 200
+    key = created.json()
+    assert key["autoEnableAstraNotes"] is False
+    endpoint = f"/api/api-keys/{key['id']}"
+    for payload, expected in [
+        ({"autoEnableAstraNotes": True}, True),
+        ({"name": "renamed"}, True),
+        ({"autoEnableAstraNotes": None}, True),
+        ({"autoEnableAstraNotes": False}, False),
+    ]:
+        response = await async_client.patch(endpoint, json=payload)
+        assert response.status_code == 200
+        assert response.json()["autoEnableAstraNotes"] is expected
+        listed = await async_client.get("/api/api-keys/")
+        stored = next(item for item in listed.json() if item["id"] == key["id"])
+        assert stored["autoEnableAstraNotes"] is expected
+
+
 def _make_upstream_model(slug: str, *, supported_in_api: bool = True) -> UpstreamModel:
     return UpstreamModel(
         slug=slug,
@@ -2249,18 +2270,22 @@ async def test_backend_codex_responses_file_pinned_payload_skips_model_source(as
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("source_enabled", [True, False])
 @pytest.mark.parametrize("compact", [False, True])
 async def test_backend_codex_responses_recorded_previous_response_owner_skips_model_source(
-    async_client, monkeypatch, compact
+    async_client, monkeypatch, source_enabled, compact
 ):
     model = "external-codex-responses-prev-id"
     previous_response_id = "resp_0ba42212936dca97016a0d52aec2588191bc2499d3088e4e3e"
-    await _create_model_source(
+    source_id = await _create_model_source(
         async_client,
         name="codex-responses-prev-id",
         model=model,
         supports_responses=True,
     )
+    if not source_enabled:
+        response = await async_client.patch(f"/api/model-sources/{source_id}", json={"isEnabled": False})
+        assert response.status_code == 200
     account_id = await _import_account(async_client, "acct-prev-owner-codex", "prev-owner-codex@example.com")
     async with SessionLocal() as session:
         await RequestLogsRepository(session).add_log(
@@ -2598,15 +2623,21 @@ async def test_v1_responses_file_pinned_payload_skips_model_source(async_client,
 
 
 @pytest.mark.asyncio
-async def test_v1_responses_recorded_previous_response_owner_skips_model_source(async_client, monkeypatch):
+@pytest.mark.parametrize("source_enabled", [True, False])
+async def test_v1_responses_recorded_previous_response_owner_skips_model_source(
+    async_client, monkeypatch, source_enabled
+):
     model = "external-v1-responses-prev-id"
     previous_response_id = "resp_03ac4d75eac7c5d1016a0a619e8a688191b5267ba7ffac3111"
-    await _create_model_source(
+    source_id = await _create_model_source(
         async_client,
         name="v1-responses-prev-id",
         model=model,
         supports_responses=True,
     )
+    if not source_enabled:
+        response = await async_client.patch(f"/api/model-sources/{source_id}", json={"isEnabled": False})
+        assert response.status_code == 200
     account_id = await _import_account(async_client, "acct-prev-owner-v1", "prev-owner-v1@example.com")
     async with SessionLocal() as session:
         await RequestLogsRepository(session).add_log(
@@ -3154,6 +3185,94 @@ async def test_api_key_reasoning_allowlist_rejects_chat_completions_before_upstr
 
     assert response.status_code == 403
     assert response.json()["error"]["code"] == "reasoning_effort_not_allowed"
+
+
+@pytest.mark.asyncio
+async def test_api_key_persistent_reasoning_allowlist_and_enforcement(async_client, monkeypatch):
+    await _import_account(async_client, "acc_persistent_key", "persistent-key@example.com")
+
+    enforced_resp = await async_client.post(
+        "/api/api-keys/",
+        json={
+            "name": "persistent-enforced",
+            "enforcedReasoningEffort": "PERSISTENT",
+        },
+    )
+    assert enforced_resp.status_code == 200
+    assert enforced_resp.json()["enforcedReasoningEffort"] == "persistent"
+
+    allowlist_resp = await async_client.post(
+        "/api/api-keys/",
+        json={
+            "name": "persistent-allowlist",
+            "allowedReasoningEfforts": ["PERSISTENT", "low"],
+        },
+    )
+    assert allowlist_resp.status_code == 200
+    assert allowlist_resp.json()["allowedReasoningEfforts"] == ["low", "persistent"]
+    allowlist_key = allowlist_resp.json()["key"]
+
+    disallowed_resp = await async_client.post(
+        "/api/api-keys/",
+        json={
+            "name": "no-persistent-allowlist",
+            "allowedReasoningEfforts": ["low", "medium"],
+        },
+    )
+    assert disallowed_resp.status_code == 200
+    disallowed_key = disallowed_resp.json()["key"]
+
+    enabled = await async_client.put(
+        "/api/settings",
+        json={
+            "stickyThreadsEnabled": False,
+            "preferEarlierResetAccounts": False,
+            "totpRequiredOnLogin": False,
+            "apiKeyAuthEnabled": True,
+        },
+    )
+    assert enabled.status_code == 200
+
+    seen_efforts: list[str | None] = []
+
+    async def fake_stream(payload, *_args, **_kwargs):
+        seen_efforts.append(payload.reasoning.effort if payload.reasoning else None)
+        yield (
+            'data: {"type": "response.completed", "response": '
+            '{"id": "resp_persistent_ok", "usage": {"input_tokens": 1, "output_tokens": 1}}}\n\n'
+        )
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+
+    for effort in ("persistent", "disabled"):
+        allowed = await async_client.post(
+            "/v1/responses",
+            headers={"Authorization": f"Bearer {allowlist_key}"},
+            json={
+                "model": "gpt-5.6-sol",
+                "instructions": "hello",
+                "input": [{"role": "user", "content": "hi"}],
+                "reasoning": {"effort": effort},
+                "stream": False,
+            },
+        )
+        assert allowed.status_code == 200, allowed.text
+
+    assert seen_efforts == ["disabled", "disabled"]
+
+    for effort in ("persistent", "disabled", "none"):
+        blocked = await async_client.post(
+            "/v1/responses",
+            headers={"Authorization": f"Bearer {allowlist_key if effort == 'none' else disallowed_key}"},
+            json={
+                "model": "gpt-5.6-sol",
+                "instructions": "hello",
+                "input": [],
+                "reasoning": {"effort": effort},
+            },
+        )
+        assert blocked.status_code == 403
+        assert blocked.json()["error"]["code"] == "reasoning_effort_not_allowed"
 
 
 @pytest.mark.asyncio
@@ -5501,3 +5620,96 @@ async def test_stream_without_api_key_auth_skips_settlement(async_client, monkey
         assert response.status_code == 200
         lines = [line async for line in response.aiter_lines() if line]
         assert len(lines) >= 1  # stream completed without error
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("policy_mode", ["enforced", "allowed"])
+async def test_api_key_persistent_normalizes_configuration_update_to_disabled_on_wire(
+    async_client,
+    monkeypatch,
+    policy_mode: str,
+):
+    enable = await async_client.put(
+        "/api/settings",
+        json={
+            "stickyThreadsEnabled": False,
+            "preferEarlierResetAccounts": False,
+            "totpRequiredOnLogin": False,
+            "apiKeyAuthEnabled": True,
+        },
+    )
+    assert enable.status_code == 200
+
+    key_body = (
+        {"name": f"persistent-update-{policy_mode}", "enforcedReasoningEffort": "persistent"}
+        if policy_mode == "enforced"
+        else {"name": f"persistent-update-{policy_mode}", "allowedReasoningEfforts": ["low", "persistent"]}
+    )
+    created = await async_client.post("/api/api-keys/", json=key_body)
+    assert created.status_code == 200
+    created_json = created.json()
+    key = created_json["key"]
+    key_id = created_json["id"]
+
+    await _import_account(
+        async_client,
+        f"acc_persistent_update_{policy_mode}",
+        f"persistent-update-{policy_mode}@example.com",
+    )
+
+    seen_payload: dict[str, object] = {}
+
+    async def fake_stream(payload, headers, access_token, account_id, base_url=None, raise_for_status=False, **_kw):
+        seen_payload["input"] = payload.input
+        seen_payload["to_payload"] = payload.to_payload()
+        seen_payload["client_update_effort"] = payload._codex_lb_configuration_update_effort
+        yield (
+            'data: {"type":"response.completed","response":'
+            '{"id":"resp_persistent_update","usage":{"input_tokens":1,"output_tokens":1}}}\n\n'
+        )
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+
+    async with async_client.stream(
+        "POST",
+        "/backend-api/codex/responses",
+        headers={"Authorization": f"Bearer {key}"},
+        json={
+            "model": "gpt-5.6-sol",
+            "instructions": "hi",
+            "reasoning": {"effort": "persistent"},
+            "input": [
+                {"role": "user", "content": [{"type": "input_text", "text": "start"}]},
+                {"type": "configuration_update", "reasoning": {"effort": "disabled"}},
+                {"type": "configuration_update", "reasoning": {"effort": "persistent"}},
+            ],
+            "stream": True,
+        },
+    ) as response:
+        assert response.status_code == 200
+        _ = [line async for line in response.aiter_lines() if line]
+
+    wire_payload = cast("dict[str, object]", seen_payload["to_payload"])
+    assert wire_payload["reasoning"] == {"effort": "disabled"}
+    assert wire_payload["input"] == [
+        {"role": "user", "content": [{"type": "input_text", "text": "start"}]},
+        {"type": "configuration_update", "reasoning": {"effort": "disabled"}},
+        {"type": "configuration_update", "reasoning": {"effort": "disabled"}},
+    ]
+    assert seen_payload["input"] == wire_payload["input"]
+    assert seen_payload["client_update_effort"] == "persistent"
+
+    # Stored API key retains client-plane "persistent" semantics.
+    keys_resp = await async_client.get("/api/api-keys/")
+    assert keys_resp.status_code == 200
+    stored_key = next(item for item in keys_resp.json() if item["id"] == key_id)
+    if policy_mode == "enforced":
+        assert stored_key["enforcedReasoningEffort"] == "persistent"
+    else:
+        assert stored_key["allowedReasoningEfforts"] == ["low", "persistent"]
+
+    async with SessionLocal() as session:
+        result = await session.execute(select(RequestLog).order_by(RequestLog.requested_at.desc()))
+        latest_log = result.scalars().first()
+    assert latest_log is not None
+    assert latest_log.reasoning_effort == "disabled"

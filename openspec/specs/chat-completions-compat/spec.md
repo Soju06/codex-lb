@@ -378,7 +378,8 @@ Responses representation and apply the authenticated API key's
 OpenAI-compatible `403` `reasoning_effort_not_allowed` result as a native
 Responses request and MUST NOT call the external source.
 The `thinking` string alias MUST recognize every selectable effort, including
-`minimal`, before allowlist evaluation.
+`minimal` and `persistent`, before allowlist evaluation while keeping string
+`thinking: "disabled"` inactive so it does not mask an enabled alias.
 A snake-case `reasoning_effort` MUST still participate in authorization when a
 separate `reasoning` object contains only metadata such as `summary`.
 An inactive `thinking` control MUST NOT mask a separate enabled reasoning
@@ -387,10 +388,15 @@ Reasoning metadata inside `thinking` MUST be merged with enabled controls before
 allowlist evaluation and MUST NOT hide their implicit `medium` effort.
 
 After a source-routed Chat Completions request passes the policy, any accepted
-`ultra` value MUST use the upstream wire value `max` regardless of whether the
-client expressed it through `reasoning_effort`, `reasoningEffort`,
-`reasoning.effort`, or `thinking`. If several reasoning spellings conflict,
-every retained outbound spelling MUST be aligned to the authorized client-plane
+`ultra` value MUST use the upstream wire value `max` and any accepted
+`persistent` value MUST use the upstream wire value `disabled` regardless of
+whether the client expressed it through `reasoning_effort`, `reasoningEffort`,
+`reasoning.effort`, or `thinking`. When translating string-form `thinking:
+"persistent"` for source egress, the service MUST drop the string `thinking`
+field and materialize `reasoning_effort: "disabled"` (unless `reasoningEffort`
+or a `reasoning` object is already present) rather than emitting an inactive
+`thinking: "disabled"` toggle. If several reasoning spellings conflict, every
+retained outbound spelling MUST be aligned to the authorized client-plane
 effort. Other allowed client-plane efforts MUST remain unchanged for the
 external source. A sole `enable_thinking: true` control authorized as `medium`
 MUST remain enabled on source egress.
@@ -432,6 +438,16 @@ model.
 - **AND** returns `403` with code `reasoning_effort_not_allowed`
 - **AND** the source receives no request
 
+#### Scenario: String thinking disabled remains inactive
+
+- **GIVEN** a source-routed chat model and an API key that allows only `low`
+- **WHEN** a Chat Completions client supplies `thinking: "disabled"` and
+  `enable_thinking: true`
+- **THEN** `thinking: "disabled"` stays inactive rather than selecting `persistent`
+- **AND** the service evaluates `enable_thinking: true` as `medium` and returns
+  `403` with code `reasoning_effort_not_allowed`
+- **AND** the source receives no request
+
 #### Scenario: Thinking metadata does not mask its enabled state
 
 - **GIVEN** a source-routed chat model and an API key that allows only `low`
@@ -446,6 +462,13 @@ model.
 - **GIVEN** a source-routed chat model and an API key that allows `ultra`
 - **WHEN** a Chat Completions client supplies `thinking: "ultra"`
 - **THEN** the source receives `thinking: "max"`
+
+#### Scenario: Source-routed chat materializes reasoning_effort for persistent thinking
+
+- **GIVEN** a source-routed chat model with reasoning enabled and an API key that allows `persistent`
+- **WHEN** a Chat Completions client supplies `thinking: "persistent"` as its only reasoning control
+- **THEN** the source receives `reasoning_effort: "disabled"`
+- **AND** the inactive string `thinking: "disabled"` is omitted from the forwarded payload
 
 #### Scenario: Source-routed chat preserves an allowed client-plane effort
 

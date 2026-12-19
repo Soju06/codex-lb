@@ -25,6 +25,7 @@ from app.core.conversation_archive import resolve_archive_enabled
 from app.core.openai.model_registry import BOOTSTRAP_MODEL_SLUGS
 from app.core.usage.logs import CANCELLED_STATUS, NON_ERROR_STATUSES
 from app.core.utils.time import utcnow
+from app.db.dialect_sql import text_search_value
 from app.db.models import (
     Account,
     AccountStatus,
@@ -472,7 +473,9 @@ class TelemetrySnapshotBuilder:
             select(func.count()).select_from(ModelSource).where(ModelSource.is_enabled.is_(True)),
             select(func.count()).select_from(ProxyEndpoint).where(ProxyEndpoint.is_active.is_(True)),
             select(func.count()).select_from(AutomationJob).where(AutomationJob.enabled.is_(True)),
-            select(func.count()).select_from(RequestLog).where(and_(*conditions, RequestLog.model.like("gpt-image-%"))),
+            select(func.count())
+            .select_from(RequestLog)
+            .where(and_(*conditions, text_search_value(RequestLog.model).like("gpt-image-%"))),
             select(QuotaPlannerSettings.mode).where(QuotaPlannerSettings.id == 1),
         )
         values = []

@@ -15,7 +15,7 @@ from sqlalchemy.sql.selectable import CTE
 from app.core.config.dashboard_overrides import with_dashboard_overrides
 from app.core.config.settings import get_settings
 from app.core.utils.time import utcnow
-from app.db.dialect_sql import cursor_rowcount, is_mysql
+from app.db.dialect_sql import cursor_rowcount, is_mysql, text_search_value
 from app.db.models import (
     Account,
     AccountStatus,
@@ -1614,7 +1614,9 @@ class AutomationsRepository:
         facets = union_all(account_facet, model_facet).subquery("automation_run_option_facets")
         rows = (
             await self._session.execute(
-                select(facets.c.facet, facets.c.value).order_by(facets.c.facet.asc(), facets.c.value.asc())
+                select(facets.c.facet, text_search_value(facets.c.value)).order_by(
+                    facets.c.facet.asc(), facets.c.value.asc()
+                )
             )
         ).all()
         return AutomationRunsFilterOptionsRecord(
@@ -1788,7 +1790,7 @@ class AutomationsRepository:
                     AutomationJob.id.ilike(like),
                     AutomationJob.name.ilike(like),
                     AutomationJob.prompt.ilike(like),
-                    AutomationJob.model.ilike(like),
+                    text_search_value(AutomationJob.model).ilike(like),
                     AutomationJob.reasoning_effort.ilike(like),
                 )
             )
@@ -1847,7 +1849,7 @@ class AutomationsRepository:
                     AutomationRun.error_code.ilike(like),
                     AutomationRun.error_message.ilike(like),
                     AutomationJob.name.ilike(like),
-                    run_model.ilike(like),
+                    text_search_value(run_model).ilike(like),
                     run_reasoning_effort.ilike(like),
                 )
             )

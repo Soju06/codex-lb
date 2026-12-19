@@ -31,7 +31,7 @@ from app.core.usage.types import (
 )
 from app.core.utils.request_id import ensure_request_id
 from app.core.utils.time import utcnow
-from app.db.dialect_sql import epoch_seconds, is_mysql
+from app.db.dialect_sql import epoch_seconds, is_mysql, text_search_value
 from app.db.models import (
     Account,
     AccountUsageRollupState,
@@ -1970,7 +1970,7 @@ class RequestLogsRepository:
             search_conditions = [
                 RequestLog.account_id.ilike(search_pattern),
                 RequestLog.request_id.ilike(search_pattern),
-                RequestLog.model.ilike(search_pattern),
+                text_search_value(RequestLog.model).ilike(search_pattern),
                 RequestLog.reasoning_effort.ilike(search_pattern),
                 RequestLog.source.ilike(search_pattern),
                 RequestLog.status.ilike(search_pattern),

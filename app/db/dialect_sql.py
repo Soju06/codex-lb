@@ -21,6 +21,24 @@ MYSQL_DIALECT_NAMES = frozenset({"mysql", "mariadb"})
 MYSQL_BINARY_COLLATION = "utf8mb4_bin"
 
 
+class text_search_value(FunctionElement):
+    """Decode binary-backed model names only for textual search predicates."""
+
+    type = String()
+    inherit_cache = True
+
+
+@compiles(text_search_value)
+def _compile_text_search_value(element, compiler, **kw):  # type: ignore[no-untyped-def]
+    return compiler.process(list(element.clauses)[0], **kw)
+
+
+@compiles(text_search_value, "mysql")
+@compiles(text_search_value, "mariadb")
+def _compile_text_search_value_mysql(element, compiler, **kw):  # type: ignore[no-untyped-def]
+    return f"CONVERT({compiler.process(list(element.clauses)[0], **kw)} USING utf8mb4)"
+
+
 def _dialect_name_of(target: Any) -> str:
     """Dialect name behind a session, connection, engine/bind or name string."""
 

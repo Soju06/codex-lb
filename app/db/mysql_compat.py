@@ -47,6 +47,7 @@ from sqlalchemy import (
 from sqlalchemy.dialects.mysql import VARBINARY, VARCHAR
 from sqlalchemy.ext.compiler import compiles
 from sqlalchemy.schema import CreateColumn, DefaultClause
+from sqlalchemy.types import TypeDecorator
 
 from app.db.dialect_sql import MYSQL_BINARY_COLLATION, MYSQL_DIALECT_NAMES, is_mysql
 
@@ -232,6 +233,35 @@ def mysql_binary_for(column_name: str) -> LargeBinary:
     if column_name.lower() in MYSQL_BINARY_AS_VARBINARY:
         return LargeBinary().with_variant(VARBINARY(MYSQL_KEYED_BINARY_LENGTH), "mysql", "mariadb")
     return LargeBinary()
+
+
+class _OpaqueUTF8(TypeDecorator[str]):
+    """UTF-8 bytes preserve case, accents and trailing spaces in opaque keys."""
+
+    impl = VARBINARY
+    cache_ok = True
+
+    def __init__(self, characters: int) -> None:
+        super().__init__(length=characters * 4)
+
+    def process_bind_param(self, value: str | None, dialect: Any) -> bytes | None:
+        return None if value is None else value.encode("utf-8")
+
+    def process_result_value(self, value: bytes | None, dialect: Any) -> str | None:
+        return None if value is None else value.decode("utf-8")
+
+
+def mysql_opaque_string(length: int, *, bounded: bool = False) -> String:
+    return String(length if bounded else None).with_variant(_OpaqueUTF8(length), "mysql", "mariadb")
+
+
+def mysql_model_string() -> String:
+    """Preserve validated source names without changing historical DDL heuristics.
+
+    Changing the generic ``model`` heuristic would widen the historical report
+    primary key before the normalization migration can replace it.
+    """
+    return mysql_opaque_string(255)
 
 
 def _has_dialect_variant(column_type: Any) -> bool:

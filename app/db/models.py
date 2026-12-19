@@ -29,7 +29,7 @@ from sqlalchemy.orm import DeclarativeBase, Mapped, mapped_column, relationship
 
 from app.core.auth.dashboard_session_ttl import DEFAULT_DASHBOARD_SESSION_TTL_SECONDS
 from app.db import mysql_compat  # noqa: F401  (registers MySQL DDL compatibility)
-from app.db.mysql_compat import mysql_binary_for, mysql_string_for, mysql_text_for
+from app.db.mysql_compat import mysql_binary_for, mysql_model_string, mysql_string_for, mysql_text_for
 
 
 class Base(DeclarativeBase):
@@ -330,6 +330,17 @@ class AccountUsageRollupState(Base):
     )
 
 
+class RequestReportModel(Base):
+    """Exact report names, retained independently of raw-log retention."""
+
+    __tablename__ = "request_report_models"
+
+    id: Mapped[int] = mapped_column(
+        BigInteger().with_variant(Integer(), "sqlite"), primary_key=True, autoincrement=True
+    )
+    model: Mapped[str] = mapped_column(mysql_model_string(), nullable=False, unique=True)
+
+
 class RequestReportHourlyRollup(Base):
     """Permanent report measures; conversation remains a dimension for exact distinct counts.
 
@@ -342,7 +353,9 @@ class RequestReportHourlyRollup(Base):
     bucket_epoch: Mapped[int] = mapped_column(BigInteger, primary_key=True)
     account_id: Mapped[str] = mapped_column(mysql_string_for("account_id"), primary_key=True)
     api_key_id: Mapped[str] = mapped_column(mysql_string_for("api_key_id"), primary_key=True)
-    model: Mapped[str] = mapped_column(mysql_string_for("model"), primary_key=True)
+    model_id: Mapped[int] = mapped_column(
+        BigInteger, ForeignKey("request_report_models.id"), primary_key=True, autoincrement=False
+    )
     useragent_group: Mapped[str] = mapped_column(mysql_string_for("useragent_group"), primary_key=True)
     conversation_id: Mapped[str] = mapped_column(mysql_string_for("conversation_id"), primary_key=True)
     first_requested_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
@@ -381,7 +394,7 @@ class RequestUsageHourlyRollup(Base):
     bucket_epoch: Mapped[int] = mapped_column(BigInteger, primary_key=True)
     account_id: Mapped[str] = mapped_column(mysql_string_for("account_id"), primary_key=True)
     api_key_id: Mapped[str] = mapped_column(mysql_string_for("api_key_id"), primary_key=True)
-    model: Mapped[str] = mapped_column(mysql_string_for("model"), primary_key=True)
+    model: Mapped[str] = mapped_column(mysql_model_string(), primary_key=True)
     service_tier: Mapped[str] = mapped_column(mysql_string_for("service_tier"), primary_key=True)
     request_kind: Mapped[str] = mapped_column(mysql_string_for("request_kind"), primary_key=True)
     is_deleted: Mapped[bool] = mapped_column(Boolean, primary_key=True, default=False, server_default=false())
@@ -458,7 +471,7 @@ class RequestDemandQuarterRollup(Base):
     slot_epoch: Mapped[int] = mapped_column(BigInteger, primary_key=True)
     account_id: Mapped[str] = mapped_column(mysql_string_for("account_id"), primary_key=True)
     api_key_id: Mapped[str] = mapped_column(mysql_string_for("api_key_id"), primary_key=True)
-    model: Mapped[str] = mapped_column(mysql_string_for("model"), primary_key=True)
+    model: Mapped[str] = mapped_column(mysql_model_string(), primary_key=True)
     reasoning_effort: Mapped[str] = mapped_column(mysql_string_for("reasoning_effort"), primary_key=True)
     request_kind: Mapped[str] = mapped_column(mysql_string_for("request_kind"), primary_key=True)
     status: Mapped[str] = mapped_column(mysql_string_for("status"), primary_key=True)
@@ -555,7 +568,7 @@ class RequestLog(Base):
     )
     requested_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), nullable=False)
     deleted_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
-    model: Mapped[str] = mapped_column(mysql_string_for("model"), nullable=False)
+    model: Mapped[str] = mapped_column(mysql_model_string(), nullable=False)
     plan_type: Mapped[str | None] = mapped_column(mysql_string_for("plan_type"), nullable=True)
     source: Mapped[str | None] = mapped_column(mysql_string_for("source"), nullable=True)
     useragent: Mapped[str | None] = mapped_column(mysql_text_for("useragent"), nullable=True)
@@ -736,7 +749,7 @@ class AccountLimitWarmup(Base):
     window: Mapped[str] = mapped_column(mysql_string_for("window"), nullable=False)
     reset_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
     status: Mapped[str] = mapped_column(mysql_string_for("status"), nullable=False)
-    model: Mapped[str] = mapped_column(mysql_string_for("model"), nullable=False)
+    model: Mapped[str] = mapped_column(mysql_model_string(), nullable=False)
     attempted_at: Mapped[datetime] = mapped_column(DateTime, nullable=False)
     completed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
     error_code: Mapped[str | None] = mapped_column(mysql_string_for("error_code"), nullable=True)
@@ -2157,7 +2170,7 @@ class ApiKeyUsageReservation(Base):
         ForeignKey("api_keys.id", ondelete="CASCADE"),
         nullable=False,
     )
-    model: Mapped[str] = mapped_column(mysql_string_for("model"), nullable=False)
+    model: Mapped[str] = mapped_column(mysql_model_string(), nullable=False)
     credit_service_tier: Mapped[str | None] = mapped_column(mysql_string_for("credit_service_tier"), nullable=True)
     status: Mapped[str] = mapped_column(mysql_string_for("status"), nullable=False, default="reserved")
     input_tokens: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
@@ -2248,7 +2261,7 @@ class AutomationJob(Base):
         server_default=false(),
     )
     account_scope_all: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True, server_default=true())
-    model: Mapped[str] = mapped_column(mysql_string_for("model"), nullable=False)
+    model: Mapped[str] = mapped_column(mysql_model_string(), nullable=False)
     reasoning_effort: Mapped[str | None] = mapped_column(String(16), nullable=True)
     prompt: Mapped[str] = mapped_column(
         mysql_text_for("prompt"), nullable=False, default="ping", server_default=text("'ping'")
@@ -2313,7 +2326,7 @@ class AutomationRun(Base):
     cycle_key: Mapped[str] = mapped_column(String(160), nullable=False)
     cycle_expected_accounts: Mapped[int | None] = mapped_column(Integer, nullable=True)
     cycle_window_end: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
-    model: Mapped[str | None] = mapped_column(mysql_string_for("model"), nullable=True)
+    model: Mapped[str | None] = mapped_column(mysql_model_string(), nullable=True)
     reasoning_effort: Mapped[str | None] = mapped_column(String(16), nullable=True)
     prompt: Mapped[str | None] = mapped_column(mysql_text_for("prompt"), nullable=True)
     scheduled_for: Mapped[datetime] = mapped_column(DateTime, nullable=False)
@@ -2489,7 +2502,7 @@ class QuotaWindowObservation(Base):
         mysql_string_for("account_id"), ForeignKey("accounts.id", ondelete="CASCADE"), nullable=False
     )
     observed_at: Mapped[datetime] = mapped_column(DateTime, server_default=func.now(), nullable=False)
-    model: Mapped[str | None] = mapped_column(mysql_string_for("model"), nullable=True)
+    model: Mapped[str | None] = mapped_column(mysql_model_string(), nullable=True)
     primary_remaining_percent: Mapped[float | None] = mapped_column(Float, nullable=True)
     primary_reset_at: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     secondary_remaining_percent: Mapped[float | None] = mapped_column(Float, nullable=True)
@@ -2667,7 +2680,7 @@ class HttpBridgeSessionRecord(Base):
     account_id: Mapped[str | None] = mapped_column(
         mysql_string_for("account_id"), ForeignKey("accounts.id", ondelete="SET NULL"), nullable=True
     )
-    model: Mapped[str | None] = mapped_column(mysql_string_for("model"), nullable=True)
+    model: Mapped[str | None] = mapped_column(mysql_model_string(), nullable=True)
     service_tier: Mapped[str | None] = mapped_column(mysql_string_for("service_tier"), nullable=True)
     latest_turn_state: Mapped[str | None] = mapped_column(mysql_text_for("latest_turn_state"), nullable=True)
     latest_response_id: Mapped[str | None] = mapped_column(mysql_text_for("latest_response_id"), nullable=True)
@@ -2733,7 +2746,7 @@ class HttpBridgeRecoveryAttemptRecord(Base):
     request_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
     request_id: Mapped[str] = mapped_column(String(255), nullable=False)
     account_id: Mapped[str | None] = mapped_column(mysql_string_for("account_id"), nullable=True)
-    model: Mapped[str | None] = mapped_column(mysql_string_for("model"), nullable=True)
+    model: Mapped[str | None] = mapped_column(mysql_model_string(), nullable=True)
     replay_safe: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
     state: Mapped[HttpBridgeRecoveryAttemptState] = mapped_column(
         SqlEnum(
@@ -2777,7 +2790,7 @@ class HttpBridgeOperationRecord(Base):
     )
     request_fingerprint: Mapped[str] = mapped_column(String(64), nullable=False)
     account_id: Mapped[str | None] = mapped_column(mysql_string_for("account_id"), nullable=True)
-    model: Mapped[str | None] = mapped_column(mysql_string_for("model"), nullable=True)
+    model: Mapped[str | None] = mapped_column(mysql_model_string(), nullable=True)
     parent_response_id: Mapped[str | None] = mapped_column(mysql_text_for("parent_response_id"), nullable=True)
     request_text: Mapped[str | None] = mapped_column(mysql_text_for("request_text"), nullable=True)
     state: Mapped[str] = mapped_column(String(32), nullable=False, server_default=text("'submitted'"))

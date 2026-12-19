@@ -22,7 +22,7 @@ SCIM_HEAD = "20260914_000000_add_scim_tokens"
 OVERFLOW_WITHDRAWAL_HEAD = "20260914_000000_drop_subscription_overflow_schema"
 PREVIOUS_TELEMETRY_MERGE = "20261213_000000_merge_context_and_telemetry_heads"
 SUBSCRIPTION_INFO_HEAD = "20261214_010000_add_account_subscription_info"
-CURRENT_HEAD = "20261219_010000_merge_mysql_credit_heads"
+CURRENT_HEAD = "20261219_020000_normalize_report_model_keys"
 
 
 @pytest.mark.parametrize(

@@ -2349,8 +2349,8 @@ def test_parse_forwarded_request_preserves_signed_hoisted_instruction_positions(
             "instructions": "hi",
             "input": [
                 {"role": "user", "content": "first"},
-                {"role": "developer", "content": "late one"},
-                {"role": "developer", "content": "late two"},
+                {"role": "system", "content": "late one"},
+                {"role": "system", "content": "late two"},
             ],
         }
     )
@@ -2405,7 +2405,7 @@ def test_parse_forwarded_request_rejects_tampered_or_downgraded_hoisted_position
             "instructions": "hi",
             "input": [
                 {"role": "user", "content": "first"},
-                {"role": "developer", "content": "late"},
+                {"role": "system", "content": "late"},
             ],
         }
     )

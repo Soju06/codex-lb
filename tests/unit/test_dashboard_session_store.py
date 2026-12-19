@@ -162,4 +162,19 @@ def test_garbage_and_empty_cookies_are_rejected() -> None:
     assert store.get(None) is None
     assert store.get("") is None
     assert store.get("   ") is None
+    assert store.get('""') is None
     assert store.get("not-a-fernet-token") is None
+
+
+def test_quoted_and_unmatched_session_cookies(monkeypatch) -> None:
+    monkeypatch.setattr(dashboard_auth_service_module, "time", lambda: _NOW)
+    store = DashboardSessionStore()
+    session_id = store.create_user_session("user-1", 7, password_verified=True, totp_verified=False, ttl_seconds=60)
+
+    quoted = store.get(f'"{session_id}"')
+    assert quoted is not None
+    assert quoted.user_id == "user-1"
+    assert quoted.session_generation == 7
+
+    assert store.get(f'"{session_id}') is None
+    assert store.get(f'{session_id}"') is None

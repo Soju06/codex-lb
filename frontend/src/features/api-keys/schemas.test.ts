@@ -142,11 +142,19 @@ describe("ModelItemSchema", () => {
       id: "gpt-5.6-sol",
       name: "GPT-5.6-Sol",
       sourceOnly: false,
-      supportedReasoningEfforts: ["low", "medium", "high", "xhigh", "max", "ultra"],
+      supportedReasoningEfforts: ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"],
       defaultReasoningEffort: "low",
     });
 
-    expect(parsed.supportedReasoningEfforts).toEqual(["low", "medium", "high", "xhigh", "max", "ultra"]);
+    expect(parsed.supportedReasoningEfforts).toEqual([
+      "low",
+      "medium",
+      "high",
+      "xhigh",
+      "max",
+      "ultra",
+      "persistent",
+    ]);
   });
 });
 
@@ -187,6 +195,13 @@ describe("ApiKeyCreateRequestSchema", () => {
     });
 
     expect(parsed.enforcedReasoningEffort).toBe("ultra");
+
+    const persistentParsed = ApiKeyCreateRequestSchema.parse({
+      name: "Persistent reasoning key",
+      enforcedReasoningEffort: "persistent",
+    });
+
+    expect(persistentParsed.enforcedReasoningEffort).toBe("persistent");
   });
 
   it("accepts Ultrafast service tier in create payload", () => {
@@ -201,10 +216,10 @@ describe("ApiKeyCreateRequestSchema", () => {
   it("accepts a non-empty allowed reasoning effort list", () => {
     const parsed = ApiKeyCreateRequestSchema.parse({
       name: "Selectable reasoning key",
-      allowedReasoningEfforts: ["low", "high", "xhigh"],
+      allowedReasoningEfforts: ["low", "high", "xhigh", "persistent"],
     });
 
-    expect(parsed.allowedReasoningEfforts).toEqual(["low", "high", "xhigh"]);
+    expect(parsed.allowedReasoningEfforts).toEqual(["low", "high", "xhigh", "persistent"]);
   });
 
   it("rejects an empty allowed reasoning effort list", () => {

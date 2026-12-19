@@ -2106,6 +2106,83 @@ async def test_proxy_compact_forwarded_bridge_preflight_budget_preserves_origin_
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("candidate_count", [0, 2])
+async def test_forwarded_compact_owner_miss_preserves_origin_reservation(async_client, monkeypatch, candidate_count):
+    from app.core.config.settings import get_settings
+    from app.core.openai.requests import ResponsesRequest
+    from app.db.models import ApiKeyUsageReservation
+    from app.modules.proxy.api_key_usage import estimate_api_key_request_usage
+    from app.modules.proxy.http_bridge_forwarding import HTTPBridgeForwardContext, build_owner_forward_headers
+
+    account_ids = []
+    for index in range(candidate_count):
+        account_ids.append(
+            await _import_account(
+                async_client, email=f"compact-miss-{index}@example.com", raw_account_id=f"acc_compact_miss_{index}"
+            )
+        )
+    if account_ids:
+        await _mark_account_status(account_ids[-1], AccountStatus.PAUSED)
+
+    settings = await async_client.put("/api/settings", json={"apiKeyAuthEnabled": True})
+    assert settings.status_code == 200, settings.text
+    key_data = {
+        "name": "forwarded-compact-miss",
+        "limits": [{"limitType": "total_tokens", "limitWindow": "weekly", "maxValue": 1_000_000}],
+    }
+    if account_ids:
+        key_data["assignedAccountIds"] = account_ids
+    key = await async_client.post("/api/api-keys/", json=key_data)
+    assert key.status_code == 200, key.text
+    assert key.json()["assignedAccountIds"] == account_ids
+    payload = ResponsesRequest.model_validate(
+        {
+            "model": "gpt-5.1",
+            "instructions": "compact",
+            "input": [{"role": "user", "content": "hello"}, {"type": "compaction_trigger"}],
+            "previous_response_id": "resp_unknown_compact_owner",
+            "stream": True,
+        }
+    )
+    async with SessionLocal() as session:
+        reservation = await ApiKeysService(ApiKeysRepository(session)).enforce_limits_for_request(
+            key.json()["id"],
+            request_model=payload.model,
+            request_service_tier=None,
+            request_usage_budget=estimate_api_key_request_usage(payload),
+        )
+        assert reservation is not None
+        row = await session.get(ApiKeyUsageReservation, reservation.reservation_id)
+        assert row is not None and row.status == "reserved"
+
+    context = HTTPBridgeForwardContext(
+        origin_instance="origin-instance",
+        target_instance=get_settings().http_responses_session_bridge_instance_id,
+        codex_session_affinity=True,
+        downstream_turn_state=None,
+        reservation=reservation,
+    )
+    headers = build_owner_forward_headers(
+        headers={"authorization": f"Bearer {key.json()['key']}"}, payload=payload, context=context
+    )
+    upstream = AsyncMock(side_effect=AssertionError("owner lookup miss must not dispatch compact"))
+    monkeypatch.setattr(proxy_module, "core_compact_responses", upstream)
+    response = await async_client.post(
+        "/internal/bridge/responses", json=payload.model_dump_for_forwarding(), headers=headers
+    )
+    upstream.assert_not_awaited()
+    # The receiver rejects before acknowledging ownership, so the origin keeps
+    # cleanup responsibility and the receiver returns a direct 502.
+    assert response.status_code == 502, response.text
+    assert response.json()["error"]["code"] == "previous_response_owner_unavailable"
+    async with SessionLocal() as session:
+        row = await session.get(ApiKeyUsageReservation, reservation.reservation_id)
+        assert row is not None and row.status == "reserved"
+        limits = await ApiKeysRepository(session).get_limits_by_key(key.json()["id"])
+        assert limits[0].current_value > 0
+
+
+@pytest.mark.asyncio
 async def test_proxy_compact_retryable_transport_failure_retries_same_contract_only(async_client, monkeypatch):
     email = "compact-safe-retry@example.com"
     raw_account_id = "acc_compact_safe_retry"
@@ -2768,3 +2845,129 @@ async def test_proxy_compact_handed_off_lease_released_when_token_decrypt_fails(
 
     compact.assert_not_awaited()
     assert (await service._load_balancer.account_pressure_snapshot(account_id))[0] == 0
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source_present", [False, True], ids=["no-source", "with-source"])
+@pytest.mark.parametrize(
+    "token_kind",
+    ["opaque_retired", "registered_synthetic_retired", "unregistered_synthetic"],
+)
+async def test_proxy_compact_retired_turn_state_fails_closed_and_preserves_unregistered_fallback(
+    async_client,
+    monkeypatch,
+    source_present: bool,
+    token_kind: str,
+):
+    from sqlalchemy import update
+
+    from app.core.utils.time import to_utc_naive
+    from app.db.models import HttpBridgeSessionRecord
+    from app.modules.proxy.durable_bridge_runtime import http_bridge_owner_process_epoch
+    from tests.integration.test_model_source_routing import _create_model_source
+
+    model = f"compact-retired-turn-state-{source_present}-{token_kind}"
+    if source_present:
+        await _create_model_source(
+            async_client,
+            name=f"compact-retired-source-{token_kind}",
+            model=model,
+            base_url="http://127.0.0.1:1/v1",
+            supports_responses=True,
+        )
+
+    owner_raw = "acc_compact_retired_owner"
+    other_raw = "acc_compact_retired_other"
+    owner_email = "compact-retired-owner@example.com"
+    other_email = "compact-retired-other@example.com"
+    owner_resp = await async_client.post(
+        "/api/accounts/import",
+        files={"auth_json": ("auth.json", json.dumps(_make_auth_json(owner_raw, owner_email)), "application/json")},
+    )
+    assert owner_resp.status_code == 200
+    owner_account_id = generate_unique_account_id(owner_raw, owner_email)
+    if token_kind != "unregistered_synthetic":
+        other_resp = await async_client.post(
+            "/api/accounts/import",
+            files={"auth_json": ("auth.json", json.dumps(_make_auth_json(other_raw, other_email)), "application/json")},
+        )
+        assert other_resp.status_code == 200
+
+    service = get_proxy_service_for_app(async_client._transport.app)
+    turn_state = (
+        "opaque-compact-retired-token"
+        if token_kind == "opaque_retired"
+        else "http_turn_compact_registered_retired"
+        if token_kind == "registered_synthetic_retired"
+        else "http_turn_compact_unregistered_placeholder"
+    )
+
+    if token_kind != "unregistered_synthetic":
+        claim = await service._durable_bridge.claim_live_session(
+            session_key_kind="prompt_cache",
+            session_key_value=f"compact-retired-session-{source_present}-{token_kind}",
+            api_key_id=None,
+            instance_id="instance-a",
+            owner_process_epoch=http_bridge_owner_process_epoch(),
+            lease_ttl_seconds=60.0,
+            account_id=owner_account_id,
+            model=model,
+            service_tier=None,
+            latest_turn_state=turn_state,
+            latest_response_id=None,
+            allow_takeover=True,
+        )
+        await service._durable_bridge.register_turn_state(
+            session_id=claim.session_id,
+            api_key_id=None,
+            instance_id="instance-a",
+            owner_epoch=claim.owner_epoch,
+            turn_state=turn_state,
+            lease_ttl_seconds=60.0,
+        )
+        async with SessionLocal() as session:
+            await session.execute(
+                update(HttpBridgeSessionRecord)
+                .where(HttpBridgeSessionRecord.id == claim.session_id)
+                .values(continuity_abandoned_at=to_utc_naive(utcnow()))
+            )
+            await session.commit()
+
+    compact_calls: list[str | None] = []
+
+    async def fake_compact(payload, headers, access_token, account_id):
+        del payload, headers, access_token
+        compact_calls.append(account_id)
+        return CompactResponsePayload.model_validate(
+            {
+                "object": "response.compaction",
+                "model": model,
+                "output": [],
+            }
+        )
+
+    monkeypatch.setattr(proxy_module, "core_compact_responses", fake_compact)
+
+    response = await async_client.post(
+        "/backend-api/codex/responses/compact",
+        headers={"x-codex-turn-state": turn_state},
+        json={
+            "model": model,
+            "instructions": "continue",
+            "input": [],
+        },
+    )
+
+    if token_kind == "unregistered_synthetic":
+        if source_present:
+            # Unregistered placeholder is not continuity-owned; source routing
+            # rejects remote compaction cleanly without falling back to accounts.
+            assert response.status_code == 400, response.text
+            assert compact_calls == []
+        else:
+            assert response.status_code == 200, response.text
+            assert compact_calls == [owner_raw]
+    else:
+        assert response.status_code == 502, response.text
+        assert response.json()["error"]["code"] == "turn_state_owner_unavailable"
+        assert compact_calls == []

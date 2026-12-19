@@ -557,6 +557,80 @@ async def test_automations_run_now_aliases_ultra_reasoning_to_max_on_wire(async_
 
 
 @pytest.mark.asyncio
+async def test_automations_run_now_aliases_persistent_reasoning_to_disabled_on_wire(async_client, monkeypatch):
+    started_at = utcnow()
+    accounts = await _create_accounts("auto-persistent-wire-alias")
+    compact_requests = []
+
+    async def _fake_compact(request, *_args, **_kwargs):
+        compact_requests.append(request)
+        return SimpleNamespace(
+            id="resp-persistent-wire-alias",
+            usage=SimpleNamespace(
+                input_tokens=100_000,
+                output_tokens=0,
+                input_tokens_details=SimpleNamespace(cached_tokens=20_000, cache_write_tokens=37_000),
+                output_tokens_details=None,
+            ),
+        )
+
+    monkeypatch.setattr("app.modules.automations.service.core_compact_responses", _fake_compact)
+
+    registry = get_model_registry()
+    model = _make_upstream_model("automation-reasoning-persistent", reasoning_efforts=("low", "persistent"))
+    await registry.update({"plus": [model], "pro": [model]})
+
+    create_response = await async_client.post(
+        "/api/automations",
+        json={
+            "name": "Persistent wire alias",
+            "enabled": False,
+            "schedule": {
+                "type": "daily",
+                "time": "05:00",
+                "timezone": "UTC",
+                "days": ["mon", "tue", "wed", "thu", "fri", "sat", "sun"],
+            },
+            "model": "automation-reasoning-persistent",
+            "reasoningEffort": "persistent",
+            "prompt": "persistent ping",
+            "accountIds": [accounts[0].id],
+        },
+    )
+    assert create_response.status_code == 200
+    automation_id = create_response.json()["id"]
+    assert create_response.json()["reasoningEffort"] == "persistent"
+
+    run_response = await async_client.post(f"/api/automations/{automation_id}/run-now")
+    assert run_response.status_code == 202
+    assert run_response.json()["status"] == "success"
+
+    runs_response = await async_client.get(f"/api/automations/{automation_id}/runs")
+    assert runs_response.status_code == 200
+    assert runs_response.json()["items"][0]["reasoningEffort"] == "persistent"
+
+    assert len(compact_requests) == 1
+    assert compact_requests[0].model == "automation-reasoning-persistent"
+    assert compact_requests[0].reasoning is not None
+    assert compact_requests[0].reasoning.effort == "disabled"
+
+    async with SessionLocal() as session:
+        request_logs_repository = RequestLogsRepository(session)
+        recent_logs = (await request_logs_repository.list_recent(limit=200, since=started_at)).logs
+        matching_logs = [
+            log
+            for log in recent_logs
+            if (
+                log.transport == "automation"
+                and log.account_id == accounts[0].id
+                and log.request_id == "resp-persistent-wire-alias"
+            )
+        ]
+        assert len(matching_logs) == 1
+        assert matching_logs[0].reasoning_effort == "disabled"
+
+
+@pytest.mark.asyncio
 async def test_automations_api_accepts_server_default_timezone(async_client, monkeypatch):
     accounts = await _create_accounts("auto-server-default")
     started_at = utcnow()

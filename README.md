@@ -22,7 +22,7 @@ Load balancer for ChatGPT accounts. Pool multiple accounts, track usage, manage 
 <tr>
 <td><b>Account Pooling</b><br>Load balance across multiple ChatGPT accounts</td>
 <td><b>Usage Tracking</b><br>Per-account tokens, cost, 28-day trends</td>
-<td><b>API Keys</b><br>Per-key rate limits by token, cost, window, model</td>
+<td><b>API Keys</b><br>Per-key rate limits by token, cost, credits, window, model</td>
 </tr>
 <tr>
 <td><b>Dashboard Auth</b><br>Password + optional TOTP</td>
@@ -204,6 +204,9 @@ Thanks goes to these wonderful people ([emoji key](https://allcontributors.org/e
       <td align="center" valign="top" width="14.28%"><a href="http://balakumar.dev"><img src="https://avatars.githubusercontent.com/u/20134279?v=4?s=100" width="100px;" alt="Bala Kumar"/><br /><sub><b>Bala Kumar</b></sub></a><br /><a href="https://github.com/Soju06/codex-lb/commits?author=balakumardev" title="Code">💻</a> <a href="https://github.com/Soju06/codex-lb/commits?author=balakumardev" title="Tests">⚠️</a> <a href="#ideas-balakumardev" title="Ideas, Planning, & Feedback">🤔</a></td>
       <td align="center" valign="top" width="14.28%"><a href="https://github.com/ihazgithub"><img src="https://avatars.githubusercontent.com/u/129220128?v=4?s=100" width="100px;" alt="ihazgithub"/><br /><sub><b>ihazgithub</b></sub></a><br /><a href="https://github.com/Soju06/codex-lb/commits?author=ihazgithub" title="Code">💻</a> <a href="https://github.com/Soju06/codex-lb/commits?author=ihazgithub" title="Tests">⚠️</a></td>
       <td align="center" valign="top" width="14.28%"><a href="https://github.com/stemirkhan"><img src="https://avatars.githubusercontent.com/u/99467693?v=4?s=100" width="100px;" alt="Temirkhan"/><br /><sub><b>Temirkhan</b></sub></a><br /><a href="https://github.com/Soju06/codex-lb/commits?author=stemirkhan" title="Code">💻</a> <a href="https://github.com/Soju06/codex-lb/commits?author=stemirkhan" title="Tests">⚠️</a> <a href="https://github.com/Soju06/codex-lb/commits?author=stemirkhan" title="Documentation">📖</a> <a href="https://github.com/Soju06/codex-lb/issues?q=author%3Astemirkhan" title="Bug reports">🐛</a></td>
+    </tr>
+    <tr>
+      <td align="center" valign="top" width="14.28%"><a href="https://mikomiel.pl/"><img src="https://avatars.githubusercontent.com/u/86711023?v=4?s=100" width="100px;" alt="Mikołaj Mielczarek"/><br /><sub><b>Mikołaj Mielczarek</b></sub></a><br /><a href="https://github.com/Soju06/codex-lb/commits?author=mikomiel" title="Code">💻</a> <a href="https://github.com/Soju06/codex-lb/commits?author=mikomiel" title="Tests">⚠️</a> <a href="https://github.com/Soju06/codex-lb/commits?author=mikomiel" title="Documentation">📖</a></td>
     </tr>
     <tr>
       <td align="center" valign="top" width="14.28%"><a href="https://github.com/tobwen"><img src="https://avatars.githubusercontent.com/u/1864057?v=4?s=100" width="100px;" alt="tobwen"/><br /><sub><b>tobwen</b></sub></a><br /><a href="https://github.com/Soju06/codex-lb/commits?author=tobwen" title="Code">💻</a> <a href="https://github.com/Soju06/codex-lb/commits?author=tobwen" title="Tests">⚠️</a> <a href="https://github.com/Soju06/codex-lb/issues?q=author%3Atobwen" title="Bug reports">🐛</a></td>
@@ -411,6 +414,14 @@ Thanks goes to these wonderful people ([emoji key](https://allcontributors.org/e
       <td align="center" valign="top" width="14.28%"><a href="https://github.com/varnikaagarwal1608-alt"><img src="https://avatars.githubusercontent.com/u/260157523?v=4?s=100" width="100px;" alt="Varnika Agarwal"/><br /><sub><b>Varnika Agarwal</b></sub></a><br /><a href="https://github.com/Soju06/codex-lb/commits?author=varnikaagarwal1608-alt" title="Documentation">📖</a></td>
       <td align="center" valign="top" width="14.28%"><a href="https://kundansinghsorout.com/"><img src="https://avatars.githubusercontent.com/u/18725791?v=4?s=100" width="100px;" alt="Kundan Singh"/><br /><sub><b>Kundan Singh</b></sub></a><br /><a href="https://github.com/Soju06/codex-lb/commits?author=kundan121" title="Code">💻</a> <a href="https://github.com/Soju06/codex-lb/commits?author=kundan121" title="Tests">⚠️</a> <a href="https://github.com/Soju06/codex-lb/commits?author=kundan121" title="Documentation">📖</a></td>
       <td align="center" valign="top" width="14.28%"><a href="https://www.mintme.com/"><img src="https://avatars.githubusercontent.com/u/366956201?v=4?s=100" width="100px;" alt="MintMe Listings"/><br /><sub><b>MintMe Listings</b></sub></a><br /><a href="https://github.com/Soju06/codex-lb/commits?author=mintme-listings" title="Code">💻</a> <a href="https://github.com/Soju06/codex-lb/commits?author=mintme-listings" title="Tests">⚠️</a> <a href="https://github.com/Soju06/codex-lb/commits?author=mintme-listings" title="Documentation">📖</a></td>
+      <td align="center" valign="top" width="14.28%"><a href="https://github.com/Lyedok"><img src="https://avatars.githubusercontent.com/u/37242252?v=4?s=100" width="100px;" alt="Alexander Nefedov"/><br /><sub><b>Alexander Nefedov</b></sub></a><br /><a href="https://github.com/Soju06/codex-lb/commits?author=Lyedok" title="Code">💻</a> <a href="https://github.com/Soju06/codex-lb/commits?author=Lyedok" title="Tests">⚠️</a></td>
+    </tr>
+    <tr>
+      <td align="center" valign="top" width="14.28%"><a href="https://github.com/0x932b"><img src="https://avatars.githubusercontent.com/u/5295608?v=4?s=100" width="100px;" alt="Cheng-Hsi Chao"/><br /><sub><b>Cheng-Hsi Chao</b></sub></a><br /><a href="https://github.com/Soju06/codex-lb/commits?author=0x932b" title="Code">💻</a> <a href="https://github.com/Soju06/codex-lb/commits?author=0x932b" title="Tests">⚠️</a></td>
+    </tr>
+    <tr>
+      <td align="center" valign="top" width="14.28%"><a href="https://github.com/leosanxyz"><img src="https://avatars.githubusercontent.com/u/28820995?v=4?s=100" width="100px;" alt="Leo Sanchez"/><br /><sub><b>Leo Sanchez</b></sub></a><br /><a href="https://github.com/Soju06/codex-lb/commits?author=leosanxyz" title="Code">💻</a> <a href="https://github.com/Soju06/codex-lb/commits?author=leosanxyz" title="Tests">⚠️</a> <a href="https://github.com/Soju06/codex-lb/commits?author=leosanxyz" title="Documentation">📖</a></td>
+      <td align="center" valign="top" width="14.28%"><a href="https://github.com/gimgiwer"><img src="https://avatars.githubusercontent.com/u/80977714?v=4?s=100" width="100px;" alt="gimgiwer"/><br /><sub><b>gimgiwer</b></sub></a><br /><a href="https://github.com/Soju06/codex-lb/commits?author=gimgiwer" title="Code">💻</a> <a href="https://github.com/Soju06/codex-lb/commits?author=gimgiwer" title="Tests">⚠️</a></td>
     </tr>
   </tbody>
 </table>

@@ -137,6 +137,8 @@ class RoutingAvailabilityCache:
         self._snapshot_credentials: dict[str, tuple[bytes | None, bytes | None]] = {}
         self._local_marks: dict[str, object] = {}
         self._local_clears: dict[str, object] = {}
+        self._repair_generations: dict[str, int] = {}
+        self._block_generations: dict[str, int] = {}
         self._pending_persist_marks: dict[str, tuple[bytes | None, bytes | None] | None] = {}
         self._refresh_lock = anyio.Lock()
         self._cleanup_tasks: set[asyncio.Task[None]] = set()
@@ -145,9 +147,20 @@ class RoutingAvailabilityCache:
     def seeded(self) -> bool:
         return self._snapshot is not None
 
+    @staticmethod
+    def _is_state_blocking(status: AccountStatus | None, reason: str | None) -> bool:
+        return status is None or status in _ROUTING_UNAVAILABLE_STATUSES or reauth_reason_blocks_routing(reason)
+
+    def _advance_repair_generation(self, account_id: str) -> None:
+        self._repair_generations[account_id] = self._repair_generations.get(account_id, 0) + 1
+
+    def _advance_block_generation(self, account_id: str) -> None:
+        self._block_generations[account_id] = self._block_generations.get(account_id, 0) + 1
+
     def mark_unavailable(self, account_id: str) -> None:
         self._local_clears.pop(account_id, None)
         self._local_marks[account_id] = object()
+        self._advance_block_generation(account_id)
         # Durable persistence has landed; retire any pending quarantine marker so
         # a subsequent remote repair cannot stay masked by it.
         self._pending_persist_marks.pop(account_id, None)
@@ -163,6 +176,7 @@ class RoutingAvailabilityCache:
         """Keep a local routing block until its durable status or repair is observed."""
         self._local_clears.pop(account_id, None)
         self._local_marks[account_id] = object()
+        self._advance_block_generation(account_id)
         if refresh_token_encrypted is not None or access_token_encrypted is not None:
             expected_credentials: tuple[bytes | None, bytes | None] | None = (
                 refresh_token_encrypted,
@@ -173,10 +187,39 @@ class RoutingAvailabilityCache:
         self._pending_persist_marks[account_id] = expected_credentials
         _request_account_routing_bump()
 
+    def repair_generation(self, account_id: str) -> int:
+        return self._repair_generations.get(account_id, 0)
+
+    def block_generation(self, account_id: str) -> int:
+        return self._block_generations.get(account_id, 0)
+
+    def mark_unavailable_if_unrepaired(
+        self,
+        account_id: str,
+        expected_repair_generation: int,
+        *,
+        notify_on_mismatch: bool = False,
+    ) -> bool:
+        if self._repair_generations.get(account_id, 0) != expected_repair_generation:
+            if notify_on_mismatch:
+                _request_account_routing_bump()
+            return False
+        self.mark_unavailable(account_id)
+        return True
+
+    def clear_unavailable_if_unblocked(self, account_id: str, expected_block_generation: int) -> bool:
+        if self._block_generations.get(account_id, 0) != expected_block_generation:
+            return False
+        if not self.is_unavailable(account_id):
+            return False
+        self.clear_unavailable(account_id)
+        return True
+
     def clear_unavailable(self, account_id: str) -> None:
         self._local_marks.pop(account_id, None)
         self._pending_persist_marks.pop(account_id, None)
         self._local_clears[account_id] = object()
+        self._advance_repair_generation(account_id)
         if self._snapshot is not None:
             self._snapshot[account_id] = AccountStatus.ACTIVE
             self._snapshot_reasons.pop(account_id, None)
@@ -273,6 +316,10 @@ class RoutingAvailabilityCache:
                         ):
                             snapshot[account_id] = status
                             self._snapshot_reasons[account_id] = reason
+                            if self._is_state_blocking(status, reason):
+                                self._advance_block_generation(account_id)
+                            elif status != AccountStatus.REAUTH_REQUIRED:
+                                self._advance_repair_generation(account_id)
                             _publish_account_status_counts(snapshot)
                 if sql_error is not None:
                     await wait_on_shared_future(close_task)
@@ -338,6 +385,10 @@ class RoutingAvailabilityCache:
                     snapshot[account_id] = AccountStatus.ACTIVE
                     snapshot_reasons.pop(account_id, None)
             self._local_clears.clear()
+            prev_snapshot = self._snapshot
+            prev_snapshot_reasons = self._snapshot_reasons
+            prev_snapshot_credentials = self._snapshot_credentials
+            prev_local_marks = set(self._local_marks)
             self._snapshot = snapshot
             self._snapshot_reasons = snapshot_reasons
             self._snapshot_credentials = snapshot_credentials
@@ -367,6 +418,35 @@ class RoutingAvailabilityCache:
                 or status in _ROUTING_UNAVAILABLE_STATUSES
                 or reauth_reason_blocks_routing(snapshot_reasons.get(account_id))
             }
+            affected_ids = set(snapshot) | prev_local_marks
+            if prev_snapshot is not None:
+                affected_ids.update(prev_snapshot)
+            for account_id in affected_ids:
+                mark_dropped = account_id in prev_local_marks and account_id not in self._local_marks
+                new_status = snapshot.get(account_id)
+                new_reason = snapshot_reasons.get(account_id)
+                is_blocking = self._is_state_blocking(new_status, new_reason)
+                if prev_snapshot is None:
+                    if mark_dropped and not is_blocking:
+                        self._advance_repair_generation(account_id)
+                    elif is_blocking:
+                        self._advance_block_generation(account_id)
+                    continue
+                old_status = prev_snapshot.get(account_id)
+                old_reason = prev_snapshot_reasons.get(account_id)
+                was_blocking = self._is_state_blocking(old_status, old_reason)
+                creds_changed = account_id in prev_snapshot_credentials and prev_snapshot_credentials.get(
+                    account_id
+                ) != snapshot_credentials.get(account_id)
+                repaired_from_reauth = (
+                    old_status == AccountStatus.REAUTH_REQUIRED and new_status != AccountStatus.REAUTH_REQUIRED
+                )
+                if not is_blocking and (mark_dropped or was_blocking or creds_changed or repaired_from_reauth):
+                    self._advance_repair_generation(account_id)
+                elif is_blocking and (
+                    not was_blocking or old_status != new_status or old_reason != new_reason or creds_changed
+                ):
+                    self._advance_block_generation(account_id)
             _publish_account_status_counts(snapshot)
 
     def reset(self) -> None:
@@ -376,6 +456,8 @@ class RoutingAvailabilityCache:
         self._snapshot_credentials.clear()
         self._local_marks.clear()
         self._local_clears.clear()
+        self._repair_generations.clear()
+        self._block_generations.clear()
         self._pending_persist_marks.clear()
 
 
@@ -412,6 +494,34 @@ def _request_account_routing_bump() -> None:
 
 def mark_account_routing_unavailable(account_id: str) -> None:
     _routing_availability_cache.mark_unavailable(account_id)
+
+
+def account_routing_repair_generation(account_id: str) -> int:
+    return _routing_availability_cache.repair_generation(account_id)
+
+
+def account_routing_block_generation(account_id: str) -> int:
+    return _routing_availability_cache.block_generation(account_id)
+
+
+def mark_account_routing_unavailable_if_unrepaired(
+    account_id: str,
+    expected_repair_generation: int,
+    *,
+    notify_on_mismatch: bool = False,
+) -> bool:
+    return _routing_availability_cache.mark_unavailable_if_unrepaired(
+        account_id,
+        expected_repair_generation,
+        notify_on_mismatch=notify_on_mismatch,
+    )
+
+
+def clear_account_routing_unavailable_if_unblocked(
+    account_id: str,
+    expected_block_generation: int,
+) -> bool:
+    return _routing_availability_cache.clear_unavailable_if_unblocked(account_id, expected_block_generation)
 
 
 def mark_account_routing_unavailable_pending_persist(

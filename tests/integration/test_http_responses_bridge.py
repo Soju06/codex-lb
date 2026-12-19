@@ -230,8 +230,18 @@ def _make_app_settings(
     codex_prewarm_enabled: bool = False,
     instance_id: str = "instance-a",
     instance_ring: list[str] | None = None,
+    inline_images_enabled: bool | None = None,
 ) -> Settings:
+    # ``inline_images_enabled=None`` (the default) OMITS the field so the
+    # production default (True, allow-bounded-inline-images-on-bridge)
+    # applies; passing an explicit bool pins the field (False = rollback).
+    overrides: dict[str, Any] = (
+        {}
+        if inline_images_enabled is None
+        else {"http_responses_session_bridge_inline_images_enabled": inline_images_enabled}
+    )
     return Settings(
+        _env_file=None,
         http_responses_session_bridge_enabled=enabled,
         http_responses_session_bridge_codex_prewarm_enabled=codex_prewarm_enabled,
         http_responses_session_bridge_max_sessions=max_sessions,
@@ -242,6 +252,7 @@ def _make_app_settings(
         compact_request_budget_seconds=75.0,
         transcription_request_budget_seconds=120.0,
         stream_idle_timeout_seconds=300.0,
+        **overrides,
     )
 
 
@@ -705,6 +716,31 @@ class _ErrorOnlyUpstreamWebSocket(_FakeBridgeUpstreamWebSocket):
                                 "The 'gpt-5.3-codex-spark' model is not supported when using Codex "
                                 "with a ChatGPT account."
                             ),
+                        },
+                    },
+                    separators=(",", ":"),
+                ),
+            )
+        )
+
+
+class _ModelNotFoundOnlyUpstreamWebSocket(_FakeBridgeUpstreamWebSocket):
+    message = "The model `gpt-5.5` does not exist or you do not have access to it."
+
+    async def send_text(self, text: str) -> None:
+        self.sent_text.append(text)
+        await self._messages.put(
+            _FakeUpstreamMessage(
+                "text",
+                text=json.dumps(
+                    {
+                        "type": "error",
+                        "status": 404,
+                        "error": {
+                            "type": "invalid_request_error",
+                            "code": "model_not_found",
+                            "message": self.message,
+                            "param": "model",
                         },
                     },
                     separators=(",", ":"),
@@ -3114,6 +3150,302 @@ async def test_v1_responses_http_bridge_previous_response_alias_rejects_service_
 
 
 @pytest.mark.asyncio
+async def test_backend_responses_http_bridge_same_account_poison_abandonment_preserves_synthesized_turn_state(
+    async_client,
+    app_instance,
+    monkeypatch,
+):
+    """Regression for synthesized ``http_turn_*`` lost on same-account poison abandonment.
+
+    Turn 1 emits a proxy-synthesized ``x-codex-turn-state: http_turn_*`` on
+    ``owner``. Same-account durable continuity abandonment clears the response
+    anchor and ``latest_turn_state`` but must retain the synthesized
+    ``turn_state`` alias so a subsequent non-account-neutral retry (with
+    ``previous_response_id=None``) on a multi-account pool still resolves
+    ``owner`` and succeeds with HTTP 200 rather than failing closed with
+    ``502 previous_response_owner_unavailable``.
+    """
+    _install_bridge_settings(monkeypatch, enabled=True)
+    owner_id = await _import_account(
+        async_client,
+        "acc_synth_turn_poison_owner",
+        "synth-turn-poison-owner@example.com",
+    )
+    sibling_id = await _import_account(
+        async_client,
+        "acc_synth_turn_poison_sibling",
+        "synth-turn-poison-sibling@example.com",
+    )
+    owner = await _get_account(owner_id)
+    sibling = await _get_account(sibling_id)
+    assert owner.status == AccountStatus.ACTIVE
+    assert sibling.status == AccountStatus.ACTIVE
+
+    turn1_upstream = _FakeBridgeUpstreamWebSocket("resp_synth_poison_t1")
+    recovered_upstream = _FakeBridgeUpstreamWebSocket("resp_synth_recovered")
+    owner_upstreams: deque[_FakeBridgeUpstreamWebSocket] = deque([turn1_upstream, recovered_upstream])
+    connect_calls: list[str | None] = []
+    turn_phase = 1
+
+    async def fake_select_account_with_budget(self, deadline, *, request_id, kind, **kwargs):
+        del self, deadline, request_id, kind
+        preferred = kwargs.get("preferred_account_id")
+        if preferred == owner.id:
+            return AccountSelection(account=owner, error_message=None, error_code=None)
+        if preferred == sibling.id:
+            return AccountSelection(account=sibling, error_message=None, error_code=None)
+        if turn_phase == 1:
+            return AccountSelection(account=owner, error_message=None, error_code=None)
+        return AccountSelection(account=sibling, error_message=None, error_code=None)
+
+    async def fake_ensure_fresh_with_budget(self, target, *, force=False, timeout_seconds):
+        del self, force, timeout_seconds
+        return target
+
+    async def fake_connect_responses_websocket(
+        headers,
+        access_token,
+        account_id_header,
+        *,
+        base_url=None,
+        session=None,
+    ):
+        del headers, access_token, base_url, session
+        connect_calls.append(account_id_header)
+        assert account_id_header == owner.chatgpt_account_id
+        return owner_upstreams.popleft()
+
+    async def fail_legacy_stream(*args, **kwargs):
+        del args, kwargs
+        raise AssertionError("legacy core_stream_responses path must not be used when HTTP bridge is enabled")
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_select_account_with_budget", fake_select_account_with_budget)
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fake_ensure_fresh_with_budget)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", fake_connect_responses_websocket)
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fail_legacy_stream)
+
+    codex_headers = {
+        "User-Agent": "codex-tui/0.163.0 (Ubuntu 24.4.0; x86_64)",
+        "originator": "codex_cli_rs",
+        "thread-id": "thread-synth-turn-poison-abandon",
+        "session_id": "sid-synth-turn-poison-abandon",
+    }
+    history = [{"role": "user", "content": "Run echo tool"}]
+    turn1_events, turn1_headers = await _collect_sse_events_with_headers(
+        async_client,
+        "/backend-api/codex/responses",
+        json_body={
+            "model": "gpt-5.1",
+            "instructions": "Return exactly OK.",
+            "input": history,
+            "prompt_cache_key": "thread-synth-turn-poison-abandon",
+            "stream": True,
+        },
+        headers=codex_headers,
+    )
+    _assert_single_response_lifecycle_completed(turn1_events)
+    synthesized_turn_state = turn1_headers.get("x-codex-turn-state")
+    assert synthesized_turn_state is not None and synthesized_turn_state.startswith("http_turn_")
+
+    service = get_proxy_service_for_app(app_instance)
+    assert await service.drain_persistence_tasks(timeout_seconds=_TEST_SYNC_TIMEOUT_SECONDS)
+
+    async with service._http_bridge_lock:
+        live_sessions = list(service._http_bridge_sessions.values())
+    assert len(live_sessions) == 1
+    live_session = live_sessions[0]
+
+    cleared = await http_bridge_upstream_events_module._abandon_durable_http_bridge_continuity(
+        service,
+        live_session,
+        detail="repeated_zero_event_stream_incomplete",
+        settle_circuit=False,
+    )
+    assert cleared is True
+
+    async with service._http_bridge_lock:
+        service._http_bridge_sessions.clear()
+        service._http_bridge_turn_state_index.clear()
+        service._http_bridge_previous_response_index.clear()
+    await service._close_http_bridge_session(live_session, release_durable_session=True)
+
+    turn_phase = 2
+    full_resend_with_tool = [
+        *history,
+        {"id": "ctc_synth_1", "type": "custom_tool_call", "call_id": "call-synth-1", "name": "echo", "input": "x"},
+        {"type": "custom_tool_call_output", "call_id": "call-synth-1", "output": "ok"},
+        {"role": "user", "content": "Continue"},
+    ]
+    retry_headers = {**codex_headers, "x-codex-turn-state": synthesized_turn_state}
+    turn2_events = await _collect_sse_events(
+        async_client,
+        "/backend-api/codex/responses",
+        json_body={
+            "model": "gpt-5.1",
+            "instructions": "Return exactly OK.",
+            "input": full_resend_with_tool,
+            "prompt_cache_key": "thread-synth-turn-poison-abandon",
+            "stream": True,
+        },
+        headers=retry_headers,
+    )
+    _assert_single_response_lifecycle_completed(turn2_events)
+    assert connect_calls == [owner.chatgpt_account_id, owner.chatgpt_account_id]
+    assert len(recovered_upstream.sent_text) == 1
+    assert "previous_response_id" not in json.loads(recovered_upstream.sent_text[0])
+
+
+@pytest.mark.asyncio
+async def test_backend_responses_http_bridge_orphaned_closed_row_recovers_via_latest_turn_state(
+    async_client,
+    app_instance,
+    monkeypatch,
+):
+    """Recovery for already-orphaned ``CLOSED`` rows holding ``latest_turn_state``.
+
+    Simulates a pre-fix ``CLOSED`` row whose alias rows were deleted while
+    ``latest_turn_state`` and ``account_id`` remain set and ``latest_response_id``
+    was cleared. A non-account-neutral retry echoing that synthesized
+    ``x-codex-turn-state`` on a multi-account pool must resolve ``owner`` via
+    ``find_session_by_latest_turn_state`` and succeed with HTTP 200.
+    """
+    from sqlalchemy import delete, update
+
+    from app.db.models import HttpBridgeSessionAlias, HttpBridgeSessionRecord
+
+    _install_bridge_settings(monkeypatch, enabled=True)
+    owner_id = await _import_account(
+        async_client,
+        "acc_orphaned_closed_owner",
+        "orphaned-closed-owner@example.com",
+    )
+    sibling_id = await _import_account(
+        async_client,
+        "acc_orphaned_closed_sibling",
+        "orphaned-closed-sibling@example.com",
+    )
+    owner = await _get_account(owner_id)
+    sibling = await _get_account(sibling_id)
+    assert owner.status == AccountStatus.ACTIVE
+    assert sibling.status == AccountStatus.ACTIVE
+
+    turn1_upstream = _FakeBridgeUpstreamWebSocket("resp_orphaned_closed_t1")
+    recovered_upstream = _FakeBridgeUpstreamWebSocket("resp_orphaned_closed_t2")
+    owner_upstreams: deque[_FakeBridgeUpstreamWebSocket] = deque([turn1_upstream, recovered_upstream])
+    connect_calls: list[str | None] = []
+    turn_phase = 1
+
+    async def fake_select_account_with_budget(self, deadline, *, request_id, kind, **kwargs):
+        del self, deadline, request_id, kind
+        preferred = kwargs.get("preferred_account_id")
+        if preferred == owner.id:
+            return AccountSelection(account=owner, error_message=None, error_code=None)
+        if preferred == sibling.id:
+            return AccountSelection(account=sibling, error_message=None, error_code=None)
+        if turn_phase == 1:
+            return AccountSelection(account=owner, error_message=None, error_code=None)
+        return AccountSelection(account=sibling, error_message=None, error_code=None)
+
+    async def fake_ensure_fresh_with_budget(self, target, *, force=False, timeout_seconds):
+        del self, force, timeout_seconds
+        return target
+
+    async def fake_connect_responses_websocket(
+        headers,
+        access_token,
+        account_id_header,
+        *,
+        base_url=None,
+        session=None,
+    ):
+        del headers, access_token, base_url, session
+        connect_calls.append(account_id_header)
+        assert account_id_header == owner.chatgpt_account_id
+        return owner_upstreams.popleft()
+
+    async def fail_legacy_stream(*args, **kwargs):
+        del args, kwargs
+        raise AssertionError("legacy core_stream_responses path must not be used when HTTP bridge is enabled")
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_select_account_with_budget", fake_select_account_with_budget)
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fake_ensure_fresh_with_budget)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", fake_connect_responses_websocket)
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fail_legacy_stream)
+
+    codex_headers = {
+        "User-Agent": "codex-tui/0.163.0 (Ubuntu 24.4.0; x86_64)",
+        "originator": "codex_cli_rs",
+        "thread-id": "thread-orphaned-closed-turn-state",
+        "session_id": "sid-orphaned-closed-turn-state",
+    }
+    history = [{"role": "user", "content": "Run echo tool"}]
+    turn1_events, turn1_headers = await _collect_sse_events_with_headers(
+        async_client,
+        "/backend-api/codex/responses",
+        json_body={
+            "model": "gpt-5.1",
+            "instructions": "Return exactly OK.",
+            "input": history,
+            "prompt_cache_key": "thread-orphaned-closed-turn-state",
+            "stream": True,
+        },
+        headers=codex_headers,
+    )
+    _assert_single_response_lifecycle_completed(turn1_events)
+    synthesized_turn_state = turn1_headers.get("x-codex-turn-state")
+    assert synthesized_turn_state is not None and synthesized_turn_state.startswith("http_turn_")
+
+    service = get_proxy_service_for_app(app_instance)
+    assert await service.drain_persistence_tasks(timeout_seconds=_TEST_SYNC_TIMEOUT_SECONDS)
+
+    async with service._http_bridge_lock:
+        live_sessions = list(service._http_bridge_sessions.values())
+        service._http_bridge_sessions.clear()
+        service._http_bridge_turn_state_index.clear()
+        service._http_bridge_previous_response_index.clear()
+    for live_session in live_sessions:
+        await service._close_http_bridge_session(live_session, release_durable_session=True)
+
+    assert len(live_sessions) == 1
+    durable_session_id = live_sessions[0].durable_session_id
+    assert durable_session_id is not None
+
+    async with SessionLocal() as db:
+        await db.execute(delete(HttpBridgeSessionAlias).where(HttpBridgeSessionAlias.session_id == durable_session_id))
+        await db.execute(
+            update(HttpBridgeSessionRecord)
+            .where(HttpBridgeSessionRecord.id == durable_session_id)
+            .values(latest_response_id=None, latest_turn_state=synthesized_turn_state)
+        )
+        await db.commit()
+
+    turn_phase = 2
+    full_resend_with_tool = [
+        *history,
+        {"id": "ctc_orphan_1", "type": "custom_tool_call", "call_id": "call-orphan-1", "name": "echo", "input": "x"},
+        {"type": "custom_tool_call_output", "call_id": "call-orphan-1", "output": "ok"},
+        {"role": "user", "content": "Continue"},
+    ]
+    retry_headers = {**codex_headers, "x-codex-turn-state": synthesized_turn_state}
+    turn2_events = await _collect_sse_events(
+        async_client,
+        "/backend-api/codex/responses",
+        json_body={
+            "model": "gpt-5.1",
+            "instructions": "Return exactly OK.",
+            "input": full_resend_with_tool,
+            "prompt_cache_key": "thread-orphaned-closed-turn-state",
+            "stream": True,
+        },
+        headers=retry_headers,
+    )
+    _assert_single_response_lifecycle_completed(turn2_events)
+    assert connect_calls == [owner.chatgpt_account_id, owner.chatgpt_account_id]
+    assert len(recovered_upstream.sent_text) == 1
+    assert "previous_response_id" not in json.loads(recovered_upstream.sent_text[0])
+
+
+@pytest.mark.asyncio
 async def test_v1_responses_http_bridge_replayed_turn_state_alias_preserves_owner_without_rekeying_session(
     async_client,
     app_instance,
@@ -5087,6 +5419,418 @@ async def test_v1_responses_http_bridge_reuses_upstream_websocket_and_preserves_
 
 
 @pytest.mark.asyncio
+async def test_v1_responses_http_bridge_replaces_busy_codex_session_on_unanchored_full_resend_steer(
+    async_client,
+    app_instance,
+    monkeypatch,
+) -> None:
+    _install_bridge_settings(monkeypatch, enabled=True)
+    account_id = await _import_account(
+        async_client,
+        "acc_http_bridge_busy_steer",
+        "http-bridge-busy-steer@example.com",
+    )
+    account = await _get_account(account_id)
+    upstreams = [
+        _FakeBridgeUpstreamWebSocket("resp_busy_t1"),
+        _FakeBridgeUpstreamWebSocket("resp_busy_steer_t2"),
+    ]
+    connect_calls: list[str | None] = []
+
+    async def fake_ensure_fresh_with_budget(self, target, *, force=False, timeout_seconds):
+        del self, force, timeout_seconds
+        return target
+
+    async def fake_connect_responses_websocket(
+        headers,
+        access_token,
+        account_id_header,
+        *,
+        base_url=None,
+        session=None,
+    ):
+        del headers, access_token, base_url, session
+        upstream = upstreams[min(len(connect_calls), len(upstreams) - 1)]
+        connect_calls.append(account_id_header)
+        return upstream
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fake_ensure_fresh_with_budget)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", fake_connect_responses_websocket)
+
+    base_headers = {
+        "session_id": "busy-steer-integration-session",
+        "user-agent": "codex_exec/0.153.4",
+    }
+    first_input = [{"role": "user", "content": [{"type": "input_text", "text": "turn 1"}]}]
+    first_events, first_headers = await _collect_sse_events_with_headers(
+        async_client,
+        "/backend-api/codex/responses",
+        json_body={"model": "gpt-5.4", "instructions": "Return OK", "input": first_input, "stream": True},
+        headers=base_headers,
+    )
+    assert next(e["response"]["id"] for e in first_events if e["type"] == "response.completed") == "resp_busy_t1_1"
+    turn_state = first_headers.get("x-codex-turn-state")
+    assert turn_state is not None
+
+    service = get_proxy_service_for_app(app_instance)
+    assert await service.drain_persistence_tasks(timeout_seconds=_TEST_SYNC_TIMEOUT_SECONDS)
+    async with service._http_bridge_lock:
+        busy_session = next(iter(service._http_bridge_sessions.values()))
+
+    inflight_request = proxy_module._WebSocketRequestState(
+        request_id="req_busy_inflight",
+        model="gpt-5.4",
+        service_tier=None,
+        reasoning_effort=None,
+        api_key_reservation=None,
+        started_at=1.0,
+        event_queue=asyncio.Queue(),
+    )
+    async with busy_session.pending_lock:
+        busy_session.pending_requests.append(inflight_request)
+        busy_session.queued_request_count = 1
+    try:
+        steer_input = [
+            *first_input,
+            {
+                "type": "message",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": "OK", "annotations": []}],
+            },
+            {"role": "user", "content": [{"type": "input_text", "text": "steer"}]},
+        ]
+        second_events, _ = await _collect_sse_events_with_headers(
+            async_client,
+            "/backend-api/codex/responses",
+            json_body={"model": "gpt-5.4", "instructions": "Return OK", "input": steer_input, "stream": True},
+            headers={**base_headers, "x-codex-turn-state": turn_state},
+        )
+    finally:
+        async with busy_session.pending_lock:
+            busy_session.pending_requests.clear()
+            busy_session.queued_request_count = 0
+
+    completed_id = next(e["response"]["id"] for e in second_events if e["type"] == "response.completed")
+    assert completed_id == "resp_busy_steer_t2_1"
+    assert connect_calls == [account.chatgpt_account_id, account.chatgpt_account_id]
+    assert busy_session.upstream_control.retire_after_drain is True
+    assert busy_session.closed is False
+    steer_frame = json.loads(upstreams[1].sent_text[0])
+    assert "previous_response_id" not in steer_frame
+    assert len(steer_frame["input"]) == len(steer_input)
+
+
+@pytest.mark.asyncio
+async def test_v1_responses_http_bridge_busy_codex_replacement_settles_predecessor_operation_across_epoch_advance(
+    async_client,
+    app_instance,
+    monkeypatch,
+) -> None:
+    _install_bridge_settings(monkeypatch, enabled=True)
+    await _import_account(
+        async_client,
+        "acc_http_bridge_busy_steer_settle",
+        "http-bridge-busy-steer-settle@example.com",
+    )
+
+    class _ControlledDelayedUpstream(_FakeBridgeUpstreamWebSocket):
+        def __init__(self, prefix: str, *, hold_completion_until: asyncio.Event | None = None) -> None:
+            super().__init__(prefix)
+            self._hold_completion_until = hold_completion_until
+            self.created_second = asyncio.Event()
+
+        async def send_text(self, text: str) -> None:
+            self.sent_text.append(text)
+            call_index = len(self.sent_text)
+            response_id = f"{self.response_id_prefix}_{call_index}"
+            await self._messages.put(
+                _FakeUpstreamMessage(
+                    "text",
+                    text=json.dumps(
+                        {
+                            "type": "response.created",
+                            "response": {"id": response_id, "object": "response", "status": "in_progress"},
+                        },
+                        separators=(",", ":"),
+                    ),
+                )
+            )
+            if self._hold_completion_until is not None and call_index == 2:
+                self.created_second.set()
+                await self._hold_completion_until.wait()
+            await self._messages.put(
+                _FakeUpstreamMessage(
+                    "text",
+                    text=json.dumps(
+                        {
+                            "type": "response.completed",
+                            "response": {
+                                "id": response_id,
+                                "object": "response",
+                                "status": "completed",
+                                "output": [
+                                    {
+                                        "type": "message",
+                                        "role": "assistant",
+                                        "content": [{"type": "output_text", "text": "OK"}],
+                                    }
+                                ],
+                                "usage": {
+                                    "input_tokens": 24,
+                                    "output_tokens": 2,
+                                    "total_tokens": 26,
+                                    "input_tokens_details": {"cached_tokens": 20},
+                                    "output_tokens_details": {"reasoning_tokens": 0},
+                                },
+                            },
+                        },
+                        separators=(",", ":"),
+                    ),
+                )
+            )
+
+    release_predecessor = asyncio.Event()
+    delayed_upstream = _ControlledDelayedUpstream("resp_pred", hold_completion_until=release_predecessor)
+    upstreams: list[_FakeBridgeUpstreamWebSocket] = [
+        delayed_upstream,
+        _FakeBridgeUpstreamWebSocket("resp_succ"),
+    ]
+    connect_calls: list[str | None] = []
+
+    async def fake_ensure_fresh_with_budget(self, target, *, force=False, timeout_seconds):
+        del self, force, timeout_seconds
+        return target
+
+    async def fake_connect_responses_websocket(
+        headers,
+        access_token,
+        account_id_header,
+        *,
+        base_url=None,
+        session=None,
+    ):
+        del headers, access_token, base_url, session
+        upstream = upstreams[min(len(connect_calls), len(upstreams) - 1)]
+        connect_calls.append(account_id_header)
+        return upstream
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fake_ensure_fresh_with_budget)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", fake_connect_responses_websocket)
+
+    base_headers = {
+        "session_id": "busy-steer-durable-settle-session",
+        "user-agent": "codex_exec/0.153.4",
+    }
+    turn1_input = [{"role": "user", "content": [{"type": "input_text", "text": "turn 1"}]}]
+    turn1_events, turn1_headers = await _collect_sse_events_with_headers(
+        async_client,
+        "/backend-api/codex/responses",
+        json_body={"model": "gpt-5.4", "instructions": "Return OK", "input": turn1_input, "stream": True},
+        headers=base_headers,
+    )
+    assert next(e["response"]["id"] for e in turn1_events if e["type"] == "response.completed") == "resp_pred_1"
+    turn_state = turn1_headers.get("x-codex-turn-state")
+    assert turn_state is not None
+
+    service = get_proxy_service_for_app(app_instance)
+    assert await service.drain_persistence_tasks(timeout_seconds=_TEST_SYNC_TIMEOUT_SECONDS)
+    async with service._http_bridge_lock:
+        predecessor_session = next(iter(service._http_bridge_sessions.values()))
+        predecessor_epoch = predecessor_session.durable_owner_epoch
+        durable_session_id = predecessor_session.durable_session_id
+    assert predecessor_epoch is not None
+    assert durable_session_id is not None
+
+    # Start operation A on predecessor_session and wait until upstream accepts it, then block completion.
+    turn2_input = [
+        *turn1_input,
+        {
+            "type": "message",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": "OK", "annotations": []}],
+        },
+        {"role": "user", "content": [{"type": "input_text", "text": "long turn 2"}]},
+    ]
+    op_a_task = asyncio.create_task(
+        _collect_sse_events_with_headers(
+            async_client,
+            "/backend-api/codex/responses",
+            json_body={"model": "gpt-5.4", "instructions": "Return OK", "input": turn2_input, "stream": True},
+            headers={**base_headers, "x-codex-turn-state": turn_state},
+        )
+    )
+    try:
+        await asyncio.wait_for(delayed_upstream.created_second.wait(), timeout=5.0)
+        # While operation A is still pending at predecessor_epoch, issue an unanchored full-resend steer.
+        steer_input = [
+            *turn1_input,
+            {
+                "type": "message",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": "OK", "annotations": []}],
+            },
+            {"role": "user", "content": [{"type": "input_text", "text": "steer"}]},
+        ]
+        steer_events, _ = await _collect_sse_events_with_headers(
+            async_client,
+            "/backend-api/codex/responses",
+            json_body={"model": "gpt-5.4", "instructions": "Return OK", "input": steer_input, "stream": True},
+            headers={**base_headers, "x-codex-turn-state": turn_state},
+        )
+        assert next(e["response"]["id"] for e in steer_events if e["type"] == "response.completed") == "resp_succ_1"
+        async with service._http_bridge_lock:
+            successor_session = service._http_bridge_sessions.get(predecessor_session.key)
+            assert successor_session is not None and successor_session is not predecessor_session
+            assert successor_session.durable_session_id == durable_session_id
+            assert successor_session.durable_owner_epoch is not None
+            assert successor_session.durable_owner_epoch > predecessor_epoch
+            successor_epoch = successor_session.durable_owner_epoch
+
+        # Let operation A complete after successor claimed epoch e+1; predecessor settles and drains cleanly.
+        release_predecessor.set()
+        op_a_events, _ = await asyncio.wait_for(op_a_task, timeout=5.0)
+        assert next(e["response"]["id"] for e in op_a_events if e["type"] == "response.completed") == "resp_pred_2"
+        assert await service.drain_persistence_tasks(timeout_seconds=_TEST_SYNC_TIMEOUT_SECONDS)
+
+        from app.db.models import HttpBridgeOperationRecord, HttpBridgeSessionRecord
+
+        async with service._durable_bridge._session_factory() as db_session:
+            session_row = await db_session.get(HttpBridgeSessionRecord, durable_session_id)
+            assert session_row is not None
+            assert session_row.owner_epoch == successor_epoch
+            assert session_row.state == HttpBridgeSessionState.ACTIVE
+            ops = (
+                (
+                    await db_session.execute(
+                        select(HttpBridgeOperationRecord).where(HttpBridgeOperationRecord.response_id == "resp_pred_2")
+                    )
+                )
+                .scalars()
+                .all()
+            )
+            assert len(ops) == 1
+            assert ops[0].state == "completed"
+    finally:
+        release_predecessor.set()
+        if not op_a_task.done():
+            op_a_task.cancel()
+            await asyncio.gather(op_a_task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_v1_responses_http_bridge_lagging_durable_lookup_does_not_roll_back_live_anchor(
+    async_client,
+    app_instance,
+    monkeypatch,
+) -> None:
+    _install_bridge_settings(monkeypatch, enabled=True)
+    account_id = await _import_account(
+        async_client,
+        "acc_http_bridge_lagging_lookup",
+        "http-bridge-lagging-lookup@example.com",
+    )
+    fake_upstream = _FakeBridgeUpstreamWebSocket("resp_lag_live")
+
+    async def fake_ensure_fresh_with_budget(self, target, *, force=False, timeout_seconds):
+        del self, force, timeout_seconds
+        return target
+
+    async def fake_connect_responses_websocket(
+        headers,
+        access_token,
+        account_id_header,
+        *,
+        base_url=None,
+        session=None,
+    ):
+        del headers, access_token, account_id_header, base_url, session
+        return fake_upstream
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fake_ensure_fresh_with_budget)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", fake_connect_responses_websocket)
+
+    headers = {
+        "session_id": "lagging-durable-lookup-session",
+        "user-agent": "codex_exec/0.153.4",
+    }
+    turn1_input = [{"role": "user", "content": [{"type": "input_text", "text": "t1"}]}]
+    turn1_events = await _collect_sse_events(
+        async_client,
+        "/backend-api/codex/responses",
+        json_body={"model": "gpt-5.4", "instructions": "Return OK", "input": turn1_input, "stream": True},
+        headers=headers,
+    )
+    assert next(e["response"]["id"] for e in turn1_events if e["type"] == "response.completed") == "resp_lag_live_1"
+
+    turn2_input = [
+        *turn1_input,
+        {
+            "type": "message",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": "OK", "annotations": []}],
+        },
+        {"role": "user", "content": [{"type": "input_text", "text": "t2"}]},
+    ]
+    turn2_events = await _collect_sse_events(
+        async_client,
+        "/backend-api/codex/responses",
+        json_body={"model": "gpt-5.4", "instructions": "Return OK", "input": turn2_input, "stream": True},
+        headers=headers,
+    )
+    assert next(e["response"]["id"] for e in turn2_events if e["type"] == "response.completed") == "resp_lag_live_2"
+
+    service = get_proxy_service_for_app(app_instance)
+    assert await service.drain_persistence_tasks(timeout_seconds=_TEST_SYNC_TIMEOUT_SECONDS)
+    async with service._http_bridge_lock:
+        live_session = next(iter(service._http_bridge_sessions.values()))
+    assert live_session.last_completed_response_id == "resp_lag_live_2"
+    assert live_session.last_completed_input_count == 3
+
+    lagging_lookup = proxy_module.DurableBridgeLookup(
+        session_id=live_session.durable_session_id or "durable-lag-session",
+        canonical_kind=live_session.key.affinity_kind,
+        canonical_key=live_session.key.affinity_key,
+        api_key_scope="global",
+        account_id=account_id,
+        owner_instance_id=proxy_module.get_settings().http_responses_session_bridge_instance_id,
+        owner_epoch=live_session.durable_owner_epoch or 1,
+        lease_expires_at=None,
+        state=HttpBridgeSessionState.ACTIVE,
+        latest_turn_state=live_session.downstream_turn_state,
+        latest_response_id="resp_lag_live_1",
+        latest_input_item_count=len(turn1_input),
+        latest_input_full_fingerprint=proxy_module._fingerprint_input_items(cast(Any, turn1_input)),
+        model="gpt-5.4",
+    )
+    monkeypatch.setattr(service._durable_bridge, "lookup_request_targets", AsyncMock(return_value=lagging_lookup))
+
+    turn3_input = [
+        *turn2_input,
+        {
+            "type": "message",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": "OK", "annotations": []}],
+        },
+        {"role": "user", "content": [{"type": "input_text", "text": "t3"}]},
+    ]
+    turn3_events = await _collect_sse_events(
+        async_client,
+        "/backend-api/codex/responses",
+        json_body={"model": "gpt-5.4", "instructions": "Return OK", "input": turn3_input, "stream": True},
+        headers=headers,
+    )
+    assert next(e["response"]["id"] for e in turn3_events if e["type"] == "response.completed") == "resp_lag_live_3"
+    turn3_frame = json.loads(fake_upstream.sent_text[2])
+    assert turn3_frame["previous_response_id"] == "resp_lag_live_2"
+    assert turn3_frame["input"] == [{"role": "user", "content": [{"type": "input_text", "text": "t3"}]}]
+
+
+@pytest.mark.asyncio
 async def test_v1_responses_http_bridge_reuses_quota_admitted_spark_then_rejects_current_plan_change(
     async_client,
     app_instance,
@@ -6689,6 +7433,564 @@ async def test_v1_responses_http_bridge_trims_replayed_tool_search_previous_resp
         third_upstream_payload = json.loads(replacement_upstream.sent_text[-1])
         assert third_upstream_payload["previous_response_id"] == second_response_id
         assert third_upstream_payload["input"] == [followup]
+
+
+@pytest.mark.asyncio
+async def test_v1_responses_http_bridge_session_anchor_trims_replayed_completed_tool_outputs_across_turns(
+    async_client,
+    app_instance,
+    monkeypatch,
+):
+    _install_bridge_settings(monkeypatch, enabled=True)
+    account_id = await _import_account(
+        async_client,
+        "acc_http_bridge_session_tool_trim",
+        "http-bridge-session-tool-trim@example.com",
+    )
+    account = await _get_account(account_id)
+
+    class _ToolThenAssistantUpstream(_FakeBridgeUpstreamWebSocket):
+        async def send_text(self, text: str) -> None:
+            self.sent_text.append(text)
+            turn = len(self.sent_text)
+            response_id = f"resp_tool_chain_{turn}"
+            await self._messages.put(
+                _FakeUpstreamMessage(
+                    "text",
+                    text=json.dumps(
+                        {
+                            "type": "response.created",
+                            "response": {"id": response_id, "object": "response", "status": "in_progress"},
+                        },
+                        separators=(",", ":"),
+                    ),
+                )
+            )
+            if turn == 1:
+                items = [
+                    {"id": "rs_t1", "type": "reasoning", "summary": []},
+                    {
+                        "id": "fc_t1",
+                        "type": "function_call",
+                        "call_id": "call_chain_1",
+                        "name": "exec_command",
+                        "arguments": '{"cmd":"ls"}',
+                    },
+                ]
+            elif turn == 2:
+                items = [
+                    {
+                        "id": "msg_t2",
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [{"type": "output_text", "text": "Listed directory."}],
+                    }
+                ]
+            else:
+                items = [
+                    {
+                        "id": "msg_t3",
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [{"type": "output_text", "text": "Done."}],
+                    }
+                ]
+            for idx, item in enumerate(items):
+                await self._messages.put(
+                    _FakeUpstreamMessage(
+                        "text",
+                        text=json.dumps(
+                            {
+                                "type": "response.output_item.done",
+                                "response_id": response_id,
+                                "output_index": idx,
+                                "item": item,
+                            },
+                            separators=(",", ":"),
+                        ),
+                    )
+                )
+            await self._messages.put(
+                _FakeUpstreamMessage(
+                    "text",
+                    text=json.dumps(
+                        {
+                            "type": "response.completed",
+                            "response": {
+                                "id": response_id,
+                                "object": "response",
+                                "status": "completed",
+                                "output": items,
+                                "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+                            },
+                        },
+                        separators=(",", ":"),
+                    ),
+                )
+            )
+
+    fake_upstream = _ToolThenAssistantUpstream()
+
+    async def fake_select_account_with_budget(self, deadline, **kwargs):
+        del self, deadline, kwargs
+        return AccountSelection(account=account, error_message=None, error_code=None)
+
+    async def fake_ensure_fresh_with_budget(self, target, *, force=False, timeout_seconds):
+        del self, force, timeout_seconds
+        return target
+
+    async def fake_connect_responses_websocket(
+        headers, access_token, account_id_header, *, base_url=None, session=None
+    ):
+        del headers, access_token, account_id_header, base_url, session
+        return fake_upstream
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_select_account_with_budget", fake_select_account_with_budget)
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fake_ensure_fresh_with_budget)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", fake_connect_responses_websocket)
+
+    service = get_proxy_service_for_app(app_instance)
+    captured_fresh_texts: list[str | None] = []
+    original_submit = service._submit_http_bridge_request
+
+    async def capture_submit(session, *, request_state, **kwargs):
+        captured_fresh_texts.append(request_state.fresh_upstream_request_text)
+        await original_submit(session, request_state=request_state, **kwargs)
+
+    monkeypatch.setattr(service, "_submit_http_bridge_request", capture_submit)
+
+    headers = {"x-codex-session-id": "http-bridge-session-tool-trim-1"}
+    user_turn_1 = {"role": "user", "content": [{"type": "input_text", "text": "run ls"}]}
+    turn_1_events = await _collect_sse_events(
+        async_client,
+        "/backend-api/codex/responses",
+        json_body={"model": "gpt-5.4", "instructions": "hi", "input": [user_turn_1], "stream": True},
+        headers=headers,
+    )
+    assert turn_1_events[-1]["response"]["id"] == "resp_tool_chain_1"
+
+    replayed_fc = {
+        "id": "fc_t1",
+        "type": "function_call",
+        "call_id": "call_chain_1",
+        "name": "exec_command",
+        "arguments": '{"cmd":"ls"}',
+    }
+    fc_output = {"type": "function_call_output", "call_id": "call_chain_1", "output": "README.md"}
+    follow_up_msg = {"role": "user", "content": [{"type": "input_text", "text": "keep going"}]}
+    turn_2_input = [user_turn_1, replayed_fc, fc_output, follow_up_msg]
+    turn_2_events = await _collect_sse_events(
+        async_client,
+        "/backend-api/codex/responses",
+        json_body={"model": "gpt-5.4", "instructions": "hi", "input": turn_2_input, "stream": True},
+        headers=headers,
+    )
+    assert turn_2_events[-1]["response"]["id"] == "resp_tool_chain_2"
+    turn_2_payload = json.loads(fake_upstream.sent_text[1])
+    assert turn_2_payload["previous_response_id"] == "resp_tool_chain_1"
+    assert turn_2_payload["input"] == [fc_output, follow_up_msg]
+    assert captured_fresh_texts[1] is not None
+    assert json.loads(captured_fresh_texts[1])["input"] == turn_2_input
+
+    replayed_msg_t2 = {
+        "id": "msg_t2",
+        "type": "message",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": "Listed directory."}],
+    }
+    user_turn_3 = {"role": "user", "content": [{"type": "input_text", "text": "summarize"}]}
+    turn_3_input = [*turn_2_input, replayed_msg_t2, user_turn_3]
+    turn_3_events = await _collect_sse_events(
+        async_client,
+        "/backend-api/codex/responses",
+        json_body={"model": "gpt-5.4", "instructions": "hi", "input": turn_3_input, "stream": True},
+        headers=headers,
+    )
+    assert turn_3_events[-1]["response"]["id"] == "resp_tool_chain_3"
+    turn_3_payload = json.loads(fake_upstream.sent_text[2])
+    assert turn_3_payload["previous_response_id"] == "resp_tool_chain_2"
+    assert turn_3_payload["input"] == [user_turn_3]
+
+
+@pytest.mark.asyncio
+async def test_v1_responses_http_bridge_session_anchor_non_tool_and_negative_controls(
+    async_client,
+    monkeypatch,
+):
+    _install_bridge_settings(monkeypatch, enabled=True)
+    account_id = await _import_account(
+        async_client,
+        "acc_http_bridge_session_msg_trim",
+        "http-bridge-session-msg-trim@example.com",
+    )
+    account = await _get_account(account_id)
+
+    class _ReasoningMessageUpstream(_FakeBridgeUpstreamWebSocket):
+        async def send_text(self, text: str) -> None:
+            self.sent_text.append(text)
+            turn = len(self.sent_text)
+            response_id = f"resp_non_tool_{turn}"
+            items = [
+                {"id": f"rs_nt_{turn}", "type": "reasoning", "summary": []},
+                {
+                    "id": f"msg_nt_{turn}",
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": f"reply {turn}"}],
+                },
+            ]
+            await self._messages.put(
+                _FakeUpstreamMessage(
+                    "text",
+                    text=json.dumps(
+                        {
+                            "type": "response.created",
+                            "response": {"id": response_id, "object": "response", "status": "in_progress"},
+                        },
+                        separators=(",", ":"),
+                    ),
+                )
+            )
+            for idx, item in enumerate(items):
+                await self._messages.put(
+                    _FakeUpstreamMessage(
+                        "text",
+                        text=json.dumps(
+                            {
+                                "type": "response.output_item.done",
+                                "response_id": response_id,
+                                "output_index": idx,
+                                "item": item,
+                            },
+                            separators=(",", ":"),
+                        ),
+                    )
+                )
+            await self._messages.put(
+                _FakeUpstreamMessage(
+                    "text",
+                    text=json.dumps(
+                        {
+                            "type": "response.completed",
+                            "response": {
+                                "id": response_id,
+                                "object": "response",
+                                "status": "completed",
+                                "output": items,
+                                "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+                            },
+                        },
+                        separators=(",", ":"),
+                    ),
+                )
+            )
+
+    fake_upstream = _ReasoningMessageUpstream()
+
+    async def fake_select_account_with_budget(self, deadline, **kwargs):
+        del self, deadline, kwargs
+        return AccountSelection(account=account, error_message=None, error_code=None)
+
+    async def fake_ensure_fresh_with_budget(self, target, *, force=False, timeout_seconds):
+        del self, force, timeout_seconds
+        return target
+
+    async def fake_connect_responses_websocket(
+        headers, access_token, account_id_header, *, base_url=None, session=None
+    ):
+        del headers, access_token, account_id_header, base_url, session
+        return fake_upstream
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_select_account_with_budget", fake_select_account_with_budget)
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fake_ensure_fresh_with_budget)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", fake_connect_responses_websocket)
+
+    headers = {"x-codex-session-id": "http-bridge-non-tool-trim-1"}
+    user_1 = {"role": "user", "content": [{"type": "input_text", "text": "hello"}]}
+    await _collect_sse_events(
+        async_client,
+        "/backend-api/codex/responses",
+        json_body={"model": "gpt-5.4", "instructions": "hi", "input": [user_1], "stream": True},
+        headers=headers,
+    )
+
+    replayed_rs_1 = {"id": "rs_nt_1", "type": "reasoning", "summary": []}
+    replayed_msg_1 = {
+        "id": "msg_nt_1",
+        "type": "message",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": "reply 1"}],
+    }
+    user_2 = {"role": "user", "content": [{"type": "input_text", "text": "follow up"}]}
+    turn_2_input = [user_1, replayed_rs_1, replayed_msg_1, user_2]
+    await _collect_sse_events(
+        async_client,
+        "/backend-api/codex/responses",
+        json_body={"model": "gpt-5.4", "instructions": "hi", "input": turn_2_input, "stream": True},
+        headers=headers,
+    )
+    turn_2_payload = json.loads(fake_upstream.sent_text[1])
+    assert turn_2_payload["previous_response_id"] == "resp_non_tool_1"
+    assert turn_2_payload["input"] == [user_2]
+
+    # Negative control 1: unmatched synthetic assistant message is preserved.
+    replayed_msg_2 = {
+        "id": "msg_nt_2",
+        "type": "message",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": "reply 2"}],
+    }
+    synthetic_msg = {
+        "type": "message",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": "local synthetic context"}],
+    }
+    user_3 = {"role": "user", "content": [{"type": "input_text", "text": "final"}]}
+    turn_3_input = [*turn_2_input, replayed_msg_2, synthetic_msg, user_3]
+    await _collect_sse_events(
+        async_client,
+        "/backend-api/codex/responses",
+        json_body={"model": "gpt-5.4", "instructions": "hi", "input": turn_3_input, "stream": True},
+        headers=headers,
+    )
+    turn_3_payload = json.loads(fake_upstream.sent_text[2])
+    assert turn_3_payload["previous_response_id"] == "resp_non_tool_2"
+    assert turn_3_payload["input"] == [synthetic_msg, user_3]
+
+    # Negative control 2: trailing [completed_output, new_id_bearing_call, call_output, user]
+    # trims ONLY completed_output and preserves new_id_bearing_call (the legacy heuristic
+    # trimmer must NOT run after completed-output prefix matching).
+    replayed_msg_3 = {
+        "id": "msg_nt_3",
+        "type": "message",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": "reply 3"}],
+    }
+    new_id_call = {
+        "id": "fc_client_new_1",
+        "type": "function_call",
+        "call_id": "call_client_new_1",
+        "name": "exec_command",
+        "arguments": '{"cmd":"pwd"}',
+    }
+    new_call_output = {"type": "function_call_output", "call_id": "call_client_new_1", "output": "/workspace"}
+    user_4 = {"role": "user", "content": [{"type": "input_text", "text": "after new call"}]}
+    turn_4_input = [*turn_3_input, replayed_msg_3, new_id_call, new_call_output, user_4]
+    await _collect_sse_events(
+        async_client,
+        "/backend-api/codex/responses",
+        json_body={"model": "gpt-5.4", "instructions": "hi", "input": turn_4_input, "stream": True},
+        headers=headers,
+    )
+    turn_4_payload = json.loads(fake_upstream.sent_text[3])
+    assert turn_4_payload["previous_response_id"] == "resp_non_tool_3"
+    assert turn_4_payload["input"] == [new_id_call, new_call_output, user_4]
+
+    # Negative control 3: empty-result guard does not trim to [].
+    replayed_msg_4 = {
+        "id": "msg_nt_4",
+        "type": "message",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": "reply 4"}],
+    }
+    await _collect_sse_events(
+        async_client,
+        "/backend-api/codex/responses",
+        json_body={"model": "gpt-5.4", "instructions": "hi", "input": [*turn_4_input, replayed_msg_4], "stream": True},
+        headers=headers,
+    )
+    turn_5_payload = json.loads(fake_upstream.sent_text[4])
+    assert turn_5_payload["previous_response_id"] == "resp_non_tool_4"
+    assert turn_5_payload["input"] == [replayed_msg_4]
+
+
+@pytest.mark.asyncio
+async def test_v1_responses_http_bridge_durable_reattach_preserves_unproven_suffix_and_trims_interrupted_tool(
+    async_client,
+    app_instance,
+    monkeypatch,
+):
+    _install_bridge_settings(monkeypatch, enabled=True)
+    account_id = await _import_account(
+        async_client,
+        "acc_http_bridge_durable_fallback_trim",
+        "http-bridge-durable-fallback-trim@example.com",
+    )
+    account = await _get_account(account_id)
+
+    class _CustomToolUpstream(_FakeBridgeUpstreamWebSocket):
+        async def send_text(self, text: str) -> None:
+            self.sent_text.append(text)
+            turn = len(self.sent_text)
+            response_id = f"resp_durable_trim_{turn}"
+            items = (
+                [
+                    {
+                        "id": "ctc_dur_1",
+                        "type": "custom_tool_call",
+                        "call_id": "call_dur_1",
+                        "name": "shell",
+                        "input": "pwd",
+                        "status": "completed",
+                    }
+                ]
+                if turn == 1
+                else [
+                    {
+                        "id": "fc_dur_2",
+                        "type": "function_call",
+                        "call_id": "call_dur_2",
+                        "name": "lookup",
+                        "arguments": "{}",
+                    }
+                ]
+            )
+            await self._messages.put(
+                _FakeUpstreamMessage(
+                    "text",
+                    text=json.dumps(
+                        {
+                            "type": "response.created",
+                            "response": {"id": response_id, "object": "response", "status": "in_progress"},
+                        },
+                        separators=(",", ":"),
+                    ),
+                )
+            )
+            for idx, item in enumerate(items):
+                await self._messages.put(
+                    _FakeUpstreamMessage(
+                        "text",
+                        text=json.dumps(
+                            {
+                                "type": "response.output_item.done",
+                                "response_id": response_id,
+                                "output_index": idx,
+                                "item": item,
+                            },
+                            separators=(",", ":"),
+                        ),
+                    )
+                )
+            await self._messages.put(
+                _FakeUpstreamMessage(
+                    "text",
+                    text=json.dumps(
+                        {
+                            "type": "response.completed",
+                            "response": {
+                                "id": response_id,
+                                "object": "response",
+                                "status": "completed",
+                                "output": items,
+                                "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+                            },
+                        },
+                        separators=(",", ":"),
+                    ),
+                )
+            )
+
+    fake_upstream = _CustomToolUpstream()
+
+    async def fake_select_account_with_budget(self, deadline, **kwargs):
+        del self, deadline, kwargs
+        return AccountSelection(account=account, error_message=None, error_code=None)
+
+    async def fake_ensure_fresh_with_budget(self, target, *, force=False, timeout_seconds):
+        del self, force, timeout_seconds
+        return target
+
+    async def fake_connect_responses_websocket(
+        headers, access_token, account_id_header, *, base_url=None, session=None
+    ):
+        del headers, access_token, account_id_header, base_url, session
+        return fake_upstream
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_select_account_with_budget", fake_select_account_with_budget)
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fake_ensure_fresh_with_budget)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", fake_connect_responses_websocket)
+
+    headers = {"x-codex-session-id": "http-bridge-durable-fallback-trim-1"}
+    user_1 = {"role": "user", "content": [{"type": "input_text", "text": "run pwd"}]}
+    await _collect_sse_events(
+        async_client,
+        "/backend-api/codex/responses",
+        json_body={"model": "gpt-5.4", "instructions": "hi", "input": [user_1], "stream": True},
+        headers=headers,
+    )
+
+    # Evict the in-memory session while preserving durable state so Turn 2 reattaches
+    # with session.last_completed_output_items == () and fails closed by preserving
+    # unproven suffix items rather than running heuristic id-based trimming.
+    service = get_proxy_service_for_app(app_instance)
+    assert await service.drain_persistence_tasks(timeout_seconds=_TEST_SYNC_TIMEOUT_SECONDS)
+    async with service._http_bridge_lock:
+        live_sessions = list(service._http_bridge_sessions.values())
+        service._http_bridge_sessions.clear()
+        service._http_bridge_turn_state_index.clear()
+        service._http_bridge_previous_response_index.clear()
+    for live_session in live_sessions:
+        await service._close_http_bridge_session(live_session, release_durable_session=False)
+
+    replayed_ctc = {
+        "id": "ctc_dur_1",
+        "type": "custom_tool_call",
+        "call_id": "call_dur_1",
+        "name": "shell",
+        "input": "pwd",
+        "status": "completed",
+    }
+    ctc_output = {"type": "custom_tool_call_output", "call_id": "call_dur_1", "output": "/workspace"}
+    user_2 = {"role": "user", "content": [{"type": "input_text", "text": "next"}]}
+    turn_2_input = [user_1, replayed_ctc, ctc_output, user_2]
+    await _collect_sse_events(
+        async_client,
+        "/backend-api/codex/responses",
+        json_body={"model": "gpt-5.4", "instructions": "hi", "input": turn_2_input, "stream": True},
+        headers=headers,
+    )
+    turn_2_payload = json.loads(fake_upstream.sent_text[1])
+    assert turn_2_payload["previous_response_id"] == "resp_durable_trim_1"
+    assert turn_2_payload["input"] == [replayed_ctc, ctc_output, user_2]
+
+    # Turn 3 interrupts Turn 2's function_call: replayed function_call must be trimmed
+    # before the synthetic interrupted function_call_output is injected.
+    replayed_fc_2 = {
+        "id": "fc_dur_2",
+        "type": "function_call",
+        "call_id": "call_dur_2",
+        "name": "lookup",
+        "arguments": "{}",
+    }
+    turn_aborted = {
+        "role": "user",
+        "content": [{"type": "input_text", "text": "<turn_aborted>\nInterrupted.\n</turn_aborted>"}],
+    }
+    await _collect_sse_events(
+        async_client,
+        "/backend-api/codex/responses",
+        json_body={
+            "model": "gpt-5.4",
+            "instructions": "hi",
+            "input": [*turn_2_input, replayed_fc_2, turn_aborted],
+            "stream": True,
+        },
+        headers=headers,
+    )
+    turn_3_payload = json.loads(fake_upstream.sent_text[2])
+    assert turn_3_payload["previous_response_id"] == "resp_durable_trim_2"
+    assert [item.get("type") for item in turn_3_payload["input"]] == ["function_call_output", None]
+    assert turn_3_payload["input"][0]["call_id"] == "call_dur_2"
+    assert turn_3_payload["input"][1] == turn_aborted
 
 
 @pytest.mark.asyncio
@@ -8397,6 +9699,64 @@ async def test_v1_responses_http_bridge_refresh_failure_returns_proxy_error(asyn
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/v1/responses", "/backend-api/codex/responses"])
+@pytest.mark.parametrize("full_resend", [True, False])
+@pytest.mark.parametrize("permanent", [True, False], ids=["permanent", "transient"])
+async def test_bridge_owner_rejection_preserves_401_after_refresh_failure(
+    async_client, app_instance, monkeypatch, path, full_resend, permanent
+):
+    _install_bridge_settings(monkeypatch, enabled=True)
+    owner = await _import_account(async_client, "acc_refresh_owner", "refresh-owner@example.com")
+    upstream = _ClosingBridgeUpstreamWebSocket("resp_owner")
+    attempts: list[str] = []
+    code = "refresh_token_expired" if permanent else "invalid_response"
+
+    async def refresh(self, account, *, force=False, **kwargs):
+        assert account.id == owner
+        if force:
+            attempts.append(account.id)
+            raise proxy_module.RefreshError(code, "private refresh detail", permanent)
+        return account
+
+    async def connect(headers, access_token, account_id_header, **kwargs):
+        if upstream.sent_text:
+            raise ProxyResponseError(
+                401, openai_error("invalid_api_key", "Rejected", error_type="authentication_error")
+            )
+        return upstream
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", refresh)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", connect)
+    first = [{"role": "user", "content": [{"type": "input_text", "text": "first"}]}]
+    body = {"model": "gpt-5.1", "instructions": "Reply OK.", "stream": True, "prompt_cache_key": "refresh-owner"}
+    events = await _collect_sse_events(async_client, path, json_body={**body, "input": first})
+    prior = events[-1]["response"]
+    await _import_account(async_client, "acc_refresh_other", "refresh-other@example.com")
+    balancer = get_proxy_service_for_app(app_instance)._load_balancer
+    release = AsyncMock(wraps=balancer.release_account_lease)
+    mark = AsyncMock(wraps=balancer.mark_permanent_failure)
+    monkeypatch.setattr(balancer, "release_account_lease", release)
+    monkeypatch.setattr(balancer, "mark_permanent_failure", mark)
+    items = [*first, prior["output"][0]] if full_resend else []
+    items.append({"role": "user", "content": [{"type": "input_text", "text": "next"}]})
+    response = await async_client.post(path, json={**body, "input": items, "previous_response_id": prior["id"]})
+
+    assert attempts == [owner]
+    assert [call.args[0].account_id for call in release.await_args_list if call.args[0] is not None] == [owner]
+    if permanent:
+        mark.assert_awaited_once()
+        assert mark.await_args is not None
+        assert mark.await_args.args[0].id == owner
+        assert mark.await_args.args[1] == code
+    else:
+        mark.assert_not_awaited()
+    assert response.status_code == 401
+    assert response.json()["error"]["code"] == "invalid_api_key"
+    assert "private refresh detail" not in response.text
+    assert "x-codex-turn-state" not in response.headers
+
+
+@pytest.mark.asyncio
 async def test_v1_responses_http_bridge_transient_refresh_failure_returns_upstream_error(async_client, monkeypatch):
     _install_bridge_settings(monkeypatch, enabled=True)
     account_id = await _import_account(
@@ -9358,10 +10718,18 @@ async def test_v1_responses_http_bridge_resumes_a_thread_whose_owner_was_retired
     assert first.status_code == 200
 
     service = get_proxy_service_for_app(app_instance)
-    # Drop the in-process session so the resume has to go through the durable
-    # row, which is where the weld lives.
+    # Close the in-process session without releasing the durable owner so the
+    # resume has to go through the durable row and no background reader or
+    # cleanup write can refresh last_seen_at after we age it below.
     async with service._http_bridge_lock:
+        live_sessions = list(service._http_bridge_sessions.values())
         service._http_bridge_sessions.clear()
+        service._http_bridge_turn_state_index.clear()
+        service._http_bridge_previous_response_index.clear()
+    for live_session in live_sessions:
+        await service._close_http_bridge_session(live_session, release_durable_session=False)
+    await service._drain_http_bridge_background_cleanup_tasks(reason="test_retired_owner_drop")
+    assert await service.drain_persistence_tasks(timeout_seconds=_TEST_SYNC_TIMEOUT_SECONDS)
 
     # The durable row is persisted off the request path, so wait for it rather
     # than assuming it landed before the response returned.
@@ -10940,7 +12308,7 @@ async def test_http_bridge_preserves_agent_message_full_resend(
         next_payload = json.loads(replacement_upstream.sent_text[1])
         if "previous_response_id" in next_payload:
             assert next_payload["previous_response_id"] == events[-1]["response"]["id"]
-            assert next_payload["input"] == next_input[-2:]
+            assert next_payload["input"] == [next_input[-1]]
         else:
             assert next_payload["input"] == next_input
 
@@ -11902,13 +13270,13 @@ async def test_http_bridge_owner_forward_failure_preserves_client_history_checkp
     assert second_followup.json()["id"] == "resp_fwd_checkpoint_2"
     anchored_delta = json.loads(upstream.sent_text[1])
     assert anchored_delta["previous_response_id"] == takeover_response_id
-    assert anchored_delta["input"] == full_resend_2[len(full_resend_1) :]
+    assert anchored_delta["input"] == full_resend_2[len(full_resend_1) + 1 :]
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("with_late_developer", [True, False])
+@pytest.mark.parametrize("with_late_system", [True, False])
 async def test_internal_bridge_forward_preserves_hoisted_positions_for_owner_replay_proof(
-    async_client, app_instance, monkeypatch, with_late_developer
+    async_client, app_instance, monkeypatch, with_late_system
 ):
     from app.core.config.settings import get_settings
     from app.modules.proxy.http_bridge_forwarding import HTTPBridgeForwardContext, build_owner_forward_headers
@@ -11930,7 +13298,7 @@ async def test_internal_bridge_forward_preserves_hoisted_positions_for_owner_rep
     monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", ensure_fresh)
     monkeypatch.setattr(proxy_module, "connect_responses_websocket", connect)
 
-    session_id = f"fwd-hoist-session-{with_late_developer}"
+    session_id = f"fwd-hoist-session-{with_late_system}"
     history = [{"role": "user", "content": [{"type": "input_text", "text": "Inspect the workspace"}]}]
     first = await _collect_sse_events(
         async_client,
@@ -11954,8 +13322,8 @@ async def test_internal_bridge_forward_preserves_hoisted_positions_for_owner_rep
         {"type": "custom_tool_call_output", "call_id": call["call_id"], "output": "/workspace"},
         {"role": "user", "content": [{"type": "input_text", "text": "Continue the goal."}]},
     ]
-    if with_late_developer:
-        full_resend.append({"role": "developer", "content": "Follow the late instruction"})
+    if with_late_system:
+        full_resend.append({"role": "system", "content": "Follow the late instruction"})
 
     origin_payload = proxy_module.ResponsesRequest.model_validate(
         {
@@ -11965,7 +13333,7 @@ async def test_internal_bridge_forward_preserves_hoisted_positions_for_owner_rep
             "stream": True,
         }
     )
-    if with_late_developer:
+    if with_late_system:
         assert origin_payload._codex_lb_hoisted_instruction_positions == (4,)
     else:
         assert origin_payload._codex_lb_hoisted_instruction_positions == ()
@@ -11993,7 +13361,7 @@ async def test_internal_bridge_forward_preserves_hoisted_positions_for_owner_rep
         json=forward_body,
         headers=forward_headers,
     )
-    if with_late_developer:
+    if with_late_system:
         assert forwarded_response.status_code in (502, 503), forwarded_response.text
         assert connected == [owner.chatgpt_account_id]
         assert not replacement_upstream.sent_text
@@ -16038,6 +17406,236 @@ async def test_v1_responses_http_bridge_retries_stale_account_model_route_on_ano
     second_payload.get("client_metadata", {}).pop("x-codex-installation-id", None)
     assert first_payload == second_payload
     handle_stream_error.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_v1_responses_http_bridge_preserves_exhausted_model_not_found_error(async_client, monkeypatch):
+    _install_bridge_settings(monkeypatch, enabled=True)
+    account_id = await _import_account(
+        async_client,
+        "acc_http_bridge_model_not_found_only",
+        "http-bridge-model-not-found-only@example.com",
+    )
+    account = await _get_account(account_id)
+    upstream = _ModelNotFoundOnlyUpstreamWebSocket()
+    connect_calls: list[str | None] = []
+    selection_exclusions: list[set[str]] = []
+
+    async def fake_select_account_with_budget(self, deadline, **kwargs):
+        del self, deadline
+        excluded = set(cast(set[str], kwargs.get("exclude_account_ids") or set()))
+        selection_exclusions.append(excluded)
+        if account.id in excluded:
+            return AccountSelection(account=None, error_message="No eligible accounts", error_code="no_accounts")
+        return AccountSelection(account=account, error_message=None, error_code=None)
+
+    async def fake_ensure_fresh_with_budget(self, target, *, force=False, timeout_seconds):
+        del self, force, timeout_seconds
+        return target
+
+    async def fake_connect_responses_websocket(
+        headers,
+        access_token,
+        account_id_header,
+        *,
+        base_url=None,
+        session=None,
+    ):
+        del headers, access_token, base_url, session
+        connect_calls.append(account_id_header)
+        return upstream
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_select_account_with_budget", fake_select_account_with_budget)
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fake_ensure_fresh_with_budget)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", fake_connect_responses_websocket)
+
+    response = await async_client.post(
+        "/v1/responses",
+        json={"model": "gpt-5.5", "input": "hello", "stream": True},
+    )
+    assert response.status_code == 404
+    assert response.json() == {
+        "error": {
+            "code": "model_not_found",
+            "message": "The model `gpt-5.5` does not exist or you do not have access to it.",
+            "param": "model",
+            "type": "invalid_request_error",
+        }
+    }
+    assert len(connect_calls) == 1
+    assert len(selection_exclusions) >= 2
+    assert selection_exclusions[0] == set()
+    assert account.id in selection_exclusions[1]
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        "The model `gpt-5.5` does not exist or you do not have access to it.",
+        "The selected model is at capacity.",
+    ],
+)
+@pytest.mark.asyncio
+async def test_v1_responses_http_bridge_owner_bound_model_not_found_is_not_replayed(async_client, monkeypatch, message):
+    _install_bridge_settings(monkeypatch, enabled=True)
+    account_id = await _import_account(async_client, "acc_bridge_model_owner", "bridge-model-owner@example.com")
+    account = await _get_account(account_id)
+    upstream = _ModelNotFoundOnlyUpstreamWebSocket()
+    upstream.message = message
+    connect_calls: list[str | None] = []
+    selection_exclusions: list[set[str]] = []
+    terminal_slots: list[tuple[int, int]] = []
+    detach_request = proxy_module.ProxyService._detach_http_bridge_request
+
+    async def observe_terminal_slots(self, session, *, request_state):
+        async with session.pending_lock:
+            terminal_slots.append((len(session.pending_requests), session.queued_request_count))
+        return await detach_request(self, session, request_state=request_state)
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_detach_http_bridge_request", observe_terminal_slots)
+
+    async def fake_select_account_with_budget(self, deadline, **kwargs):
+        del self, deadline
+        selection_exclusions.append(set(kwargs.get("exclude_account_ids") or set()))
+        return AccountSelection(account=account, error_message=None, error_code=None)
+
+    async def fake_ensure_fresh_with_budget(self, target, *, force=False, timeout_seconds):
+        del self, force, timeout_seconds
+        return target
+
+    async def fake_connect_responses_websocket(
+        headers,
+        access_token,
+        account_id_header,
+        *,
+        base_url=None,
+        session=None,
+    ):
+        del headers, access_token, base_url, session
+        connect_calls.append(account_id_header)
+        return upstream
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_select_account_with_budget", fake_select_account_with_budget)
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fake_ensure_fresh_with_budget)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", fake_connect_responses_websocket)
+    response = await async_client.post(
+        "/v1/responses",
+        json={
+            "model": "gpt-5.5",
+            "input": [{"type": "reasoning", "id": "rs_owner", "encrypted_content": "owner-bound"}],
+            "stream": True,
+        },
+    )
+    assert response.status_code == 404
+    assert response.json()["error"] == {
+        "code": "model_not_found",
+        "message": message,
+        "param": "model",
+        "type": "invalid_request_error",
+    }
+    assert len(selection_exclusions) == 1
+    assert len(connect_calls) == 1
+    assert len(upstream.sent_text) == 1
+    assert terminal_slots == [(0, 0)]
+
+
+@pytest.mark.asyncio
+async def test_v1_responses_http_bridge_preserves_client_previous_response_model_not_found_with_capacity_message(
+    async_client,
+    monkeypatch,
+):
+    _install_bridge_settings(monkeypatch, enabled=True)
+    account_id = await _import_account(
+        async_client,
+        "acc_bridge_client_anchor_model_not_found",
+        "client-anchor-model-not-found@example.com",
+    )
+    account = await _get_account(account_id)
+
+    class _ModelNotFoundAfterFirstResponseUpstreamWebSocket(_FakeBridgeUpstreamWebSocket):
+        async def send_text(self, text: str) -> None:
+            if not self.sent_text:
+                await super().send_text(text)
+                return
+
+            self.sent_text.append(text)
+            await self._messages.put(
+                _FakeUpstreamMessage(
+                    "text",
+                    text=json.dumps(
+                        {
+                            "type": "error",
+                            "status": 404,
+                            "error": {
+                                "type": "invalid_request_error",
+                                "code": "model_not_found",
+                                "message": "The selected model is at capacity.",
+                                "param": "model",
+                            },
+                        },
+                        separators=(",", ":"),
+                    ),
+                )
+            )
+
+    upstream = _ModelNotFoundAfterFirstResponseUpstreamWebSocket()
+    connect_calls: list[tuple[str, str | None]] = []
+
+    async def fake_select_account_with_budget(self, deadline, **kwargs):
+        del self, deadline, kwargs
+        return AccountSelection(account=account, error_message=None, error_code=None)
+
+    async def fake_ensure_fresh_with_budget(self, target, *, force=False, timeout_seconds):
+        del self, force, timeout_seconds
+        return target
+
+    async def fake_connect_responses_websocket(
+        headers,
+        access_token,
+        account_id_header,
+        *,
+        base_url=None,
+        session=None,
+    ):
+        del headers, access_token, base_url, session
+        connect_calls.append((account_id, account_id_header))
+        return upstream
+
+    async def fail_legacy_stream(*args, **kwargs):
+        raise AssertionError("legacy core_stream_responses path must not be used when HTTP bridge is enabled")
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_select_account_with_budget", fake_select_account_with_budget)
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fake_ensure_fresh_with_budget)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", fake_connect_responses_websocket)
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fail_legacy_stream)
+
+    first = await async_client.post(
+        "/v1/responses",
+        json={"model": "gpt-5.5", "input": "hello"},
+    )
+    assert first.status_code == 200
+    first_response_id = first.json()["id"]
+
+    second = await async_client.post(
+        "/v1/responses",
+        json={
+            "model": "gpt-5.5",
+            "input": "follow up",
+            "previous_response_id": first_response_id,
+        },
+    )
+
+    assert second.status_code == 404
+    assert second.json()["error"] == {
+        "code": "model_not_found",
+        "message": "The selected model is at capacity.",
+        "param": "model",
+        "type": "invalid_request_error",
+    }
+    assert connect_calls == [(account_id, account.chatgpt_account_id)]
+    assert len(upstream.sent_text) == 2
+    second_upstream_payload = json.loads(upstream.sent_text[1])
+    assert second_upstream_payload["previous_response_id"] == first_response_id
 
 
 @pytest.mark.asyncio
@@ -22457,6 +24055,78 @@ async def test_v1_responses_http_bridge_retries_accepted_output_free_capacity_er
     assert len(retry_upstream.sent_text) == 1
 
 
+@pytest.mark.parametrize(
+    ("accepted", "failover_enabled"),
+    [(True, True), (False, True), (False, False)],
+    ids=["accepted-capacity-message", "precreated-enabled", "precreated-dashboard-disabled"],
+)
+@pytest.mark.asyncio
+async def test_v1_responses_http_bridge_model_not_found_replay_policy(
+    async_client, monkeypatch, accepted, failover_enabled
+):
+    dashboard_settings = _make_dashboard_settings()
+    dashboard_settings.deterministic_failover_enabled = failover_enabled
+    app_settings = _make_app_settings(enabled=True)
+    app_settings.deterministic_failover_enabled = not failover_enabled
+    _install_proxy_settings(
+        monkeypatch,
+        app_settings=app_settings,
+        dashboard_settings=dashboard_settings,
+    )
+    monkeypatch.setattr(http_bridge_upstream_events_module, "_ACCOUNT_SELECTION_RECOVERY_DEFAULT_SLEEP_SECONDS", 0.01)
+    first = await _get_account(await _import_account(async_client, "acc_bridge_missing_a", "bridge-missing-a@test.com"))
+    second = await _get_account(
+        await _import_account(async_client, "acc_bridge_missing_b", "bridge-missing-b@test.com")
+    )
+    message = "Selected model is at capacity. Please try a different model."
+    if accepted:
+        failing_upstream = _AcceptedOutputFreeCapacityErrorUpstreamWebSocket(
+            error_code="model_not_found", error_message=message
+        )
+    else:
+        failing_upstream = _ModelNotFoundOnlyUpstreamWebSocket()
+        failing_upstream.message = message
+    replacement = _FakeBridgeUpstreamWebSocket("resp_bridge_missing_replacement")
+    connects, exclusions = _install_two_account_bridge_failover(
+        monkeypatch, first_account=first, second_account=second, upstreams=[failing_upstream, replacement]
+    )
+    response = await async_client.post(
+        "/v1/responses",
+        json={"model": "gpt-5.5", "input": "hello", "stream": True, "prompt_cache_key": "bridge-missing-replay"},
+    )
+
+    assert len(failing_upstream.sent_text) == 1
+    if not accepted and failover_enabled:
+        assert response.status_code == 200
+        events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: {")]
+        assert _assert_single_response_lifecycle_completed(events) == "resp_bridge_missing_replacement_1"
+        assert connects == [first.chatgpt_account_id, second.chatgpt_account_id]
+        assert first.id in exclusions[-1]
+        assert len(replacement.sent_text) == 1
+        return
+
+    assert connects == [first.chatgpt_account_id]
+    assert exclusions == [frozenset()]
+    assert replacement.sent_text == []
+    if accepted:
+        assert response.status_code == 200
+        events = [json.loads(line[6:]) for line in response.text.splitlines() if line.startswith("data: {")]
+        assert [event["type"] for event in events] == ["response.created", "response.in_progress", "response.failed"]
+        assert events[-1]["response"]["error"] == {
+            "code": "model_not_found",
+            "message": message,
+            "type": "service_unavailable_error",
+        }
+    else:
+        assert response.status_code == 404
+        assert response.json()["error"] == {
+            "code": "model_not_found",
+            "message": message,
+            "param": "model",
+            "type": "invalid_request_error",
+        }
+
+
 class _PromotionUpstreamWebSocket(_FakeBridgeUpstreamWebSocket):
     async def send_text(self, text: str) -> None:
         await super().send_text(text)
@@ -22482,6 +24152,7 @@ class _PromotionUpstreamWebSocket(_FakeBridgeUpstreamWebSocket):
 @pytest_asyncio.fixture
 async def promotion_transport(async_client, app_instance, monkeypatch):
     """Real routes, bridge/session/accounting; only replace upstream I/O."""
+    monkeypatch.delenv("CODEX_LB_HTTP_RESPONSES_SESSION_BRIDGE_INLINE_IMAGES_ENABLED", raising=False)
     dashboard = _make_dashboard_settings()
     dashboard.http_downstream_transport_policy = "smart"
     _install_proxy_settings(monkeypatch, app_settings=_make_app_settings(enabled=True), dashboard_settings=dashboard)
@@ -23156,7 +24827,7 @@ async def test_http_bridge_shared_admission_refuses_acknowledged_operation(app_i
     session = SimpleNamespace(
         pending_lock=asyncio.Lock(),
         pending_requests=deque([request_state]),
-        liveness_settlement_owner=None,
+        send_settlement_claimed=None,
         last_upstream_close_code=None,
         key=SimpleNamespace(affinity_kind="session_header", affinity_key="k", strength="soft"),
         account=SimpleNamespace(id="acct"),
@@ -23614,6 +25285,411 @@ async def test_v1_responses_http_bridge_routes_backed_off_hard_continuity_owner(
     assert len(sibling_upstream.sent_text) == 1
     assert len(owner_turn2_upstream.sent_text) == 1
     assert json.loads(owner_turn2_upstream.sent_text[0])["previous_response_id"] == first_response_id
+
+
+def _completed_response_id_from_sse(response_text: str) -> str:
+    return next(
+        json.loads(line[6:])["response"]["id"]
+        for line in response_text.splitlines()
+        if line.startswith("data: ")
+        and line[6:] != "[DONE]"
+        and json.loads(line[6:]).get("type") == "response.completed"
+    )
+
+
+@pytest.mark.asyncio
+async def test_native_codex_mid_turn_steer_replaces_retiring_bridge_session_on_same_account(
+    async_client,
+    app_instance,
+    monkeypatch,
+) -> None:
+    """A mid-turn steer whose checked-out bridge retires pre-submit replaces it on the same account."""
+    _install_bridge_settings(monkeypatch, enabled=True)
+    owner_id = await _import_account(
+        async_client,
+        "acc_http_bridge_steer_retire",
+        "http-bridge-steer-retire@example.com",
+    )
+    owner = await _get_account(owner_id)
+    upstreams = [
+        _FakeBridgeUpstreamWebSocket("resp_steer_t1"),
+        _FakeBridgeUpstreamWebSocket("resp_steer_t2"),
+    ]
+    connect_accounts: list[str] = []
+
+    async def fake_select_account_with_budget(self, deadline, **kwargs):
+        del self, deadline
+        assert kwargs.get("preferred_account_id") in (None, owner.id)
+        assert owner.id not in (kwargs.get("exclude_account_ids") or set())
+        return AccountSelection(account=owner, error_message=None, error_code=None)
+
+    async def fake_ensure_fresh_with_budget(self, target, *, force=False, timeout_seconds):
+        del self, force, timeout_seconds
+        return target
+
+    async def fake_connect_responses_websocket(
+        headers,
+        access_token,
+        account_id_header,
+        *,
+        base_url=None,
+        session=None,
+    ):
+        del headers, access_token, base_url, session
+        connect_accounts.append(account_id_header)
+        return upstreams[len(connect_accounts) - 1]
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_select_account_with_budget", fake_select_account_with_budget)
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fake_ensure_fresh_with_budget)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", fake_connect_responses_websocket)
+
+    headers = {
+        "session_id": "mid-turn-steer-retire-session",
+        "user-agent": "codex_exec/0.153.4",
+    }
+    first_input = [{"role": "user", "content": [{"type": "input_text", "text": "turn 1"}]}]
+    async with _client_reporting_committed_stream_failures(app_instance) as client:
+        first = await client.post(
+            "/backend-api/codex/responses",
+            json={"model": "gpt-5.1", "instructions": "Return exactly OK.", "input": first_input},
+            headers=headers,
+        )
+        assert first.status_code == 200, first.text
+
+        service = get_proxy_service_for_app(app_instance)
+        original_submit = service._submit_http_bridge_request
+        retired_once = False
+
+        async def retire_on_first_steer_submit(session, **kwargs):
+            nonlocal retired_once
+            if not retired_once:
+                retired_once = True
+                session.upstream_control.reconnect_requested = True
+                session.upstream_control.retire_after_drain = True
+                session.closed = True
+            return await original_submit(session, **kwargs)
+
+        monkeypatch.setattr(service, "_submit_http_bridge_request", retire_on_first_steer_submit)
+        steer_input = [
+            *first_input,
+            {
+                "type": "message",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": "OK", "annotations": []}],
+            },
+            {"role": "user", "content": [{"type": "input_text", "text": "steer"}]},
+        ]
+        second = await client.post(
+            "/backend-api/codex/responses",
+            json={"model": "gpt-5.1", "instructions": "Return exactly OK.", "input": steer_input},
+            headers=headers,
+        )
+
+    assert second.status_code == 200, second.text
+    assert _completed_response_id_from_sse(second.text) == "resp_steer_t2_1"
+    assert connect_accounts == [owner.chatgpt_account_id, owner.chatgpt_account_id]
+
+
+@pytest.mark.asyncio
+async def test_native_codex_pre_submit_retiring_refusal_when_replacement_blocked_returns_502_json(
+    async_client,
+    app_instance,
+    monkeypatch,
+) -> None:
+    """When replacement also hits a pre-submit retiring refusal, return HTTP 502 JSON, never empty 200."""
+    _install_bridge_settings(monkeypatch, enabled=True)
+    owner_id = await _import_account(
+        async_client,
+        "acc_http_bridge_steer_blocked",
+        "http-bridge-steer-blocked@example.com",
+    )
+    owner = await _get_account(owner_id)
+    upstreams = [
+        _FakeBridgeUpstreamWebSocket("resp_steer_blocked_t1"),
+        _FakeBridgeUpstreamWebSocket("resp_steer_blocked_t2"),
+    ]
+    connect_calls = 0
+
+    async def fake_select_account_with_budget(self, deadline, **kwargs):
+        del self, deadline, kwargs
+        return AccountSelection(account=owner, error_message=None, error_code=None)
+
+    async def fake_ensure_fresh_with_budget(self, target, *, force=False, timeout_seconds):
+        del self, force, timeout_seconds
+        return target
+
+    async def fake_connect_responses_websocket(
+        headers,
+        access_token,
+        account_id_header,
+        *,
+        base_url=None,
+        session=None,
+    ):
+        del headers, access_token, account_id_header, base_url, session
+        nonlocal connect_calls
+        upstream = upstreams[min(connect_calls, len(upstreams) - 1)]
+        connect_calls += 1
+        return upstream
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_select_account_with_budget", fake_select_account_with_budget)
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fake_ensure_fresh_with_budget)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", fake_connect_responses_websocket)
+
+    headers = {
+        "session_id": "mid-turn-steer-blocked-session",
+        "user-agent": "codex_exec/0.153.4",
+    }
+    first_input = [{"role": "user", "content": [{"type": "input_text", "text": "turn 1"}]}]
+    service = get_proxy_service_for_app(app_instance)
+    original_submit = service._submit_http_bridge_request
+    submit_calls = 0
+
+    async def always_retire_on_steer(session, **kwargs):
+        nonlocal submit_calls
+        submit_calls += 1
+        session.upstream_control.reconnect_requested = True
+        session.upstream_control.retire_after_drain = True
+        session.closed = True
+        async with service._http_bridge_lock:
+            service._http_bridge_sessions.pop(session.key, None)
+        return await original_submit(session, **kwargs)
+
+    async with _client_reporting_committed_stream_failures(app_instance) as client:
+        first = await client.post(
+            "/backend-api/codex/responses",
+            json={"model": "gpt-5.1", "instructions": "Return exactly OK.", "input": first_input},
+            headers=headers,
+        )
+        assert first.status_code == 200, first.text
+
+        monkeypatch.setattr(service, "_submit_http_bridge_request", always_retire_on_steer)
+        second = await client.post(
+            "/backend-api/codex/responses",
+            json={"model": "gpt-5.1", "instructions": "Return exactly OK.", "input": [*first_input, "steer"]},
+            headers=headers,
+        )
+
+    assert second.status_code == 502, f"native client received {second.status_code} with body {second.text!r}"
+    assert second.json()["error"]["code"] == "upstream_unavailable"
+    assert submit_calls == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("poison_quarantined", [False, True])
+async def test_native_codex_proxy_injected_stale_anchor_recovers_with_same_owner_unanchored_replay(
+    async_client,
+    app_instance,
+    monkeypatch,
+    poison_quarantined: bool,
+) -> None:
+    """Unanchored full Codex history trimmed behind a proxy-injected anchor recovers unanchored on the same owner."""
+    _install_bridge_settings(monkeypatch, enabled=True)
+    owner_id = await _import_account(
+        async_client,
+        f"acc_proxy_anchor_replay_{poison_quarantined}",
+        f"proxy-anchor-replay-{poison_quarantined}@example.com",
+    )
+    owner = await _get_account(owner_id)
+    first_upstream = _FakeBridgeUpstreamWebSocket("resp_proxy_injected_dead")
+    rejecting_upstream = _DeniesAnchoredTurnUpstreamWebSocket("resp_proxy_anchor_unused")
+    replay_upstream = _FakeBridgeUpstreamWebSocket("resp_proxy_anchor_recovered")
+    upstreams = [first_upstream, replay_upstream]
+    connect_calls = 0
+
+    async def fake_select_account_with_budget(self, deadline, **kwargs):
+        del self, deadline, kwargs
+        return AccountSelection(account=owner, error_message=None, error_code=None)
+
+    async def fake_ensure_fresh_with_budget(self, target, *, force=False, timeout_seconds):
+        del self, force, timeout_seconds
+        return target
+
+    async def fake_connect_responses_websocket(
+        headers,
+        access_token,
+        account_id_header,
+        *,
+        base_url=None,
+        session=None,
+    ):
+        del headers, access_token, account_id_header, base_url, session
+        nonlocal connect_calls
+        upstream = upstreams[min(connect_calls, len(upstreams) - 1)]
+        connect_calls += 1
+        return upstream
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_select_account_with_budget", fake_select_account_with_budget)
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fake_ensure_fresh_with_budget)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", fake_connect_responses_websocket)
+
+    headers = {
+        "session_id": f"proxy-anchor-replay-session-{poison_quarantined}",
+        "user-agent": "codex_exec/0.153.4",
+    }
+    prefix_history = [
+        {"role": "user", "content": [{"type": "input_text", "text": "turn 1"}]},
+        {"role": "developer", "content": [{"type": "input_text", "text": "<permissions instructions>"}]},
+        {"type": "custom_tool_call", "call_id": "call_pref", "name": "shell", "input": "pwd"},
+        {"type": "custom_tool_call_output", "call_id": "call_pref", "output": "/workspace"},
+    ]
+    full_history = [
+        *prefix_history,
+        {
+            "type": "message",
+            "role": "assistant",
+            "phase": "commentary",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": "Running check.", "annotations": []}],
+        },
+        {"type": "custom_tool_call", "call_id": "call_cur", "name": "shell", "input": "ls"},
+        {"type": "custom_tool_call_output", "call_id": "call_cur", "output": "README.md"},
+        {"role": "user", "content": [{"type": "input_text", "text": "continue"}]},
+    ]
+    service = get_proxy_service_for_app(app_instance)
+
+    async with _client_reporting_committed_stream_failures(app_instance) as client:
+        first = await client.post(
+            "/backend-api/codex/responses",
+            json={"model": "gpt-5.1", "instructions": "Return exactly OK.", "input": prefix_history},
+            headers=headers,
+        )
+        assert first.status_code == 200, first.text
+        assert await service.drain_persistence_tasks(timeout_seconds=_TEST_SYNC_TIMEOUT_SECONDS)
+
+        async with service._http_bridge_lock:
+            live_session = next(iter(service._http_bridge_sessions.values()))
+        await _replace_http_bridge_upstream_reader(
+            service,
+            live_session,
+            cast(proxy_module.UpstreamWebSocket, rejecting_upstream),
+        )
+        if poison_quarantined:
+            http_bridge_quarantine_module._quarantine_http_bridge_session(
+                service,
+                live_session,
+                reason=http_bridge_quarantine_module._HTTP_BRIDGE_QUARANTINE_POISONED_ANCHOR_REASON,
+            )
+
+        second = await client.post(
+            "/backend-api/codex/responses",
+            json={"model": "gpt-5.1", "instructions": "Return exactly OK.", "input": full_history},
+            headers=headers,
+        )
+
+        assert second.status_code == 200, second.text
+        assert _completed_response_id_from_sse(second.text) == "resp_proxy_anchor_recovered_1"
+        replay_frame = json.loads(replay_upstream.sent_text[0])
+        assert "previous_response_id" not in replay_frame
+        assert len(replay_frame["input"]) == len(full_history)
+        assert replay_frame["input"][1] == full_history[1]
+        if not poison_quarantined:
+            trimmed_frame = json.loads(rejecting_upstream.sent_text[0])
+            assert trimmed_frame.get("previous_response_id") == "resp_proxy_injected_dead_1"
+            assert len(replay_frame["input"]) > len(trimmed_frame["input"])
+        assert replay_frame["input"][0] == full_history[0]
+        assert replay_frame["input"][-1] == full_history[-1]
+
+        third = await client.post(
+            "/backend-api/codex/responses",
+            json={
+                "model": "gpt-5.1",
+                "instructions": "Return exactly OK.",
+                "input": [*full_history, {"role": "user", "content": [{"type": "input_text", "text": "turn 3"}]}],
+            },
+            headers=headers,
+        )
+        assert third.status_code == 200, third.text
+        for frame_text in replay_upstream.sent_text:
+            assert json.loads(frame_text).get("previous_response_id") != "resp_proxy_injected_dead_1"
+
+
+@pytest.mark.asyncio
+async def test_native_codex_client_supplied_dead_anchor_on_poisoned_bridge_still_returns_404(
+    async_client,
+    app_instance,
+    monkeypatch,
+) -> None:
+    """Preserve #2423: client-supplied dead previous_response_id on a poisoned bridge returns 404."""
+    _install_bridge_settings(monkeypatch, enabled=True)
+    owner_id = await _import_account(
+        async_client,
+        "acc_client_dead_anchor_2423",
+        "client-dead-anchor-2423@example.com",
+    )
+    owner = await _get_account(owner_id)
+    first_upstream = _FakeBridgeUpstreamWebSocket("resp_client_anchor_alive")
+    rejecting_upstream = _DeniesAnchoredTurnUpstreamWebSocket("resp_client_anchor_unused")
+    upstreams = [first_upstream, rejecting_upstream]
+    connect_calls = 0
+
+    async def fake_select_account_with_budget(self, deadline, **kwargs):
+        del self, deadline, kwargs
+        return AccountSelection(account=owner, error_message=None, error_code=None)
+
+    async def fake_ensure_fresh_with_budget(self, target, *, force=False, timeout_seconds):
+        del self, force, timeout_seconds
+        return target
+
+    async def fake_connect_responses_websocket(
+        headers,
+        access_token,
+        account_id_header,
+        *,
+        base_url=None,
+        session=None,
+    ):
+        del headers, access_token, account_id_header, base_url, session
+        nonlocal connect_calls
+        upstream = upstreams[min(connect_calls, len(upstreams) - 1)]
+        connect_calls += 1
+        return upstream
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_select_account_with_budget", fake_select_account_with_budget)
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fake_ensure_fresh_with_budget)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", fake_connect_responses_websocket)
+
+    headers = {
+        "session_id": "client-dead-anchor-2423-session",
+        "user-agent": "codex_exec/0.153.4",
+    }
+    service = get_proxy_service_for_app(app_instance)
+    async with _client_reporting_committed_stream_failures(app_instance) as client:
+        first = await client.post(
+            "/backend-api/codex/responses",
+            json={"model": "gpt-5.1", "instructions": "Return exactly OK.", "input": "turn 1"},
+            headers=headers,
+        )
+        assert first.status_code == 200, first.text
+        first_id = _completed_response_id_from_sse(first.text)
+
+        async with service._http_bridge_lock:
+            live_session = next(iter(service._http_bridge_sessions.values()))
+        await _replace_http_bridge_upstream_reader(
+            service,
+            live_session,
+            cast(proxy_module.UpstreamWebSocket, rejecting_upstream),
+        )
+        http_bridge_quarantine_module._quarantine_http_bridge_session(
+            service,
+            live_session,
+            reason=http_bridge_quarantine_module._HTTP_BRIDGE_QUARANTINE_POISONED_ANCHOR_REASON,
+        )
+
+        second = await client.post(
+            "/backend-api/codex/responses",
+            json={
+                "model": "gpt-5.1",
+                "instructions": "Return exactly OK.",
+                "previous_response_id": first_id,
+                "input": "delta follow-up",
+            },
+            headers=headers,
+        )
+
+    assert second.status_code == 404, second.text
+    assert second.json()["error"]["code"] == "bridge_previous_response_not_found"
 
 
 @pytest.mark.asyncio

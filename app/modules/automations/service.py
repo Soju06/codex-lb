@@ -2261,7 +2261,7 @@ def _normalize_reasoning_effort(value: str | None, *, model_slug: str) -> str | 
     normalized = value.strip().lower()
     if not normalized:
         return None
-    allowed = {"minimal", "low", "medium", "high", "xhigh", "max", "ultra"}
+    allowed = {"minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"}
     if normalized not in allowed:
         raise AutomationValidationError(
             f"Unsupported reasoning effort: {value}",

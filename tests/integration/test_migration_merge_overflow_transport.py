@@ -222,8 +222,13 @@ def test_populated_parent_upgrade_and_direct_downgrades_preserve_both_branches(
     # schema empty, so seed it in every starting state and the direct-downgrade
     # cases all run with retained settings and non-empty pins.
     command.downgrade(_build_alembic_config(database.url), _MERGE)
-    # The bundle lineage remains applied alongside the transport merge.
-    assert _revisions(database.engine) == tuple(sorted((_MERGE, _BUNDLE_MERGE)))
+    at_merge_revisions = _revisions(database.engine)
+    assert _MERGE in at_merge_revisions
+    # Later merge revisions can join independent branches. Downgrading this
+    # branch must preserve those unrelated heads and their schema, while
+    # returning to either parent unwinds the no-op bundle join onto _BUNDLE_PARENT.
+    other_heads = set(at_merge_revisions) - {_MERGE}
+    expected_other = (other_heads - {_BUNDLE_MERGE}) | {_BUNDLE_PARENT}
     with database.engine.begin() as connection:
         _seed_overflow(connection)
     at_merge = _state(database.engine)
@@ -233,15 +238,15 @@ def test_populated_parent_upgrade_and_direct_downgrades_preserve_both_branches(
 
     for parent in _PARENTS:
         command.downgrade(_build_alembic_config(database.url), parent)
-        # Returning to either parent unwinds the no-op bundle join on the
-        # first pass. The independent email-index lineage remains applied.
-        expected_heads = (*_PARENTS, _BUNDLE_PARENT)
-        assert _revisions(database.engine) == tuple(sorted(expected_heads))
+        # A direct downgrade to either immediate parent executes only the
+        # no-op merge downgrade. Alembic records both unmerged parent heads;
+        # it does not execute either parent's schema-removing downgrade.
+        assert set(_revisions(database.engine)) == set(_PARENTS) | expected_other
         assert _state(database.engine) == at_merge
         assert check_schema_drift(database.url) == merge_drift
 
         command.upgrade(_build_alembic_config(database.url), _MERGE)
-        assert _revisions(database.engine) == tuple(sorted((_MERGE, _BUNDLE_PARENT)))
+        assert set(_revisions(database.engine)) == {_MERGE} | expected_other
         assert _state(database.engine) == at_merge
         assert check_schema_drift(database.url) == merge_drift
 

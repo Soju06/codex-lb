@@ -48,3 +48,17 @@ normal request path.
 - **GIVEN** a client conversation header longer than 96 characters
 - **WHEN** it is stored on MySQL/MariaDB
 - **THEN** the write succeeds because the column has documented headroom
+
+#### Scenario: Configured model name at the accepted limit
+
+- **GIVEN** a configured model name of up to 255 Unicode characters
+- **WHEN** a limited request is admitted, settled and folded into report history
+- **THEN** MySQL/MariaDB preserve the exact name without truncating another report dimension
+- **AND** an upgrade preserves retained aggregates even if their raw logs were already pruned
+
+#### Scenario: Interruption during fixed-point API-key credit conversion
+
+- **GIVEN** all pre-upgrade credit writers are stopped and legacy reservations have drained
+- **WHEN** MySQL/MariaDB commit the conversion before an interrupted reservation-column change
+- **THEN** the same migration can be retried without converting the counters twice
+- **AND** non-credit counters are unchanged

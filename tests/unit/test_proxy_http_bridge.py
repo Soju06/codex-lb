@@ -10995,6 +10995,298 @@ def test_trim_http_bridge_previous_response_input_items_preserves_unmarked_call_
     assert proxy_service._trim_http_bridge_previous_response_input_items(items) == items
 
 
+def test_trim_replayed_completed_output_prefix_ordered_subsequence_skips_omitted_items() -> None:
+    completed_outputs = (
+        proxy_service._completed_output_item_signature({"id": "rs_1", "type": "reasoning", "summary": []}),
+        proxy_service._completed_output_item_signature(
+            {"id": "ws_1", "type": "web_search_call", "status": "completed"}
+        ),
+        proxy_service._completed_output_item_signature(
+            {
+                "id": "msg_1",
+                "type": "message",
+                "role": "assistant",
+                "status": "completed",
+                "content": [{"type": "output_text", "text": "checking"}],
+            }
+        ),
+        proxy_service._completed_output_item_signature(
+            {
+                "id": "fc_1",
+                "type": "function_call",
+                "call_id": "call_1",
+                "name": "exec_command",
+                "arguments": "{}",
+            }
+        ),
+    )
+    assert all(sig is not None for sig in completed_outputs)
+    signatures = tuple(sig for sig in completed_outputs if sig is not None)
+
+    replayed_tool_items: list[proxy_service.JsonValue] = [
+        {
+            "id": "fc_1",
+            "type": "function_call",
+            "call_id": "call_1",
+            "name": "exec_command",
+            "arguments": "{}",
+        },
+        {"type": "function_call_output", "call_id": "call_1", "output": "ok"},
+        {"role": "developer", "content": [{"type": "input_text", "text": "continue"}]},
+    ]
+    assert (
+        proxy_service._trim_replayed_completed_output_prefix(replayed_tool_items, signatures) == replayed_tool_items[1:]
+    )
+
+    replayed_non_tool_items: list[proxy_service.JsonValue] = [
+        {"id": "rs_1", "type": "reasoning", "summary": []},
+        {
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "checking"}],
+        },
+        {"role": "user", "content": [{"type": "input_text", "text": "next"}]},
+    ]
+    assert (
+        proxy_service._trim_replayed_completed_output_prefix(replayed_non_tool_items, signatures)
+        == replayed_non_tool_items[2:]
+    )
+
+
+def test_trim_replayed_completed_output_prefix_matching_priority_and_negative_controls() -> None:
+    msg_sig = proxy_service._completed_output_item_signature(
+        {
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": "hello"}],
+        }
+    )
+    fc_sig = proxy_service._completed_output_item_signature(
+        {
+            "id": "fc_1",
+            "type": "function_call",
+            "call_id": "call_1",
+            "name": "exec_command",
+            "arguments": "{}",
+        }
+    )
+    assert msg_sig is not None and fc_sig is not None
+
+    # Legacy untyped id-less assistant message matches by content_fingerprint.
+    untyped_msg_items: list[proxy_service.JsonValue] = [
+        {"role": "assistant", "content": [{"type": "output_text", "text": "hello"}]},
+        {"role": "user", "content": [{"type": "input_text", "text": "next"}]},
+    ]
+    assert proxy_service._trim_replayed_completed_output_prefix(untyped_msg_items, (msg_sig,)) == untyped_msg_items[1:]
+
+    # Upstream output_text parts often include `"annotations": []`, which request
+    # validation strips on client replay; content_fingerprint must match across both.
+    annotated_msg_sig = proxy_service._completed_output_item_signature(
+        {
+            "id": "msg_annotated",
+            "type": "message",
+            "role": "assistant",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": "hello", "annotations": []}],
+        }
+    )
+    assert annotated_msg_sig is not None
+    assert (
+        proxy_service._trim_replayed_completed_output_prefix(untyped_msg_items, (annotated_msg_sig,))
+        == untyped_msg_items[1:]
+    )
+
+    # Input item carrying a different non-empty id must NOT fall back to content_fingerprint.
+    mismatched_id_msg: list[proxy_service.JsonValue] = [
+        {
+            "id": "msg_synthetic",
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "hello"}],
+        },
+        {"role": "user", "content": [{"type": "input_text", "text": "next"}]},
+    ]
+    assert proxy_service._trim_replayed_completed_output_prefix(mismatched_id_msg, (msg_sig,)) == mismatched_id_msg
+
+    # Unmatched synthetic assistant message without id is NOT stripped.
+    synthetic_msg: list[proxy_service.JsonValue] = [
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "synthetic"}]},
+        {"role": "user", "content": [{"type": "input_text", "text": "next"}]},
+    ]
+    assert proxy_service._trim_replayed_completed_output_prefix(synthetic_msg, (msg_sig,)) == synthetic_msg
+
+    # Sanitized tool call (no id, matching call_id) matches via call_id.
+    sanitized_call: list[proxy_service.JsonValue] = [
+        {"type": "function_call", "call_id": "call_1", "name": "exec_command", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "call_1", "output": "ok"},
+    ]
+    assert proxy_service._trim_replayed_completed_output_prefix(sanitized_call, (fc_sig,)) == sanitized_call[1:]
+
+    # Conflicting explicit id with matching call_id fails closed.
+    conflicting_call: list[proxy_service.JsonValue] = [
+        {"id": "fc_other", "type": "function_call", "call_id": "call_1", "name": "exec_command", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "call_1", "output": "ok"},
+    ]
+    assert proxy_service._trim_replayed_completed_output_prefix(conflicting_call, (fc_sig,)) == conflicting_call
+
+
+def test_trim_replayed_completed_output_prefix_empty_and_tool_search_guards() -> None:
+    msg_sig = proxy_service._completed_output_item_signature(
+        {
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "only item"}],
+        }
+    )
+    ts_sig = proxy_service._completed_output_item_signature(
+        {
+            "id": "tsc_1",
+            "type": "tool_search_call",
+            "call_id": "call_search_1",
+            "execution": "client",
+            "status": "completed",
+            "arguments": {"query": "tools"},
+        }
+    )
+    assert msg_sig is not None and ts_sig is not None
+
+    # Never trims the entire input to [].
+    only_completed_items: list[proxy_service.JsonValue] = [
+        {
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "content": [{"type": "output_text", "text": "only item"}],
+        }
+    ]
+    assert (
+        proxy_service._trim_replayed_completed_output_prefix(only_completed_items, (msg_sig,)) == only_completed_items
+    )
+
+    # Matching client tool_search pair trims the call and preserves the output + follow-up.
+    matching_search: list[proxy_service.JsonValue] = [
+        {
+            "id": "tsc_1",
+            "type": "tool_search_call",
+            "call_id": "call_search_1",
+            "execution": "client",
+            "status": "completed",
+        },
+        {
+            "type": "tool_search_output",
+            "call_id": "call_search_1",
+            "execution": "client",
+            "status": "completed",
+            "tools": [],
+        },
+        {"role": "user", "content": [{"type": "input_text", "text": "continue"}]},
+    ]
+    assert proxy_service._trim_replayed_completed_output_prefix(matching_search, (ts_sig,)) == matching_search[1:]
+
+    # Mismatched tool_search_output call_id fails closed and does not strip the call.
+    mismatched_search: list[proxy_service.JsonValue] = [
+        {
+            "id": "tsc_1",
+            "type": "tool_search_call",
+            "call_id": "call_search_1",
+            "execution": "client",
+            "status": "completed",
+        },
+        {
+            "type": "tool_search_output",
+            "call_id": "call_search_2",
+            "execution": "client",
+            "status": "completed",
+            "tools": [],
+        },
+        {"role": "user", "content": [{"type": "input_text", "text": "continue"}]},
+    ]
+    assert proxy_service._trim_replayed_completed_output_prefix(mismatched_search, (ts_sig,)) == mismatched_search
+
+    # Server-owned tool_search pair is not split.
+    server_search: list[proxy_service.JsonValue] = [
+        {
+            "id": "tsc_1",
+            "type": "tool_search_call",
+            "call_id": "call_search_1",
+            "execution": "server",
+            "status": "completed",
+        },
+        {
+            "type": "tool_search_output",
+            "call_id": "call_search_1",
+            "execution": "server",
+            "status": "completed",
+            "tools": [],
+        },
+        {"role": "user", "content": [{"type": "input_text", "text": "continue"}]},
+    ]
+    assert proxy_service._trim_replayed_completed_output_prefix(server_search, (ts_sig,)) == server_search
+
+
+@pytest.mark.asyncio
+async def test_completed_output_items_cleared_across_response_created_and_resets() -> None:
+    request_state = proxy_service._WebSocketRequestState(
+        request_id="req-clear-outputs",
+        model="gpt-5.4",
+        service_tier=None,
+        reasoning_effort=None,
+        api_key_reservation=None,
+        started_at=1.0,
+        awaiting_response_created=False,
+        response_id="resp_1",
+    )
+    proxy_service._record_completed_output_item_done(
+        request_state,
+        {"type": "response.output_item.done", "item": {"type": "message", "role": "user", "content": "ignored"}},
+    )
+    proxy_service._record_completed_output_item_done(
+        request_state,
+        {
+            "type": "response.output_item.done",
+            "item": {
+                "id": "apc_1",
+                "type": "apply_patch_call",
+                "call_id": "call_patch_1",
+                "status": "completed",
+            },
+        },
+    )
+    assert len(request_state.completed_output_items) == 1
+
+    # Replay staging clears stale completed_output_items before retry.
+    assert await http_bridge_accepted_replay_module._stage_websocket_request_state_for_replay(
+        request_state,
+        create_gate=None,
+        surface="http_bridge",
+        trigger="test",
+    )
+    assert request_state.completed_output_items == []
+
+    # Continuity retirement and null completion clear last_completed_output_items.
+    sig = proxy_service._completed_output_item_signature({"id": "rs_x", "type": "reasoning", "summary": []})
+    assert sig is not None
+    continuity_state = proxy_service._WebSocketContinuityState(
+        last_completed_response_id="resp_ws_1",
+        last_completed_input_count=2,
+        last_completed_output_items=(sig,),
+    )
+    websocket_helpers_module._retire_websocket_continuity_anchor(continuity_state)
+    assert continuity_state.last_completed_output_items == ()
+
+    continuity_state.last_completed_output_items = (sig,)
+    websocket_helpers_module._record_websocket_continuity_completion(
+        continuity_state,
+        request_state=request_state,
+        response_id=None,
+    )
+    assert continuity_state.last_completed_output_items == ()
+
+
 @pytest.mark.asyncio
 async def test_http_bridge_stream_masks_single_top_level_previous_response_error(
     monkeypatch: pytest.MonkeyPatch,

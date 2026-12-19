@@ -188,6 +188,8 @@ from app.modules.proxy._service.support import (
     _HTTPBridgeSession,
     _mark_response_create_attempt_observed,
     _pop_websocket_deferred_reasoning_downstream_texts,
+    _record_completed_output_item_done,
+    _record_completed_output_items_from_response_payload,
     _record_response_event,
     _revoke_http_bridge_event_queue,
     _signal_propagated_capacity_startup_ready,
@@ -1979,6 +1981,8 @@ async def _invalidate_denied_http_bridge_anchor(
                         session.last_completed_response_account_id = None
                         session.last_completed_input_count = 0
                         session.last_completed_input_prefix_fingerprint = None
+                        session.last_completed_output_items = ()
+                        session.last_completed_output_response_id = None
                         session.last_pending_tool_calls.clear()
                     if owner_matches_for_cleanup and (cleared or no_durable_owner) and unregister_succeeded:
                         session.denied_proxy_injected_anchor_ids.discard(denied_response_id)
@@ -3371,10 +3375,12 @@ class _HTTPBridgeUpstreamEventsMixin:
                     matched_request_state.latency_first_upstream_event_ms = int(
                         max(0.0, now - matched_request_state.started_at) * 1000
                     )
-                if event_type == "response.created" and matched_request_state.latency_response_created_ms is None:
-                    matched_request_state.latency_response_created_ms = int(
-                        max(0.0, now - matched_request_state.started_at) * 1000
-                    )
+                if event_type == "response.created":
+                    matched_request_state.completed_output_items.clear()
+                    if matched_request_state.latency_response_created_ms is None:
+                        matched_request_state.latency_response_created_ms = int(
+                            max(0.0, now - matched_request_state.started_at) * 1000
+                        )
                 actual_service_tier = _service_tier_from_event_payload(payload)
                 if actual_service_tier is not None:
                     matched_request_state.actual_service_tier = actual_service_tier
@@ -3404,6 +3410,8 @@ class _HTTPBridgeUpstreamEventsMixin:
                     event_type=event_type,
                     payload=payload,
                 )
+                if event_type == "response.output_item.done":
+                    _record_completed_output_item_done(matched_request_state, payload)
                 if event_type in _TEXT_DELTA_EVENT_TYPES:
                     matched_request_state.downstream_visible = True
                 if event_type == "response.created" and matched_request_state.suppress_next_created_downstream:
@@ -4870,6 +4878,8 @@ class _HTTPBridgeUpstreamEventsMixin:
             matched_request_state.recovery_attempt_event_observed = True
 
         if event_type == "response.completed" and terminal_request_state is not None and not completed_empty_prewarm:
+            if not terminal_request_state.completed_output_items:
+                _record_completed_output_items_from_response_payload(terminal_request_state, payload)
             # Record the completed response id regardless of input shape so
             # subsequent turns (including ones that never populated
             # input_item_count, e.g. string inputs) can still reuse this
@@ -4885,6 +4895,8 @@ class _HTTPBridgeUpstreamEventsMixin:
                 # (interrupted turn) can receive synthetic interrupted
                 # outputs instead of an upstream missing-tool-output 400.
                 session.last_pending_tool_calls = dict(terminal_request_state.pending_tool_call_types)
+                session.last_completed_output_items = tuple(terminal_request_state.completed_output_items)
+                session.last_completed_output_response_id = response_id
             # Prefix trimming is only meaningful for list-shaped inputs, so
             # keep the input-count / fingerprint update scoped to that path.
             if terminal_request_state.input_item_count > 0:

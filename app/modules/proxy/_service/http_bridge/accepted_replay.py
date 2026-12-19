@@ -338,4 +338,5 @@ async def _stage_websocket_request_state_for_replay(
     request_state.awaiting_response_created = True
     request_state.response_id = None
     request_state.response_event_count = 0
+    request_state.completed_output_items.clear()
     return True

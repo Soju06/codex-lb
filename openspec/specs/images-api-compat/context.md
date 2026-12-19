@@ -5,7 +5,7 @@
 codex-lb exposes OpenAI-compatible `/v1/images/*` endpoints and Codex-native
 aliases below `/backend-api/codex/images/*`. The native aliases let Codex's
 built-in `$imagegen` tool use the same account selection, validation, usage
-accounting, and response pipeline as other image clients.
+accounting and validation as other image clients. For non-streaming GPT Image 2 the proxy calls Codex Images directly. Streaming and legacy requests still use Responses.
 
 Codex client setup is part of this compatibility boundary. A working server
 route is insufficient when a custom-provider gateway hides the image tool
@@ -126,7 +126,8 @@ keeps `requires_openai_auth = true` does not activate the actor-authorized path.
 
 ## Internal host compatibility
 
-Images use their own ordered host selection and prefer `gpt-5.6-sol`, then
+Non-streaming Codex `gpt-image-2` requests do not select a text host.
+Only the Responses adapter selects a host. It prefers `gpt-5.6-sol`, then
 `gpt-6-astra` and `gpt-5.5`, using registry plan visibility and suppression.
 For account-scoped API keys, host selection considers only candidates
 compatible with the key's selectable assigned accounts. With no candidate

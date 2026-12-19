@@ -99,6 +99,7 @@ type ApiKeyEditDraft = {
   limitRules: LimitRuleCreate[];
   expiresAt: Date | null;
   applyToCodexModel: boolean;
+  autoEnableAstraNotes: boolean;
   enforcedModel: string;
   enforcedReasoningEffort: string;
   enforcedServiceTier: string;
@@ -117,6 +118,7 @@ function createApiKeyEditDraft(apiKey: ApiKey): ApiKeyEditDraft {
     limitRules: limitsToCreateRules(apiKey),
     expiresAt: parseDate(apiKey.expiresAt),
     applyToCodexModel: apiKey.applyToCodexModel,
+    autoEnableAstraNotes: apiKey.autoEnableAstraNotes,
     enforcedModel: apiKey.enforcedModel || "",
     enforcedReasoningEffort: apiKey.enforcedReasoningEffort || "none",
     enforcedServiceTier: apiKey.enforcedServiceTier || "none",
@@ -167,6 +169,7 @@ function ApiKeyEditForm({ apiKey, busy, onSubmit, onClose }: ApiKeyEditFormProps
       name: values.name,
       allowedModels: draft.selectedModels.length > 0 ? draft.selectedModels : null,
       applyToCodexModel: draft.applyToCodexModel,
+      autoEnableAstraNotes: draft.autoEnableAstraNotes,
       enforcedModel: draft.enforcedModel.trim() ? draft.enforcedModel.trim() : null,
       enforcedReasoningEffort:
         draft.enforcedReasoningEffort === "none" ? null : draft.enforcedReasoningEffort as ReasoningEffortType,
@@ -236,6 +239,24 @@ function ApiKeyEditForm({ apiKey, busy, onSubmit, onClose }: ApiKeyEditFormProps
               </label>
             </div>
 
+            <div className="flex items-start gap-2 rounded-md border p-2 text-sm">
+              <Checkbox
+                id="edit-api-key-astra-notes"
+                className="mt-0.5"
+                checked={draft.autoEnableAstraNotes}
+                onCheckedChange={(checked) => updateDraft({ autoEnableAstraNotes: checked === true })}
+                aria-describedby="edit-api-key-astra-notes-description"
+              />
+              <div className="space-y-1">
+                <label htmlFor="edit-api-key-astra-notes" className="cursor-pointer">
+                  {t("apiKeys.form.astraNotes")}
+                </label>
+                <p id="edit-api-key-astra-notes-description" className="text-xs text-muted-foreground">
+                  {t("apiKeys.form.astraNotesDescription")}
+                </p>
+              </div>
+            </div>
+
             <div className="space-y-1">
               <div className="text-sm font-medium">{t("apiKeys.form.assignedAccounts")}</div>
               <AccountMultiSelect value={draft.selectedAccountIds} onChange={(selectedAccountIds) => updateDraft({ selectedAccountIds })} />
@@ -302,6 +323,7 @@ function ApiKeyEditForm({ apiKey, busy, onSubmit, onClose }: ApiKeyEditFormProps
                   <SelectItem value="xhigh">{t("common.reasoning.xhigh")}</SelectItem>
                   <SelectItem value="max">{t("common.reasoning.max")}</SelectItem>
                   <SelectItem value="ultra">{t("common.reasoning.ultra")}</SelectItem>
+                  <SelectItem value="persistent">{t("common.reasoning.persistent")}</SelectItem>
                 </SelectContent>
               </Select>
             </div>

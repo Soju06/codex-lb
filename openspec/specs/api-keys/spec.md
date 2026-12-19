@@ -1082,7 +1082,7 @@ The API key create and edit dialogs SHALL display assigned-account quota badges 
 
 The dashboard API key CRUD surface MUST allow callers to persist optional
 enforced reasoning efforts advertised by the model catalog, including extended
-GPT-5.6 efforts `max` and `ultra`.
+GPT-5.6 efforts `max` and `ultra`, as well as `persistent`.
 
 #### Scenario: API key accepts extended enforced reasoning effort on create
 
@@ -1095,6 +1095,12 @@ GPT-5.6 efforts `max` and `ultra`.
 - **WHEN** a dashboard client updates an API key with `enforcedReasoningEffort: "max"`
 - **THEN** the request is accepted
 - **AND** the response returns `enforcedReasoningEffort: "max"`
+
+#### Scenario: API key accepts persistent enforced reasoning effort
+
+- **WHEN** a dashboard client creates or updates an API key with `enforcedReasoningEffort: "PERSISTENT"`
+- **THEN** the request is accepted
+- **AND** the response returns `enforcedReasoningEffort: "persistent"`
 
 ### Requirement: Per-key transport policy override
 
@@ -1855,9 +1861,9 @@ The dashboard API-key create, update, list, and response surfaces SHALL expose
 an optional `allowedReasoningEfforts` list. When absent or `null`, the API key
 MUST retain unrestricted reasoning-effort behavior. When present, the list
 MUST be non-empty and consist only of the supported client-plane efforts
-`minimal`, `low`, `medium`, `high`, `xhigh`, `max`, and `ultra`. The service
-MUST trim, case-normalize, de-duplicate, and return entries in canonical
-catalog order.
+`minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`, and `persistent`.
+The service MUST trim, case-normalize, de-duplicate, and return entries in
+canonical catalog order.
 
 `allowedReasoningEfforts` MUST be mutually exclusive with
 `enforcedReasoningEffort`. Create and PATCH requests MUST validate the
@@ -1877,6 +1883,14 @@ validation error instead of an internal server error.
   `allowedReasoningEfforts: ["XHIGH", "low", "high", "low"]`
 - **THEN** the response returns `allowedReasoningEfforts` as
   `["low", "high", "xhigh"]`
+- **AND** `enforcedReasoningEffort` is null
+
+#### Scenario: Create an effort-selectable key with persistent
+
+- **WHEN** an administrator creates an API key with
+  `allowedReasoningEfforts: ["PERSISTENT", "low", "ultra"]`
+- **THEN** the response returns `allowedReasoningEfforts` as
+  `["low", "ultra", "persistent"]`
 - **AND** `enforcedReasoningEffort` is null
 
 #### Scenario: Reject an empty allowlist

@@ -66,7 +66,7 @@ from app.modules.telemetry.schemas import (
 _PROCESS_STARTED = time.monotonic()
 _MIB = 1024**2
 _GIB = 1024**3
-_REASONING_EFFORTS = frozenset({"minimal", "low", "medium", "high", "xhigh", "max", "ultra"})
+_REASONING_EFFORTS = frozenset({"minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent", "disabled"})
 _ROUTING_POLICIES: frozenset[str] = frozenset(get_args(RoutingStrategy))
 _DAY_AGGREGATE_COLUMNS = (
     RequestLog.model,

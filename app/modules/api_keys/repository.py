@@ -398,6 +398,7 @@ class ApiKeysRepository:
         name: str | _Unset = _UNSET,
         allowed_models: str | None | _Unset = _UNSET,
         apply_to_codex_model: bool | _Unset = _UNSET,
+        auto_enable_astra_notes: bool | _Unset = _UNSET,
         enforced_model: str | None | _Unset = _UNSET,
         enforced_reasoning_effort: str | None | _Unset = _UNSET,
         allowed_reasoning_efforts: str | None | _Unset = _UNSET,
@@ -433,6 +434,9 @@ class ApiKeysRepository:
         if apply_to_codex_model is not _UNSET:
             assert isinstance(apply_to_codex_model, bool)
             row.apply_to_codex_model = apply_to_codex_model
+        if auto_enable_astra_notes is not _UNSET:
+            assert isinstance(auto_enable_astra_notes, bool)
+            row.auto_enable_astra_notes = auto_enable_astra_notes
         if enforced_model is not _UNSET:
             assert enforced_model is None or isinstance(enforced_model, str)
             row.enforced_model = enforced_model
@@ -797,6 +801,20 @@ class ApiKeysRepository:
                     expected_reset_at=item.expected_reset_at,
                 )
             )
+
+    async def update_reservation_item_reserved_delta(
+        self,
+        reservation_id: str,
+        *,
+        limit_id: int,
+        reserved_delta: int,
+    ) -> None:
+        await self._session.execute(
+            update(ApiKeyUsageReservationItem)
+            .where(ApiKeyUsageReservationItem.reservation_id == reservation_id)
+            .where(ApiKeyUsageReservationItem.limit_id == limit_id)
+            .values(reserved_delta=reserved_delta)
+        )
 
     async def get_usage_reservation(self, reservation_id: str) -> UsageReservationData | None:
         result = await self._session.execute(

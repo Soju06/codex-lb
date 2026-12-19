@@ -8,8 +8,13 @@ from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Literal, Mapping, TypedDict, cast
 
-from app.core.balancer import PERMANENT_FAILURE_CODES, reauth_reason_blocks_routing
+from app.core.balancer import (
+    PERMANENT_FAILURE_CODES,
+    permanent_failure_code_blocks_routing,
+    reauth_reason_blocks_routing,
+)
 from app.core.balancer.types import ClassifiedFailure, UpstreamError
+from app.core.clients import proxy_websocket as core_proxy_websocket
 from app.core.clients.files import create_file as core_create_file  # noqa: F401
 from app.core.clients.files import finalize_file as core_finalize_file  # noqa: F401
 from app.core.clients.http import lease_http_session as lease_http_session  # noqa: F401
@@ -37,7 +42,6 @@ from app.core.clients.proxy import compact_responses as core_compact_responses  
 from app.core.clients.proxy import transcribe_audio as core_transcribe_audio  # noqa: F401
 from app.core.clients.proxy_websocket import (
     UpstreamWebSocket,
-    is_upstream_message_too_big_close_code,
 )
 from app.core.clock import Clock
 from app.core.errors import (
@@ -307,6 +311,7 @@ from app.modules.proxy._service.support import (
     _WEBSOCKET_FULL_REPLAY_WAIT_MIN_ITEMS,  # noqa: F401
     _WEBSOCKET_FULL_REPLAY_WAIT_POLL_SECONDS,  # noqa: F401
     _event_type_from_payload,
+    _finalize_ttft_latency_ms,
     _RequestLogFailureMetadata,
     _signal_propagated_capacity_startup_ready,
     _StreamSettlement,
@@ -412,6 +417,7 @@ from app.modules.proxy._service.websocket.helpers import (
 from app.modules.proxy.affinity import (
     _sticky_key_from_session_header,  # noqa: F401
 )
+from app.modules.proxy.affinity_observation import AffinityObservation
 from app.modules.proxy.durable_bridge_coordinator import (
     DurableBridgeLookup as DurableBridgeLookup,
 )
@@ -572,16 +578,23 @@ def _settle_background_ack(
     response_id: str,
 ) -> tuple[bool, str, ResponseUsage | None]:
     """Treat a canonical background acknowledgement as the terminal event of a `stream: false` request."""
+    top_level_response_id = event_payload.get("response_id") if event_payload is not None else None
+    if not isinstance(top_level_response_id, str) or not top_level_response_id:
+        top_level_response_id = None
     canonical_ack = (
         _canonical_background_ack(event_payload, classify_event_type(event_payload))
         if payload.stream is False
         else None
     )
     if canonical_ack is None:
+        if top_level_response_id is not None:
+            response_id = top_level_response_id
+            settlement.response_id = response_id
         return False, response_id, None
     ack_response_id, ack_payload = canonical_ack
-    settlement.response_id = ack_response_id
-    return True, ack_response_id, ack_payload.usage
+    response_id = top_level_response_id or ack_response_id
+    settlement.response_id = response_id
+    return True, response_id, ack_payload.usage
 
 
 def _stream_iterator_after_capacity_admission(
@@ -670,12 +683,30 @@ def _should_retry_transient_stream_error(
     return any(marker in normalized_message for marker in _facade()._UPSTREAM_UNAVAILABLE_TRANSIENT_MESSAGE_MARKERS)
 
 
+# Close-code 1009 (message too big) is terminal payload evidence about the
+# request, not transport/account evidence: it must surface as the
+# non-retryable client error ``payload_too_large`` (see the
+# allow-bounded-inline-images-on-bridge openspec change) rather than
+# ``stream_incomplete``. The constant and predicate live in
+# ``app.core.clients.proxy_websocket`` so relay helpers can share them
+# without a circular import; the classification is close-code-exact:
+# 1006/None (generic disconnect) and 1000 (clean) keep their semantics.
+UPSTREAM_WEBSOCKET_MESSAGE_TOO_BIG_CLOSE_CODE = core_proxy_websocket.UPSTREAM_WEBSOCKET_MESSAGE_TOO_BIG_CLOSE_CODE
+
+
+def _is_upstream_payload_too_large_close(close_code: int | None) -> bool:
+    """Whether an upstream websocket close code proves a too-large message."""
+    return core_proxy_websocket.is_upstream_message_too_big_close_code(close_code)
+
+
 def _classify_upstream_close(
     close_code: int | None,
     *,
     response_events_seen: int,
 ) -> Literal["clean", "transient", "payload_too_large"]:
-    if is_upstream_message_too_big_close_code(close_code):
+    if _is_upstream_payload_too_large_close(close_code):
+        # Message-too-big is deterministic payload evidence; replaying the
+        # identical frame on another socket or account can only repeat it.
         return "payload_too_large"
     if close_code == 1000 and response_events_seen == 0:
         # A clean websocket close before response.created does not prove that
@@ -809,11 +840,14 @@ def _raw_stream_error_fields(
     raw_error_type = _websocket_event_error_type(event_type, event_payload)
     raw_error_message = _websocket_event_error_message(event_type, event_payload)
     raw_error_param = _websocket_event_error_param(event_type, event_payload)
+    raw_error_code = _websocket_event_error_code(event_type, event_payload)
+    if raw_error_code == "model_not_found" and raw_error_type is None:
+        raw_error_type = "invalid_request_error"
     return (
         raw_error_type,
         raw_error_message,
         raw_error_param,
-        _normalize_error_code(_websocket_event_error_code(event_type, event_payload), raw_error_type),
+        _normalize_error_code(raw_error_code, raw_error_type),
     )
 
 
@@ -935,7 +969,9 @@ def _rewrite_malformed_stream_error_event(
     event_payload: dict[str, JsonValue] | None,
     response_id: str,
 ) -> tuple[str, OpenAIEvent | None, dict[str, JsonValue] | None, str | None] | None:
-    """Rewrite a schema-less upstream ``error`` frame under the SDK contract.
+    """Normalize incomplete failure envelopes for public SDK streams.
+
+    An upstream ID on a failed frame belongs in its nested response for SDK consumers.
 
     A malformed frame like ``{"type":"error","message":"..."}`` classifies as
     ``error`` but carries no error envelope (``event`` is None or has no
@@ -944,10 +980,26 @@ def _rewrite_malformed_stream_error_event(
     frame is not a malformed error (well-formed errors keep their
     envelope-driven handling).
     """
-    if not enforce_openai_sdk_contract or event_type != "error":
+    if not enforce_openai_sdk_contract or not isinstance(event_payload, dict):
         return None
-    if (event is not None and event.error is not None) or not isinstance(event_payload, dict):
+    if event_type == "response.failed":
+        response = event_payload.get("response")
+        upstream_id = event_payload.get("response_id")
+        if isinstance(response, dict) and not response.get("id") and isinstance(upstream_id, str) and upstream_id:
+            normalized = {**event_payload, "response": {**response, "id": upstream_id}}
+            block = format_sse_event(normalized)
+            return block, parse_sse_event(block), normalized, event_type
         return None
+    if event_type != "error":
+        return None
+    if event is not None and event.error is not None:
+        return None
+    if event_payload.get("code") == "model_not_found":
+        error = {key: event_payload[key] for key in ("code", "message", "param") if key in event_payload}
+        error["type"] = "invalid_request_error"
+        normalized = {**event_payload, "error": error}
+        block = format_sse_event(normalized)
+        return block, parse_sse_event(block), normalized, event_type
     message_value = event_payload.get("message")
     message = message_value.strip() if isinstance(message_value, str) and message_value.strip() else "Upstream error"
     return _build_rewritten_stream_response_failed_event(
@@ -1171,6 +1223,7 @@ def _is_account_neutral_request_rejection(
 
 def _is_model_scoped_rejection(
     *,
+    code: str,
     http_status: int | None,
     message: str | None,
 ) -> bool:
@@ -1189,14 +1242,13 @@ def _is_model_scoped_rejection(
     returned, so the caller keeps trying other accounts, whose entitlements may
     differ.
 
-    The normalized code is not part of the match. Upstream delivers this
-    rejection with neither ``code`` nor ``type`` on the streaming path, which
-    normalizes to ``upstream_error``; on other paths it arrives as
-    ``invalid_request_error``. Only the exact message shape decides membership.
+    ``model_not_found`` is authoritative. Code-less legacy rejections still
+    need the exact message shape because their streaming frames normalize to
+    ``upstream_error``; other non-400 errors remain account-scoped.
     """
-    if http_status is not None and http_status != 400:
+    if code != "model_not_found" and http_status is not None and http_status != 400:
         return False
-    return is_model_scoped_upstream_rejection(message)
+    return is_model_scoped_upstream_rejection(message, error_code=code)
 
 
 def _request_usage_refresh(proxy: Any, account_id: str) -> None:
@@ -1230,43 +1282,98 @@ def _credential_rotated(encryptor: Any, previous: bytes | None, current: bytes |
     return previous != current
 
 
-async def _clear_revoked_routing_block_if_repaired(proxy: Any, account: Account) -> None:
+async def _clear_revoked_routing_block_if_repaired(
+    proxy: Any,
+    account: Account,
+    error_code: str = "token_revoked",
+) -> None:
+    from app.modules.proxy._load_balancer.quarantine import read_latest_account
     from app.modules.proxy.account_cache import (
-        clear_account_routing_unavailable,
-        mark_account_routing_unavailable,
+        account_routing_block_generation,
+        account_routing_repair_generation,
+        clear_account_routing_unavailable_if_unblocked,
+        mark_account_routing_unavailable_if_unrepaired,
     )
 
     repo_factory = getattr(proxy._load_balancer, "_repo_factory", None)
     if repo_factory is None:
         return
+    repair_gen = account_routing_repair_generation(account.id)
+    block_gen = account_routing_block_generation(account.id)
     async with repo_factory() as repos:
-        accounts_repo = repos.accounts
-        get_fresh = getattr(accounts_repo, "get_by_id_fresh", None) or accounts_repo.get_by_id
-        latest = await get_fresh(account.id)
-    if latest is None or getattr(latest, "delete_requested_at", None) is not None:
+        latest = await read_latest_account(repos.accounts, account.id)
+        if latest is None:
+            return
+        # Snapshot ORM attributes before the session closes and detaches `latest`.
+        latest_delete_requested_at = getattr(latest, "delete_requested_at", None)
+        latest_status = latest.status
+        latest_reason = getattr(latest, "deactivation_reason", None)
+        latest_refresh = getattr(latest, "refresh_token_encrypted", None)
+        latest_access = getattr(latest, "access_token_encrypted", None)
+        latest_reset_at = getattr(latest, "reset_at", None)
+        latest_blocked_at = getattr(latest, "blocked_at", None)
+
+    if latest_delete_requested_at is not None:
         return
-    if latest.status in (AccountStatus.PAUSED, AccountStatus.DEACTIVATED) or reauth_reason_blocks_routing(
-        getattr(latest, "deactivation_reason", None)
+    if latest_status in (AccountStatus.PAUSED, AccountStatus.DEACTIVATED) or reauth_reason_blocks_routing(
+        latest_reason
     ):
-        mark_account_routing_unavailable(account.id)
-        return
-    if (
-        latest.status not in (AccountStatus.ACTIVE, AccountStatus.RATE_LIMITED, AccountStatus.QUOTA_EXCEEDED)
-        or getattr(latest, "deactivation_reason", None) is not None
-    ):
+        mark_account_routing_unavailable_if_unrepaired(
+            account.id,
+            repair_gen,
+            notify_on_mismatch=True,
+        )
         return
     encryptor = getattr(proxy, "_encryptor", None) or getattr(proxy._load_balancer, "_encryptor", None)
     repaired_credentials = _credential_rotated(
         encryptor,
         getattr(account, "refresh_token_encrypted", None),
-        getattr(latest, "refresh_token_encrypted", None),
+        latest_refresh,
     ) or _credential_rotated(
         encryptor,
         getattr(account, "access_token_encrypted", None),
-        getattr(latest, "access_token_encrypted", None),
+        latest_access,
     )
-    if repaired_credentials:
-        clear_account_routing_unavailable(account.id)
+    if latest_status == AccountStatus.REAUTH_REQUIRED and not repaired_credentials:
+        # Forced refresh can mark a row `refresh_token_invalidated` before the 401
+        # stream rejection settles; upgrade unchanged rows to `token_revoked` so
+        # subsequent selections stop routing to the dead access token.
+        cas_repair_gen = account_routing_repair_generation(account.id)
+        target_reason = PERMANENT_FAILURE_CODES.get(error_code, PERMANENT_FAILURE_CODES["token_revoked"])
+        updated = False
+        try:
+            async with repo_factory() as repos:
+                update_if_current = getattr(repos.accounts, "update_status_if_current", None)
+                if update_if_current is not None:
+                    updated = await update_if_current(
+                        account.id,
+                        AccountStatus.REAUTH_REQUIRED,
+                        target_reason,
+                        latest_reset_at,
+                        blocked_at=latest_blocked_at,
+                        expected_status=latest_status,
+                        expected_deactivation_reason=latest_reason,
+                        expected_reset_at=latest_reset_at,
+                        expected_blocked_at=latest_blocked_at,
+                        expected_refresh_token_encrypted=latest_refresh,
+                    )
+        finally:
+            if updated:
+                mark_account_routing_unavailable_if_unrepaired(
+                    account.id,
+                    cas_repair_gen,
+                    notify_on_mismatch=True,
+                )
+                cache = getattr(proxy._load_balancer, "_selection_inputs_cache", None)
+                if cache is not None:
+                    cache.invalidate()
+        return
+    if (
+        latest_status in (AccountStatus.ACTIVE, AccountStatus.RATE_LIMITED, AccountStatus.QUOTA_EXCEEDED)
+        and latest_reason is None
+        and repaired_credentials
+    ):
+        clear_account_routing_unavailable_if_unblocked(account.id, block_gen)
 
 
 async def _handle_stream_error(
@@ -1324,6 +1431,7 @@ async def _handle_stream_error(
         )
         return classified
     if _is_model_scoped_rejection(
+        code=code,
         http_status=http_status,
         message=error.get("message"),
     ):
@@ -1351,8 +1459,8 @@ async def _handle_stream_error(
         await proxy._load_balancer.mark_quota_exceeded(account, error)
     elif code in PERMANENT_FAILURE_CODES:
         downgraded = await proxy._load_balancer.mark_permanent_failure(account, code)
-        if code == "token_revoked" and not downgraded:
-            await _clear_revoked_routing_block_if_repaired(proxy, account)
+        if permanent_failure_code_blocks_routing(code) and not downgraded:
+            await _clear_revoked_routing_block_if_repaired(proxy, account, error_code=code)
     else:
         await proxy._load_balancer.record_error(account)
         _facade().logger.info(
@@ -1417,19 +1525,29 @@ def _push_stream_attempt_timeout_overrides(
     )
 
 
-def _should_retry_stream_error(code: str, message: str | None = None) -> bool:
-    """Whether a pre-visible terminal frame may be retried on a sibling account.
+def _should_retry_stream_error(
+    code: str, message: str | None = None, settlement: _StreamSettlement | None = None
+) -> bool:
+    """Whether a pre-visible terminal frame may retry on a sibling account.
 
     The code allowlist cannot answer this for the serialized form of the
     usage-limit rejection: upstream sends that frame with no error code, which
-    normalizes to ``upstream_error`` and is in no transport retry list -- so a
-    frame saying the account is spent gets surfaced on the first account while
-    the identical HTTP body walks the pool. The frame's sentence is put through
-    the same predicate the health write beside it uses, because that sentence
-    is the only evidence a status-less, code-less frame carries.
+    normalizes to ``upstream_error`` and is in no transport retry list. The
+    frame's sentence is the only evidence that a status-less rejection is an
+    account usage limit. Model rejection replay also needs per-attempt state;
+    require an unaccepted response and no downstream output.
     """
-    return code in _facade()._ACCOUNT_RECOVERY_RETRY_CODES or is_upstream_usage_limit_rejection(
-        error_code=code, message=message
+    return (
+        code in _facade()._ACCOUNT_RECOVERY_RETRY_CODES
+        or is_upstream_usage_limit_rejection(error_code=code, message=message)
+        or (
+            settlement is not None
+            and settlement.model_rejection_retry_allowed
+            and not is_upstream_model_capacity_error(message)
+            and code == "model_not_found"
+            and settlement.response_id is None
+            and not settlement.downstream_visible
+        )
     )
 
 
@@ -1444,3 +1562,107 @@ def _upstream_turn_state_from_socket(upstream: UpstreamWebSocket | None) -> str 
         return None
     stripped = value.strip()
     return stripped or None
+
+
+async def _finalize_stream_request_log(
+    *,
+    proxy: Any,
+    affinity_observation: AffinityObservation | None,
+    account_id_value: str,
+    api_key: ApiKeyData | None,
+    request_id: str,
+    response_id: str,
+    model: str | None,
+    attempt_started_at: float,
+    status: str,
+    error_code: str | None,
+    error_message: str | None,
+    usage: ResponseUsage | None,
+    settlement: _StreamSettlement,
+    service_tier: str | None,
+    requested_service_tier: str | None,
+    actual_service_tier: str | None,
+    latencies: _HTTPPhaseLatencies,
+    latency_queue_ms: int,
+    ttft_reasoning_deltas: dict[tuple[str | None, int | None, int | None], Any],
+    clock: Clock,
+    session_id: str | None,
+    failure_metadata: _RequestLogFailureMetadata,
+    route_trace: UpstreamProxyRouteTrace,
+    route: ResolvedUpstreamRoute | None,
+    useragent: str | None,
+    useragent_group: str | None,
+    conversation_id: str | None,
+    client_ip: str | None,
+    request_transport: str,
+    upstream_stream_transport: str | None,
+    reasoning_effort: Any,
+    route_fail_closed_reason: str | None,
+) -> None:
+    """Derive usage/token totals, stamp the settlement, and emit the stream request log."""
+    input_tokens = usage.input_tokens if usage else None
+    output_tokens = usage.output_tokens if usage else None
+    input_details = usage.input_tokens_details if usage else None
+    reasoning_tokens = usage.output_tokens_details.reasoning_tokens if usage and usage.output_tokens_details else None
+    if latencies.first_token_ms is None:
+        latencies.first_token_ms = _finalize_ttft_latency_ms(
+            ttft_reasoning_deltas, attempt_started_at, now=clock.monotonic()
+        )
+    settlement.status = status
+    settlement.service_tier = service_tier
+    settlement.input_tokens = input_tokens
+    settlement.output_tokens = output_tokens
+    settlement.cached_input_tokens = input_details.cached_tokens if input_details else None
+    settlement.cache_write_input_tokens = input_details.cache_write_tokens if input_details else None
+    if settlement.error_code is None:
+        settlement.error_code = error_code
+    settlement.error_message = error_message
+    if route_trace.endpoint_id is not None:
+        upstream_proxy_fallback_used = route_trace.fallback_used
+    elif route is not None:
+        upstream_proxy_fallback_used = False
+    else:
+        upstream_proxy_fallback_used = None
+    await proxy._write_request_log(
+        affinity_observation=affinity_observation,
+        account_id=account_id_value,
+        api_key=api_key,
+        request_id=response_id,
+        archive_request_id=request_id,
+        model=model,
+        latency_ms=int((clock.monotonic() - attempt_started_at) * 1000),
+        status=status,
+        error_code=error_code,
+        error_message=error_message,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        cached_input_tokens=settlement.cached_input_tokens,
+        cache_write_input_tokens=settlement.cache_write_input_tokens,
+        reasoning_tokens=reasoning_tokens,
+        reasoning_effort=reasoning_effort,
+        transport=request_transport,
+        upstream_transport=upstream_stream_transport,
+        service_tier=service_tier,
+        requested_service_tier=requested_service_tier,
+        actual_service_tier=actual_service_tier,
+        **latencies.log_fields(),
+        latency_queue_ms=latency_queue_ms,
+        latency_upstream_send_ms=0,
+        latency_upstream_terminal_ms=_upstream_terminal_latency_ms(settlement, attempt_started_at),
+        session_id=session_id,
+        failure_phase=failure_metadata.failure_phase,
+        failure_detail=failure_metadata.failure_detail,
+        failure_exception_type=failure_metadata.failure_exception_type,
+        upstream_status_code=failure_metadata.upstream_status_code,
+        upstream_error_code=failure_metadata.upstream_error_code,
+        bridge_stage=failure_metadata.bridge_stage,
+        upstream_proxy_route_mode=route_trace.mode or (route.mode if route is not None else None),
+        upstream_proxy_pool_id=route_trace.pool_id or (route.pool_id if route is not None else None),
+        upstream_proxy_endpoint_id=route_trace.endpoint_id or (route.endpoint_id if route else None),
+        upstream_proxy_fallback_used=upstream_proxy_fallback_used,
+        upstream_proxy_fail_closed_reason=route_fail_closed_reason,
+        useragent=useragent,
+        useragent_group=useragent_group,
+        conversation_id=conversation_id,
+        client_ip=client_ip,
+    )

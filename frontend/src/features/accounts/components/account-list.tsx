@@ -195,7 +195,7 @@ export function AccountList({
       {helpOpen && !readOnly ? <WindowsOauthHelp /> : null}
 
       <div
-        className="flex-1 min-h-0 space-y-0.5 overflow-y-auto p-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+        className="flex-1 min-h-0 space-y-0.5 overflow-y-auto p-1"
         data-testid="account-list-scroll-region"
       >
         {filtered.length === 0 ? (

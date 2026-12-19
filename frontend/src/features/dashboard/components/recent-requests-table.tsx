@@ -149,7 +149,11 @@ function RequestLogTableHead({
       startX: event.clientX,
       startWidth: measuredWidth && measuredWidth > 0 ? measuredWidth : resolvedWidth,
     };
-    event.currentTarget.setPointerCapture(event.pointerId);
+    try {
+      event.currentTarget.setPointerCapture?.(event.pointerId);
+    } catch {
+      // Synthetic pointer events in tests may not map to an active browser pointer.
+    }
   };
 
   const handlePointerMove = (event: PointerEvent<HTMLDivElement>) => {
@@ -170,8 +174,12 @@ function RequestLogTableHead({
     }
 
     resizeState.current = null;
-    if (event.currentTarget.hasPointerCapture(event.pointerId)) {
-      event.currentTarget.releasePointerCapture(event.pointerId);
+    if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+      try {
+        event.currentTarget.releasePointerCapture(event.pointerId);
+      } catch {
+        // Ignore if the pointer capture was already released or synthetic.
+      }
     }
   };
 

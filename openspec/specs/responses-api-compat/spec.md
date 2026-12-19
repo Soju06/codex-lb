@@ -243,6 +243,17 @@ clear is never published without quarantine cover.
 A grouped settlement whose strikes carry the circuit through that threshold
 MUST clear the anchor as well, after its grouped terminal frames are published.
 
+Idle HTTP bridge WebSockets whose `connected_at` age reaches 50 minutes MUST be
+proactively evicted during registry pruning (`reason=websocket_max_connection_age`)
+when idle without pending requests, active terminal settlement, waiters, or handoff,
+avoiding the 60-minute upstream connection limit, and request-path age rotation at
+`max_sessions` MUST await closing detached rotated generations before checking replacement
+capacity, falling back to `capacity_exhausted_active_sessions` if bounded close times out. When `session.upstream_reader` spawns a deferred retirement child task in
+`_fail_http_bridge_reader_and_maybe_retire`, it MUST keep that task tracked in
+`_background_cleanup_tasks` for shutdown draining and clear `session.upstream_reader`
+before running retirement so teardown does not cancel-and-wait on the originating
+reader task.
+
 Unlike the strike, the durable clear MUST NOT precede the terminal frame; a
 resend arriving in that window is already covered by the quarantine. Because
 the frame has already been published, a cancellation escaping the clear MUST
@@ -294,6 +305,13 @@ lapse mid-cooldown with the planning cache still fresh. Only a truly
 unchanged episode skips re-arming, which is what keeps ordinary loads from
 bumping the generation recovery fences observe.
 
+An unanchored full-history `codex_session` steer (`previous_response_id=None`,
+`payload_looks_like_full_resend`) arriving while the reusable bridge has
+`pending > 0` MUST retire that busy session on detach (`retire_after_drain=True`),
+open a same-account replacement without stale durable anchor rehydration, and
+dispatch full history unanchored. A lagging `durable_lookup` MUST NOT roll back
+a live session's newer `last_completed_response_id`.
+
 A confirmed durable anchor abandonment MUST settle the retry circuit for that
 key; a settlement that fails after the abandonment confirmed MUST be retried
 once immediately, and a settlement still owed after that retry MUST be
@@ -311,6 +329,18 @@ settling normally. An abandonment covering no live request MUST settle:
 terminal notification drains the pending set before retirement, so the
 funnels routinely abandon a poisoned anchor with a pre-drain count and no
 request states at all, and nothing is holding the generation there.
+
+When durable HTTP bridge continuity is cleared on the same owner account
+(`rebind_session_account` with `clear_continuity=True` and unchanged
+`account_id`), the repository MUST preserve proxy-synthesized `turn_state`
+aliases (`_is_synthesized_turn_state`) while clearing `latest_response_id`,
+`latest_turn_state`, `previous_response_id` aliases, non-`turn_state` aliases,
+and upstream non-synthesized `turn_state` aliases; cross-account rebinds MUST
+still delete all aliases for the session. Additionally,
+`find_session_by_latest_turn_state` MUST fall back to non-detached,
+non-abandoned `CLOSED` rows (`account_id IS NOT NULL` and
+`continuity_abandoned_at IS NULL`) ranked strictly below `ACTIVE` and
+`DRAINING`.
 
 A settle only removes rows it holds evidence for: the version fence protects a
 row another writer created, and a worker that observed no durable row deletes
@@ -1195,6 +1225,22 @@ persisted. Existing anchor replay and error-provenance rules MUST still apply.
 - **WHEN** each failure is recorded
 - **THEN** the circuit reaches its configured threshold and suppresses later
   admissions with a real cooldown
+
+### Requirement: Preserve absent retry cooldowns across storage
+
+The HTTP bridge MUST represent the absence of a retry cooldown as zero when translating between process and storage clocks. A missing row or a nonpositive stored deadline MUST NOT create a half-open admission. A positive deadline MUST retain the existing cooldown and expiry behavior.
+
+#### Scenario: Reload a row without a cooldown
+
+- **GIVEN** a durable hard-affinity retry circuit with a zero or negative deadline
+- **WHEN** two ordinary requests are admitted across reloads of that row
+- **THEN** neither request claims a half-open probe and both may proceed
+
+#### Scenario: Persist a strike without a cooldown
+
+- **WHEN** a strike leaves the process-local cooldown at zero
+- **THEN** its durable write carries a zero deadline
+- **AND** adopting that returned deadline does not claim a half-open probe
 
 ### Requirement: Long Codex websocket turns tolerate extended upstream silence
 The default compact request budget MUST be at least 180 seconds, and the default upstream stream idle timeout MUST be at least 600 seconds, so long-running Codex turns can survive expensive compaction or tool execution without a local proxy watchdog ending the turn prematurely. Responses streams over both HTTP and WebSocket transports MUST use `http_responses_stream_request_budget_seconds` when it is configured; they MUST fall back to `proxy_request_budget_seconds` only when no stream-specific budget is available.
@@ -4302,6 +4348,38 @@ upstream).
 - **WHEN** a client sends a Responses request with `reasoning: {"effort": "max"}`
 - **THEN** the forwarded upstream payload keeps `reasoning.effort: "max"`
 
+### Requirement: Persistent reasoning effort maps to disabled on the upstream wire
+
+Outbound upstream Responses payloads whose `reasoning.effort` or
+`configuration_update` item effort resolves to `persistent` MUST forward
+`"disabled"` on an outbound copy, while preserving `"disabled"` verbatim,
+leaving `none` unchanged, and keeping stored client settings unchanged.
+
+#### Scenario: Client-requested persistent forwards as disabled
+
+- **WHEN** a client sends a Responses request with `reasoning: {"effort": "persistent"}`
+- **THEN** the forwarded upstream payload uses `reasoning.effort: "disabled"`
+
+#### Scenario: Wire disabled forwards verbatim
+
+- **WHEN** a client sends a Responses request with `reasoning: {"effort": "disabled"}`
+- **THEN** the forwarded upstream payload keeps `reasoning.effort: "disabled"`
+
+#### Scenario: Enforced persistent forwards as disabled
+
+- **GIVEN** an API key configured with `enforcedReasoningEffort: "persistent"`
+- **WHEN** a request is proxied with that API key
+- **THEN** the forwarded upstream payload uses `reasoning.effort: "disabled"`
+- **AND** a `configuration_update` item with `effort: "persistent"` is normalized to `"disabled"` on the outbound payload copy while stored client settings remain `"persistent"`
+- **AND** a `configuration_update` item with `effort: "disabled"` is accepted without conflict and preserved verbatim
+
+#### Scenario: Configuration update persistent forwards as disabled
+
+- **GIVEN** an unrestricted request or an API key allowing `persistent`
+- **WHEN** a client sends a `configuration_update` input item with `reasoning: {"effort": "persistent"}`
+- **THEN** the outbound payload copy carries `reasoning.effort: "disabled"` inside that `configuration_update` item (and at request level when request-level `reasoning.effort` is `persistent`)
+- **AND** adjacent `configuration_update` items already set to `"disabled"` are preserved verbatim without mutating caller input objects
+
 ### Requirement: Source-routed Responses tools are capability-filtered
 
 When forwarding a Responses request to an OpenAI-compatible source, the proxy MUST forward `function` tools unchanged and MUST drop non-`function` tools the
@@ -6268,7 +6346,10 @@ including a `response.failed` payload that carries `response.id` even when
 `response.created` was not observed or an `error` payload with top-level
 `response_id`, a nonterminal `response.*`
 event, downstream sequence/output, another pending request on the shared
-socket, or an earlier replay. If no compatible replacement is available, or
+socket, or an earlier replay other than a completed pre-created WebSocket auth
+refresh on the rejecting account. That auth refresh MUST NOT consume the one account/model rejection
+move; a request MUST NOT make a second account/model rejection move even if it
+later refreshes another account. If no compatible replacement is available, or
 the request is account-bound, the proxy MUST preserve the original upstream
 400 error instead of replacing it with `no_accounts`, `stream_incomplete`, or
 another proxy-generated failure.
@@ -6312,14 +6393,185 @@ another proxy-generated failure.
 
 #### Scenario: accepted or visible request is never replayed
 
-- **WHEN** the account/model unsupported envelope arrives after a response id, a nonterminal response event, downstream sequence/output, or an earlier replay
+- **WHEN** the account/model unsupported envelope arrives after a response id, a nonterminal response event, downstream sequence/output, or an earlier replay other than a completed pre-created WebSocket auth refresh on the rejecting account
 - **THEN** the proxy does not transparently replay the request on another account
+
+#### Scenario: completed WebSocket auth refresh preserves the model move
+
+- **GIVEN** a movable pre-created WebSocket request has refreshed account A and replayed there after an auth failure
+- **WHEN** A rejects the model before accepting the response
+- **THEN** the proxy may move the request once to an eligible account B
+- **AND** a further account/model rejection cannot trigger another move
+
+#### Scenario: reauthentication without refresh does not replenish the model move
+
+- **GIVEN** account A fails authentication and the proxy moves a pre-created WebSocket request to B without completing a forced refresh
+- **WHEN** B rejects the requested model before acceptance
+- **THEN** the proxy does not move the request to a third account
 
 #### Scenario: account-bound request is never migrated
 
 - **WHEN** a rejected request depends on an account-scoped uploaded file or an owner-bound continuation without a verified self-contained fresh replay body
 - **THEN** the proxy does not move the request to another account
 - **AND** it preserves the original upstream rejection
+
+### Requirement: Pre-created WebSocket model rejection retries only movable requests
+
+For exact `model_not_found`, a pre-created WebSocket request MAY use bounded
+replay before `response.created`, visible output, or an accepted ID (with no
+other request pending); the legacy entitlement replay path retains its own
+conditions. Selection MUST require a movable body, keeping non-releasable
+owners pinned. After acceptance, exact `model_not_found` MUST fail closed,
+even when its message matches capacity wording.
+
+#### Scenario: Accepted model_not_found fails closed despite capacity wording
+
+- **GIVEN** a WebSocket turn has already received `response.created`
+- **WHEN** upstream emits exact `model_not_found` whose message says the selected model is at capacity
+- **THEN** exact `model_not_found` precedence applies and the turn surfaces unchanged without capacity replay
+
+#### Scenario: Movable pre-created model rejection retries an eligible account
+
+- **GIVEN** a movable Responses WebSocket request has been sent but has not
+  received `response.created`
+- **AND** account A emits an `error` frame with code `model_not_found`
+- **WHEN** account B is eligible
+- **THEN** the proxy retries once through the existing bounded path on B
+- **AND** it does not emit the rejection from A to the client
+
+#### Scenario: Releasable continuity anchor still moves the follow-up turn
+
+- **GIVEN** a Codex WebSocket session completed its first turn on account A
+- **AND** the follow-up repeats the history, so the proxy anchors it on the
+  completed response and retains the self-contained full resend
+- **WHEN** A emits a pre-created `error` frame with the legacy entitlement
+  message or with code `model_not_found`
+- **THEN** the proxy installs the retained full resend, releases the anchor's
+  owner pin, excludes A and replays once on eligible account B
+- **AND** the client observes only B's response lifecycle
+
+#### Scenario: Turn-state owner keeps its own pre-created model rejection
+
+- **GIVEN** a native turn-state session whose follow-up is owner-bound to
+  account A by the turn state
+- **WHEN** A emits a pre-created `error` frame with the legacy entitlement
+  message or with code `model_not_found`
+- **THEN** the client receives A's original rejection
+- **AND** A is not excluded and no replacement connect is attempted
+
+#### Scenario: Required owner surfaces its own model rejection
+
+- **GIVEN** a WebSocket connect is required to use previous-response owner A
+- **AND** A returns HTTP 404 with code `model_not_found`
+- **WHEN** the connect failure is handled
+- **THEN** the client receives A's original 404 model rejection
+- **AND** account A remains pinned and is not excluded
+- **AND** no account B selection is attempted
+
+#### Scenario: Fresh selection owner retains its connect rejection
+
+- **GIVEN** a fresh WebSocket request carries a non-neutral reasoning item
+- **AND** account A becomes its replay-required owner during selection
+- **WHEN** A returns HTTP 404 `model_not_found` while opening the upstream socket
+- **THEN** the proxy does not select another account
+- **AND** the client receives A's original model rejection
+
+#### Scenario: Input-file owner keeps its original model rejection
+
+- **GIVEN** a pre-created WebSocket request carries an input file owned by
+  account A
+- **WHEN** A returns a terminal `model_not_found` rejection
+- **THEN** the client receives A's original rejection
+- **AND** the owner pin remains and no replacement account is selected
+
+#### Scenario: Temporary refresh preference remains movable
+
+- **GIVEN** a movable request retained a preferred account only for forced
+  refresh and that refresh completed
+- **WHEN** the account emits a pre-created `model_not_found`
+- **THEN** the request follows the bounded movable replay path rather than
+  treating the temporary preference as an owner pin
+- **AND** even after another forced refresh completes, a second
+  account/model rejection cannot trigger a further move
+
+#### Scenario: Reauthentication without refresh does not grant a model move
+
+- **GIVEN** account A fails authentication and the proxy moves a pre-created
+  request to B without completing a forced refresh
+- **WHEN** B rejects the requested model before acceptance
+- **THEN** the proxy does not select a third account
+
+#### Scenario: Exhausted movable rejection retains its envelope
+
+- **GIVEN** a movable pre-created request receives HTTP 404
+  `model_not_found` from its only eligible account
+- **WHEN** bounded replacement selection cannot select another account
+- **THEN** the client receives that original HTTP 404, error code, message,
+  type, and parameter
+
+### Requirement: HTTP bridge preserves exhausted model rejection
+
+An unanchored HTTP bridge request that receives exact `model_not_found` before acceptance MUST use bounded account replay. If no replacement is eligible, the bridge MUST preserve the upstream error envelope instead of returning `stream_incomplete`.
+
+#### Scenario: Exhausted pre-created bridge rejection keeps its envelope
+
+- **GIVEN** an unanchored bridge request receives HTTP 404 `model_not_found` before acceptance
+- **AND** no replacement account is eligible
+- **WHEN** the bridge exhausts bounded replay
+- **THEN** the client receives the original status, code, message, type, and parameter
+
+### Requirement: Movable streams retry pre-acceptance model frames
+
+A Responses stream MAY retry exact `model_not_found` only before `response.created` or visible output, and only for account-neutral dispatches. An upstream top-level `response_id`, upstream nested `response.id`, or dispatch-owner binding MUST suppress cross-account retry; a locally generated fallback ID MUST NOT count as acceptance.
+
+SDK-compatible HTTP SSE normalization MUST preserve the upstream response ID when rewriting a model rejection frame. When bounded failover exhausts in SSE mode, the terminal `response.failed` MUST preserve the latest upstream rejection's code, type, message, and parameter.
+
+#### Scenario: ID-less model rejection frame reaches an eligible sibling
+
+- **GIVEN** a movable, account-neutral stream has not received
+  `response.created` or visible output
+- **AND** account A sends a `model_not_found` frame without either a top-level `response_id` or a nested `response.id`
+- **WHEN** account B is eligible
+- **THEN** the proxy retries on B and forwards B's response
+
+#### Scenario: Accepted response IDs prevent SSE replay
+
+- **GIVEN** account A emits the first `error` or `response.failed` frame with
+  `model_not_found`
+- **AND** the frame carries a non-empty top-level `response_id` or nested
+  `response.id`
+- **WHEN** another eligible account is available
+- **THEN** the proxy does not dispatch the request to another account
+- **AND** SDK-compatible HTTP SSE normalization preserves the original model rejection and accepted response ID
+
+#### Scenario: Dispatch-owned model rejection stays with the selected account
+
+- **GIVEN** account A receives a stream request with an account-bound reasoning item
+- **AND** A emits a pre-visible `model_not_found` error without a response ID
+- **WHEN** account B is otherwise eligible
+- **THEN** the proxy does not dispatch the request to B
+- **AND** the client receives A's original error code, type, message, and parameter
+
+#### Scenario: Exhausted movable rejection preserves the upstream envelope
+
+- **GIVEN** an account-neutral stream receives HTTP 404 `model_not_found` with `type=invalid_request_error` and `param=model`
+- **AND** no replacement account is eligible
+- **WHEN** bounded retry selection is exhausted
+- **THEN** the terminal `response.failed` preserves the original error code, type, message, and parameter
+
+#### Scenario: Later HTTP failure supersedes an earlier model rejection
+
+- **GIVEN** an account-neutral stream receives a pre-acceptance `model_not_found` frame from account A
+- **AND** replacement account B fails with HTTP 503
+- **WHEN** bounded replacement selection is exhausted in SSE mode
+- **THEN** the terminal `response.failed` preserves B's error code, type, message, and parameter, not A's rejection or `no_accounts`
+
+#### Scenario: Only HTTP 500 failures before acceptance
+
+- **GIVEN** every upstream attempt returns HTTP 500 before acceptance
+- **WHEN** retries are exhausted and no replacement account is eligible
+- **THEN** default SSE mode MUST emit `response.failed` with the latest upstream error's code, type, message, and parameter
+- **AND** HTTP-propagating mode MUST return HTTP 500 with that error envelope
 
 ### Requirement: Model-capacity messages are retryable transient failures
 
@@ -8419,6 +8671,60 @@ its representation. This handoff MUST NOT replay the request.
 - **THEN** it remains an error event and ends the stream under the existing policy
 - **AND** SDK mode retains the existing request-context-dependent error conversion
 
+### Requirement: Self-contained Codex context replay envelopes
+The account-neutral fresh-replay validator SHALL recognize `reasoning.context=all_turns` requests containing fully supplied messages and additional-tools bundles with Codex-local UUID labels.
+
+#### Scenario: Classifying local replay labels
+- **WHEN** the replay validator encounters labels on history items
+- **THEN** It SHALL accept canonical UUID labels with `msg_`, `at_`, `fc_`, `fco_`, `ctc_` and `ctco_` prefixes on the corresponding message, additional-tools, function and custom-tool items.
+- **AND** It SHALL also recognize exactly 50 lowercase hexadecimal characters after `msg_` on assistant messages and after `fc_` or `ctc_` on tool calls.
+- **AND** Classification MAY omit these labels and validated transcript metadata from a temporary projection, but MUST NOT rewrite the dispatched body.
+
+#### Scenario: Validating replay metadata
+- **WHEN** the client supplies transcript or client metadata
+- **THEN** Transcript metadata SHALL contain only an optional nonblank `turn_id`, an optional finite nonnegative numeric `create_time`, and an optional nonempty list of nonblank `content_item_kinds`.
+- **AND** The newly accepted client metadata keys SHALL be limited to nonblank string values for `session_id`, `thread_id`, `turn_id`, and `root_turn_id`, in addition to existing permitted keys.
+
+#### Scenario: Checking a namespace declaration
+- **WHEN** the client declares a tool namespace
+- **THEN** Client tool namespaces SHALL contain only a nonblank name, an optional textual description, and a nonempty list of independently validated function or custom tool declarations.
+- **AND** Unknown namespace fields, nested namespaces, and hosted-resource tools within a namespace MUST remain nonportable.
+
+#### Scenario: Applying the existing replay restrictions
+- **WHEN** the proxy considers the request for replay
+- **THEN** Unknown encrypted retained state, stored response/conversation references, input file IDs, container/vector-store references, incomplete tool exchanges, malformed local labels, and unknown metadata fields MUST continue to prevent cross-account replay.
+- **AND** A non-null input item `type` that is not a string MUST make the request ineligible for cross-account replay without raising a classification exception.
+- **AND** This requirement MUST NOT relax strict ownership or bypass API-key account scope, failure settlement or retry exclusions.
+
+#### Scenario: Projecting an authenticated context output
+- **WHEN** classification processes an authenticated context tool output
+- **THEN** Authenticated context tool outputs MAY replace only verified native ciphertext parts in the classification projection.
+- **AND** HTTP streaming and WebSocket request state SHALL carry this verification evidence internally and MUST NOT accept it from client fields.
+- **AND** The upstream request MUST preserve the native ciphertext.
+- **AND** A complete tool exchange with recognized namespace and transcript metadata SHALL remain eligible for the existing replay policy; unverified ciphertext and encrypted reasoning MUST remain fenced.
+
+#### Scenario: Pre-visible quota rejection can change accounts
+- **GIVEN** a fully supplied Codex context request containing only the recognized envelope and client-side tool declarations
+- **WHEN** account A returns HTTP 429 before any output becomes visible
+- **THEN** the existing retry policy may exclude A and submit the unchanged body to eligible account B
+
+#### Scenario: An envelope also contains retained account state
+- **GIVEN** a recognized Codex context envelope containing unverified encrypted retained input or a stored account-specific reference
+- **WHEN** account A is rejected or becomes unavailable
+- **THEN** the proxy does not submit that retained body to account B
+
+#### Scenario: Verified context results survive pre-visible quota rotation
+- **GIVEN** a complete tool exchange containing authenticated context output and no other account-specific state
+- **WHEN** an HTTP or WebSocket request receives a pre-visible quota rejection
+- **THEN** existing retry policy may send the same native ciphertext to another eligible account
+- **AND** the request retains ordinary reservation settlement, file ownership and retry exclusions
+
+#### Scenario: An input item has a non-string type
+- **GIVEN** an `all_turns` request contains an input item with an array or object as its `type`
+- **WHEN** the proxy classifies replay eligibility
+- **THEN** it denies cross-account replay without changing the request body
+- **AND** an ordinary upstream validation rejection reaches the HTTP client without a proxy classification error
+
 ### Requirement: HTTP bridge cleanup ownership survives caller cancellation
 
 Grouped HTTP bridge terminal persistence MUST keep each terminal append barrier and terminal delivery barrier under exactly one strongly owned task until that barrier completes. A barrier MUST NOT be considered released before its callback finishes. If caller cancellation arrives while terminal append, terminal enqueue, or either barrier is pending, the service MUST complete the required terminal delivery and barrier ordering before propagating the original cancellation, and MUST NOT invoke either barrier callback more than once.
@@ -9255,6 +9561,35 @@ downstream websocket ingress requirement.
 - **WHEN** a client connects to a Responses websocket route offering `permessage-deflate`
 - **THEN** the server still negotiates `permessage-deflate` on the client-facing socket
 - **AND** the downstream ingress budget continues to apply to the decompressed message size
+
+### Requirement: Compact owner-miss selection preserves the scoped continuity candidate
+
+On a previous-response owner lookup miss, compact MUST use a known turn-state owner and reject conflicting owners; when neither turn-state nor previous-response ownership is resolved, an account-pinned file request remains strict and MUST fail closed with `previous_response_owner_unavailable`. Only when no known owner or hard continuity boundary blocks fallback MUST compact infer an owner before model and availability filtering. A scoped key uses its assigned accounts. A keyless request or an unscoped key uses the full account pool. Compact MUST require the sole candidate. For zero or multiple candidates, direct compact MUST attempt to settle any reservation it owns without dispatch and return HTTP 502 `previous_response_owner_unavailable` when settlement or fail-safe release succeeds; if both settlement and fail-safe release fail, direct compact MUST return HTTP 502 `usage_settlement_failed` and leave the durable reservation for stale-reservation reclamation. A forwarded bridge receiver rejecting before HTTP 200 MUST return HTTP 502 `previous_response_owner_unavailable` and preserve origin reservation cleanup ownership.
+
+#### Scenario: Routing eligibility hides a possible owner
+
+- **GIVEN** two scoped continuity candidates and only one routable account
+- **WHEN** direct compact cannot resolve the previous response owner
+- **THEN** it returns HTTP 502 with error code `previous_response_owner_unavailable`
+
+#### Scenario: Unconfirmed reservation release on direct compact owner miss
+
+- **GIVEN** a direct compact request with an owned API-key reservation and zero or multiple continuity candidates
+- **WHEN** direct compact cannot resolve the previous response owner and both reservation settlement and fail-safe release fail
+- **THEN** it returns HTTP 502 with error code `usage_settlement_failed` without dispatch
+- **AND** the durable reservation remains accounted for until stale-reservation reclamation
+
+#### Scenario: No possible owner on the forwarded bridge
+
+- **GIVEN** a forwarded terminal compact request with an origin API-key reservation and no continuity candidates
+- **WHEN** the forwarded compact receiver cannot resolve the previous response owner before acknowledging HTTP 200
+- **THEN** it returns HTTP 502 with error code `previous_response_owner_unavailable` and preserves the reservation for origin cleanup
+
+#### Scenario: One possible owner
+
+- **GIVEN** exactly one scoped continuity candidate
+- **WHEN** compact selects an account after the owner lookup misses
+- **THEN** it passes that candidate as the required account for the anchored request
 
 ### Requirement: Compact requests recover from quota-caused previous-response owner loss
 
@@ -11142,7 +11477,7 @@ When a streamed Responses body is cancelled by its response scope (client discon
 
 When a native Codex HTTP bridge or direct WebSocket `response.create` has been accepted upstream — `response.created` and optionally `response.in_progress` were forwarded downstream and no output item, text or tool delta, reasoning prelude, or tool call has been observed — and the turn then fails output-free, the proxy MUST re-send the request exactly once and the client MUST observe a single response lifecycle: exactly one `response.created`, no duplicated `response.in_progress`, and every later frame (including `response.completed` or a second terminal failure) carrying the response id the client already read. The bounded clean-close retry that pre-created requests receive MUST NOT extend an accepted lifecycle to a third send.
 
-An output-free failure is either a terminal `error` / `response.failed` whose normalized code is `server_is_overloaded`, `overloaded_error`, or `model_at_capacity`, or whose message names the selected-model capacity, or, on the direct WebSocket surface, a transport close that is not account-neutral. HTTP bridge transport loss MUST instead follow the zero-event-only requirement below and MUST NOT replay an accepted lifecycle. The terminal MUST NOT name another response and MUST NOT report output items or billed output or reasoning tokens. Quota and rate-limit codes after acceptance MUST keep their stronger classification and MUST NOT be replayed. Anchored continuations without a retry-safe fresh payload, requests sharing the socket with another pending request, and requests whose replay budget is consumed MUST NOT be replayed. The other-pending check MUST be evaluated under the pending lock at the moment the replay is decided, after every await the terminal handling performs, never from a snapshot taken before such an await. The requirement "Direct WebSocket replay never mixes numeric response sequences" is unchanged: a direct WebSocket request whose forwarded prelude carried a finite integer `sequence_number` MUST NOT be replayed, and its capacity terminal or transport close keeps the existing fail-closed handling.
+An output-free failure is either a terminal `error` / `response.failed` whose normalized code is `server_is_overloaded`, `overloaded_error`, or `model_at_capacity`, or whose message names the selected-model capacity, or, on the direct WebSocket surface, a transport close that is not account-neutral. HTTP bridge transport loss MUST instead follow the zero-event-only requirement below and MUST NOT replay an accepted lifecycle. The terminal MUST NOT name another response and MUST NOT report output items or billed output or reasoning tokens. Quota, rate-limit, and exact model-rejection (`model_not_found`) codes after acceptance MUST keep their stronger classification and MUST NOT be replayed. Anchored continuations without a retry-safe fresh payload, requests sharing the socket with another pending request, and requests whose replay budget is consumed MUST NOT be replayed. The other-pending check MUST be evaluated under the pending lock at the moment the replay is decided, after every await the terminal handling performs, never from a snapshot taken before such an await. The requirement "Direct WebSocket replay never mixes numeric response sequences" is unchanged: a direct WebSocket request whose forwarded prelude carried a finite integer `sequence_number` MUST NOT be replayed, and its capacity terminal or transport close keeps the existing fail-closed handling.
 
 The replay MUST capture the client-visible response id and arm prelude suppression before the request's upstream response id is cleared. On the HTTP bridge the replay MUST re-claim the session response-create gate without waiting; when another request holds the gate the upstream terminal MUST be forwarded unchanged. The replay MUST re-acquire shared work admission before sending, and when the request body is account-neutral the failing account MUST be excluded from the replacement selection on the HTTP bridge and on a direct WebSocket whose affinity cannot resolve to a hard sticky owner. A replay that swaps a retry-safe fresh body in for an anchored one MUST re-derive its owner requirement from the fresh body (an account-neutral body releases the anchor owner's pin; an account-bound body keeps it), and the failing account MUST NOT be excluded while the replay is still required to reconnect to it. On the direct WebSocket surface the failing account MUST NOT be excluded either when the request's affinity may resolve to a hard `CODEX_SESSION` owner the request state does not carry -- a `CODEX_SESSION` affinity (bare session header or turn state) or any affinity that consults a raw legacy compatibility row (`legacy_selection_key`) -- because a resolved hard row narrows selection to its owner and excluding that owner fails every re-selection with `hard_affinity_saturated`; such a replay reconnects through selection without an exclusion, exactly as the created-only transport-close replay did before this change. When the fresh body cannot release that pin -- the client supplied the anchor, or the fresh body names an account-scoped upload -- a capacity terminal MUST re-send the anchored body to the account that accepted it and MUST NOT fail the turn closed as `previous_response_owner_unavailable`. The classified capacity code an accepted terminal is replayed under MUST be a transparent replay code (`model_at_capacity` is reported as `server_is_overloaded`). When the request is API-key-backed, the failing account's health write MUST wait for the request's reservation settlement, as for pre-created replays. On the HTTP bridge transport messages MUST NOT replay an accepted turn.
 
@@ -11456,20 +11791,26 @@ When a Responses stream has observed and delivered a terminal event (`response.c
 
 When an authenticated API key has a non-null
 `allowedReasoningEfforts` policy, the proxy MUST derive the client-selected
-effort from an explicit `reasoning.effort` or a supported model alias before
+effort from an explicit `reasoning.effort`, a non-blank `configuration_update`
+effort, a supported model alias, or an enabled provider reasoning alias before
 performing wire-level normalization. Policy values remain exact client-plane
-choices: `xhigh` does not authorize `high`, and `ultra` does not authorize
-`max`, even where their downstream wire forms coincide. If the client-selected
-effort is not in the policy, the
-proxy MUST reject the request before quota reservation, account or source
-selection, or upstream dispatch. The rejection MUST use HTTP 403, OpenAI error type `permission_error`, code
-`reasoning_effort_not_allowed`, and parameter `reasoning.effort`.
+choices: `xhigh` does not authorize `high`, `ultra` does not authorize `max`,
+and `persistent` does not authorize `none`, even where downstream wire forms
+coincide. Because Codex CLI transmits `persistent` on the wire as `disabled`,
+wire `disabled` MUST map to client-plane `persistent` during policy evaluation:
+it MUST be allowed when `persistent` is in `allowedReasoningEfforts` and MUST be
+rejected when `persistent` is absent. If the client-selected effort is not in
+the policy, the proxy MUST reject the request before quota reservation, account
+or source selection, or upstream dispatch. The rejection MUST use HTTP 403,
+OpenAI error type `permission_error`, code `reasoning_effort_not_allowed`, and
+parameter `reasoning.effort`.
 
 The policy MUST apply to Responses, compact Responses, and WebSocket Responses
 requests. Its WebSocket error event MUST preserve the same error code and
 parameter. It MUST evaluate the client-plane effort before existing
-unsupported-effort fallback and `ultra` to `max` upstream-wire aliasing. A
-request that omits an effort MUST retain current default behavior.
+unsupported-effort fallback and `ultra` -> `max` / `persistent` -> `disabled`
+upstream-wire aliasing. A request that omits an effort MUST retain current
+default behavior.
 Applying the policy more than once to the same request, including across a
 signed internal HTTP bridge hop, MUST be idempotent and MUST NOT re-authorize
 an already-normalized wire value as though it were the original client choice.
@@ -11494,6 +11835,19 @@ their unrelated fields do not participate in effort authorization.
 - **WHEN** a Responses request explicitly supplies `reasoning.effort: "max"`
 - **THEN** the proxy returns `403` with code `reasoning_effort_not_allowed`
 - **AND** no API-key quota reservation or upstream request is created
+
+#### Scenario: Wire disabled is authorized when persistent is allowed
+
+- **GIVEN** an API key with `allowedReasoningEfforts: ["low", "persistent"]`
+- **WHEN** a Responses request or `configuration_update` supplies `effort: "disabled"`
+- **THEN** the proxy authorizes the request and forwards `disabled` upstream
+- **AND** a request with `reasoning.effort: "none"` is still rejected with `reasoning_effort_not_allowed`
+
+#### Scenario: Wire disabled and persistent are rejected when persistent is disallowed
+
+- **GIVEN** an API key with `allowedReasoningEfforts: ["low", "medium"]`
+- **WHEN** a Responses request supplies `reasoning.effort: "disabled"` or `"persistent"`
+- **THEN** the proxy rejects the request with HTTP 403 and code `reasoning_effort_not_allowed`
 
 #### Scenario: Alias effort is evaluated as the client-selected value
 
@@ -12422,3 +12776,22 @@ The service MUST accept `output.encrypted_content` in the Responses `include` ar
 
 - **WHEN** a request includes an unsupported selector alongside `output.encrypted_content`
 - **THEN** validation rejects the request
+
+### Requirement: Session-anchored prefix trimming strips only recorded completed outputs
+
+When HTTP bridge or WebSocket session continuity injects `previous_response_id` and trims a verified prefix, it MUST strip only leading items matching that response's recorded completed outputs without emptying `input`, splitting `tool_search` pairs, or altering stored retry counts. It MUST NOT run heuristic `id` trimming on unmatched trailing items or suffixes without recorded outputs.
+
+#### Scenario: Recorded completed outputs trim replayed items and preserve trailing new tool calls
+
+- **WHEN** a session-anchored HTTP bridge or WebSocket follow-up matches the stored input prefix and its suffix begins with outputs completed by the anchored response followed by a new `id`-bearing tool call and output
+- **THEN** the service strips only the matching completed output items before interrupted-output injection and forwards the new tool call and output unchanged
+
+#### Scenario: Unmatched synthetic assistant messages, unproven suffixes, and empty-only suffixes are preserved
+
+- **WHEN** the post-prefix suffix begins with an unmatched synthetic assistant message, reattaches through durable state without recorded in-memory completed outputs, or consists solely of completed outputs that would trim `input` to empty
+- **THEN** the service preserves the unmatched synthetic message, unproven suffix items, or non-empty input unchanged
+
+#### Scenario: Normalized assistant content matches id-less replay without empty annotations
+
+- **WHEN** an upstream assistant message `output_text` part is recorded with `"annotations": []` and the client replays the id-less assistant message after request normalization strips empty annotations
+- **THEN** the recorded content fingerprint matches the normalized replay item and strips it as a completed output

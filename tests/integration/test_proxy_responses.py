@@ -295,6 +295,47 @@ async def test_http_phase_timings_use_observed_upstream_events_and_persist(
             )
 
 
+@pytest.mark.asyncio
+async def test_http_stream_tunnels_outbound_wss_through_configured_proxy(
+    async_client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Capture CONNECT before TLS. The origin is deliberately unresolvable.
+    connections: list[bytes] = []
+
+    async def proxy(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            connections.append(await reader.readuntil(b"\r\n\r\n"))
+            writer.write(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    async with await asyncio.start_server(proxy, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        for name in ("no_proxy", "NO_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"):
+            monkeypatch.delenv(name, raising=False)
+        for name in ("WSS_PROXY", "wss_proxy"):
+            monkeypatch.setenv(name, f"http://127.0.0.1:{port}")
+        settings = await proxy_module.get_settings_cache().get()
+        monkeypatch.setattr(settings, "upstream_stream_transport", "websocket")
+        stream = proxy_client_module.stream_responses(
+            ResponsesRequest(model="gpt-5.2", instructions="", input="probe", stream=True),
+            {"originator": "codex_cli_rs"},
+            "test-bearer",
+            "test-account",
+            base_url="https://origin.invalid/backend-api",
+            upstream_stream_transport_override=settings.upstream_stream_transport,
+            suppress_live_usage=True,
+        )
+        async with asyncio.timeout(5):
+            events = [event async for event in stream]
+    assert len(connections) == 1
+    assert connections[0].startswith(b"CONNECT origin.invalid:443 HTTP/1.1\r\n")
+    assert b"test-bearer" not in connections[0]
+    assert any("response.failed" in event for event in events)
+
+
 def _encode_jwt(payload: dict) -> str:
     raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
     body = base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")

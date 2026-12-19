@@ -419,6 +419,7 @@ Thanks goes to these wonderful people ([emoji key](https://allcontributors.org/e
     <tr>
       <td align="center" valign="top" width="14.28%"><a href="https://github.com/leosanxyz"><img src="https://avatars.githubusercontent.com/u/28820995?v=4?s=100" width="100px;" alt="Leo Sanchez"/><br /><sub><b>Leo Sanchez</b></sub></a><br /><a href="https://github.com/Soju06/codex-lb/commits?author=leosanxyz" title="Code">💻</a> <a href="https://github.com/Soju06/codex-lb/commits?author=leosanxyz" title="Tests">⚠️</a> <a href="https://github.com/Soju06/codex-lb/commits?author=leosanxyz" title="Documentation">📖</a></td>
       <td align="center" valign="top" width="14.28%"><a href="https://github.com/gimgiwer"><img src="https://avatars.githubusercontent.com/u/80977714?v=4?s=100" width="100px;" alt="gimgiwer"/><br /><sub><b>gimgiwer</b></sub></a><br /><a href="https://github.com/Soju06/codex-lb/commits?author=gimgiwer" title="Code">💻</a> <a href="https://github.com/Soju06/codex-lb/commits?author=gimgiwer" title="Tests">⚠️</a></td>
+      <td align="center" valign="top" width="14.28%"><a href="https://github.com/zeroicey"><img src="https://avatars.githubusercontent.com/u/59323300?v=4?s=100" width="100px;" alt="happpy"/><br /><sub><b>happpy</b></sub></a><br /><a href="https://github.com/Soju06/codex-lb/commits?author=zeroicey" title="Code">💻</a> <a href="https://github.com/Soju06/codex-lb/commits?author=zeroicey" title="Tests">⚠️</a></td>
     </tr>
   </tbody>
 </table>

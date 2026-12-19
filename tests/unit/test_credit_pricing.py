@@ -73,7 +73,7 @@ def test_credit_charge_is_bounded_by_integer_storage() -> None:
 
 @pytest.fixture
 def _credit_migration_context(monkeypatch: pytest.MonkeyPatch):
-    migration = import_module("app.db.alembic.versions.20261217_000000_scale_api_key_credit_counters")
+    migration = import_module("app.db.alembic.versions.20261219_000000_scale_api_key_credit_counters")
     engine = create_engine("sqlite://")
     try:
         with engine.begin() as connection:

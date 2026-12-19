@@ -8,8 +8,8 @@ from alembic import op
 from sqlalchemy import Column, String, inspect, text
 from sqlalchemy.engine import Connection
 
-revision = "20261217_000000_scale_api_key_credit_counters"
-down_revision = "20261214_010000_add_account_subscription_info"
+revision = "20261219_000000_scale_api_key_credit_counters"
+down_revision = "20261218_000000_merge_context_and_subscription_heads"
 branch_labels = None
 depends_on = None
 

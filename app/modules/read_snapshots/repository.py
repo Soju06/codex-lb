@@ -12,15 +12,15 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import cast
 
-from sqlalchemy import JSON, delete, func, or_, select, update
+from sqlalchemy import JSON, delete, func, literal_column, or_, select, update
 from sqlalchemy import cast as sql_cast
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.scheduling.leader_election import LeaderElection
 from app.core.types import JsonValue
 from app.core.utils.time import utcnow
+from app.db.dialect_sql import dialect_upsert, is_mysql
 from app.db.models import ReadSnapshot, SchedulerLeader
-from app.modules.accounts.usage_rollup import _insert_fn
 
 MAX_ENTRIES = 64
 # Reserve room for every admitted timezone's three presets even when custom
@@ -66,6 +66,8 @@ async def _database_now(session: AsyncSession) -> datetime:
     if dialect == "sqlite":
         value = (await session.execute(select(func.strftime("%Y-%m-%d %H:%M:%f", "now")))).scalar_one()
         return datetime.fromisoformat(str(value))
+    if is_mysql(dialect):
+        return _utc_naive((await session.execute(select(literal_column("NOW(6)")))).scalar_one())
     clock = func.clock_timestamp()
     return _utc_naive((await session.execute(select(clock))).scalar_one())
 
@@ -96,8 +98,7 @@ class SnapshotRepository:
         self.session = session
 
     async def _insert_missing(self, values: dict[str, object]) -> None:
-        stmt = _insert_fn(self.session)(ReadSnapshot).values(**values)
-        stmt = stmt.on_conflict_do_nothing(index_elements=[ReadSnapshot.snapshot_key])
+        stmt = dialect_upsert(self.session, ReadSnapshot, dict(values), conflict_columns=("snapshot_key",))
         await self.session.execute(stmt)
 
     async def register(

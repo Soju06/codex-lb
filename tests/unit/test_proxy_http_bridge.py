@@ -10072,6 +10072,496 @@ async def test_http_bridge_batched_terminal_state_precedes_spool_finalize(
 
 
 @pytest.mark.asyncio
+async def test_http_bridge_batched_terminal_write_is_fenced_on_persisted_append(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _enable_capture(monkeypatch, enabled=True)
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    request_state = proxy_service._WebSocketRequestState(
+        request_id="req-batched-terminal-fence",
+        response_id="resp-batched-terminal-fence",
+        model="gpt-5.6-sol",
+        service_tier=None,
+        reasoning_effort=None,
+        api_key_reservation=None,
+        started_at=time.monotonic(),
+        event_queue=asyncio.Queue(),
+        transport="http",
+        skip_request_log=True,
+    )
+    request_state.operation_id = "op-batched-terminal-fence"
+    session = _make_bridge_session(
+        key_value="batched-terminal-fence",
+        pending_requests=deque([request_state]),
+        queued_request_count=1,
+    )
+    session.durable_session_id = "durable-batched-terminal-fence"
+    session.durable_owner_epoch = 1
+    order: list[str] = []
+
+    async def append_terminal_event(*args: Any, **kwargs: Any) -> bool:
+        del args
+        assert kwargs["session_id"] == session.durable_session_id
+        order.append("terminal")
+        return True
+
+    async def update_state(*args: Any, **kwargs: Any) -> None:
+        del args
+        order.append("state")
+
+    monkeypatch.setattr(http_bridge_upstream_events_module, "_update_http_bridge_operation_state", update_state)
+    service._http_bridge_operation_event_batcher = cast(
+        Any,
+        SimpleNamespace(append_terminal_event=append_terminal_event),
+    )
+
+    await http_bridge_upstream_events_module._persist_http_bridge_operation_event(
+        service,
+        session,
+        request_state,
+        'data: {"type":"response.completed"}\n\n',
+        terminal=True,
+        terminal_state="completed",
+    )
+
+    assert order == ["terminal", "state"]
+
+
+@pytest.mark.asyncio
+async def test_http_bridge_batched_terminal_state_write_is_skipped_when_append_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _enable_capture(monkeypatch, enabled=True)
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    request_state = proxy_service._WebSocketRequestState(
+        request_id="req-batched-terminal-failed",
+        response_id="resp-batched-terminal-failed",
+        model="gpt-5.6-sol",
+        service_tier=None,
+        reasoning_effort=None,
+        api_key_reservation=None,
+        started_at=time.monotonic(),
+        event_queue=asyncio.Queue(),
+        transport="http",
+        skip_request_log=True,
+    )
+    request_state.operation_id = "op-batched-terminal-failed"
+    session = _make_bridge_session(
+        key_value="batched-terminal-failed",
+        pending_requests=deque([request_state]),
+        queued_request_count=1,
+    )
+    session.durable_session_id = "durable-batched-terminal-failed"
+    session.durable_owner_epoch = 1
+    order: list[str] = []
+
+    async def append_terminal_event(*args: Any, **kwargs: Any) -> bool:
+        del args
+        order.append("terminal")
+        return False
+
+    async def update_state(*args: Any, **kwargs: Any) -> None:
+        del args
+        order.append("state")
+
+    monkeypatch.setattr(http_bridge_upstream_events_module, "_update_http_bridge_operation_state", update_state)
+    service._http_bridge_operation_event_batcher = cast(
+        Any,
+        SimpleNamespace(
+            append_terminal_event=append_terminal_event,
+            settle_terminal_event=AsyncMock(),
+        ),
+    )
+
+    await http_bridge_upstream_events_module._persist_http_bridge_operation_event(
+        service,
+        session,
+        request_state,
+        'data: {"type":"response.completed"}\n\n',
+        terminal=True,
+        terminal_state="completed",
+    )
+
+    # A failed terminal append never reaches the transcript write.
+    assert order == ["terminal"]
+
+
+def _make_capture_request_state(request_id: str) -> proxy_service._WebSocketRequestState:
+    request_state = proxy_service._WebSocketRequestState(
+        request_id=request_id,
+        response_id=f"resp-{request_id}",
+        model="gpt-5.6-sol",
+        service_tier=None,
+        reasoning_effort=None,
+        api_key_reservation=None,
+        started_at=time.monotonic(),
+        event_queue=asyncio.Queue(),
+        transport="http",
+        skip_request_log=True,
+    )
+    request_state.operation_id = f"op-{request_id}"
+    return request_state
+
+
+def _enable_capture(monkeypatch: pytest.MonkeyPatch, *, enabled: bool) -> None:
+    # ``_service_get_settings`` resolves through the service module at call
+    # time (``_service_global_or``), so the capture flag is enabled by
+    # patching the service-module facade the same way every other bridge
+    # settings override does.
+    monkeypatch.setattr(
+        proxy_service,
+        "get_settings",
+        lambda: _make_app_settings(
+            http_responses_session_bridge_complete_transcript_capture_enabled=enabled,
+        ),
+    )
+
+
+def _make_capture_session(request_state: proxy_service._WebSocketRequestState, *, key_value: str):
+    session = _make_bridge_session(
+        key_value=key_value,
+        pending_requests=deque([request_state]),
+        queued_request_count=1,
+    )
+    session.durable_session_id = f"durable-{key_value}"
+    session.durable_owner_epoch = 3
+    return session
+
+
+@pytest.mark.asyncio
+async def test_capture_collector_is_a_noop_while_the_flag_is_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _enable_capture(monkeypatch, enabled=False)
+    request_state = _make_capture_request_state("capture-off")
+    message = {"id": "msg_1", "type": "message", "role": "assistant", "content": "done"}
+    http_bridge_upstream_events_module._record_http_bridge_response_output(
+        request_state,
+        event_type="response.output_item.done",
+        payload={"output_index": 0, "item": message},
+    )
+    http_bridge_upstream_events_module._record_http_bridge_response_output(
+        request_state,
+        event_type="response.completed",
+        payload={"response": {"id": "resp_1", "output": [message]}},
+    )
+
+    assert request_state.response_output_items == []
+    assert request_state.response_output_items_complete is False
+
+
+@pytest.mark.asyncio
+async def test_capture_collector_persists_canonical_terminal_output(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _enable_capture(monkeypatch, enabled=True)
+    request_state = _make_capture_request_state("capture-on")
+    message = {"id": "msg_1", "type": "message", "role": "assistant", "content": "done"}
+    http_bridge_upstream_events_module._record_http_bridge_response_output(
+        request_state,
+        event_type="response.output_item.added",
+        payload={"output_index": 0, "item": message},
+    )
+    http_bridge_upstream_events_module._record_http_bridge_response_output(
+        request_state,
+        event_type="response.output_item.done",
+        payload={"output_index": 0, "item": message},
+    )
+    http_bridge_upstream_events_module._record_http_bridge_response_output(
+        request_state,
+        event_type="response.completed",
+        payload={"response": {"id": "resp_1", "output": [message]}},
+    )
+
+    assert request_state.response_output_items_complete is True
+    assert request_state.response_output_items == [message]
+
+
+@pytest.mark.asyncio
+async def test_capture_collector_recovers_empty_terminal_output_from_indexed_items(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _enable_capture(monkeypatch, enabled=True)
+    request_state = _make_capture_request_state("capture-empty-terminal")
+    message = {"id": "msg_1", "type": "message", "role": "assistant", "content": "done"}
+    http_bridge_upstream_events_module._record_http_bridge_response_output(
+        request_state,
+        event_type="response.output_item.done",
+        payload={"output_index": 0, "item": message},
+    )
+    http_bridge_upstream_events_module._record_http_bridge_response_output(
+        request_state,
+        event_type="response.completed",
+        payload={"response": {"id": "resp_1", "output": []}},
+    )
+
+    assert request_state.response_output_items_complete is True
+    assert request_state.response_output_items == [message]
+
+
+@pytest.mark.asyncio
+async def test_capture_collector_fails_closed_on_malformed_lifecycle_frames(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _enable_capture(monkeypatch, enabled=True)
+    message = {"id": "msg_1", "type": "message", "role": "assistant", "content": "done"}
+    request_state = _make_capture_request_state("capture-invalid")
+    # An unfinished added item cannot be mistaken for a complete transcript.
+    http_bridge_upstream_events_module._record_http_bridge_response_output(
+        request_state,
+        event_type="response.output_item.added",
+        payload={"output_index": 0, "item": message},
+    )
+    http_bridge_upstream_events_module._record_http_bridge_response_output(
+        request_state,
+        event_type="response.completed",
+        payload={"response": {"id": "resp_1", "output": []}},
+    )
+
+    assert request_state.response_output_items_complete is False
+    assert request_state.response_output_items_event_invalid is True
+    assert request_state.response_output_items == []
+
+
+@pytest.mark.asyncio
+async def test_capture_collector_fails_closed_on_duplicate_output_index(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _enable_capture(monkeypatch, enabled=True)
+    message = {"id": "msg_1", "type": "message", "role": "assistant", "content": "done"}
+    request_state = _make_capture_request_state("capture-duplicate")
+    http_bridge_upstream_events_module._record_http_bridge_response_output(
+        request_state,
+        event_type="response.output_item.done",
+        payload={"output_index": 0, "item": message},
+    )
+    http_bridge_upstream_events_module._record_http_bridge_response_output(
+        request_state,
+        event_type="response.output_item.done",
+        payload={"output_index": 0, "item": message},
+    )
+
+    assert request_state.response_output_items_event_invalid is True
+
+
+@pytest.mark.asyncio
+async def test_capture_collector_fails_closed_on_identity_mismatch(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _enable_capture(monkeypatch, enabled=True)
+    added = {"id": "msg_1", "type": "message", "role": "assistant", "content": "done"}
+    replaced = {"id": "msg_2", "type": "message", "role": "assistant", "content": "different"}
+    request_state = _make_capture_request_state("capture-mismatch")
+    http_bridge_upstream_events_module._record_http_bridge_response_output(
+        request_state,
+        event_type="response.output_item.added",
+        payload={"output_index": 0, "item": added},
+    )
+    http_bridge_upstream_events_module._record_http_bridge_response_output(
+        request_state,
+        event_type="response.output_item.done",
+        payload={"output_index": 0, "item": replaced},
+    )
+
+    assert request_state.response_output_items_event_invalid is True
+    assert request_state.response_output_items_by_index == {}
+
+
+@pytest.mark.asyncio
+async def test_capture_persists_terminal_output_when_spool_is_complete(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _enable_capture(monkeypatch, enabled=True)
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    request_state = _make_capture_request_state("capture-persist")
+    message = {"id": "msg_1", "type": "message", "role": "assistant", "content": "done"}
+    request_state.response_output_items = [message]
+    request_state.response_output_items_complete = True
+    session = _make_capture_session(request_state, key_value="capture-persist")
+    update_operation = AsyncMock(return_value=True)
+    service._durable_bridge = cast(
+        Any,
+        SimpleNamespace(
+            update_operation=update_operation,
+            get_operation=AsyncMock(
+                return_value=SimpleNamespace(event_spool_complete=True),
+            ),
+        ),
+    )
+
+    await http_bridge_upstream_events_module._update_http_bridge_operation_state(
+        service,
+        session,
+        request_state,
+        state="completed",
+        response_id="resp-capture-persist",
+    )
+
+    update_operation.assert_awaited_once()
+    update_call = update_operation.await_args
+    assert update_call is not None
+    assert update_call.kwargs["state"] == "completed"
+    assert update_call.kwargs["response_output_items_complete"] is True
+    assert json.loads(update_call.kwargs["response_output_items_json"]) == [message]
+    assert request_state.operation_persisted_response_id == "resp-capture-persist"
+
+
+@pytest.mark.asyncio
+async def test_capture_skips_persistence_when_spool_is_incomplete(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _enable_capture(monkeypatch, enabled=True)
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    request_state = _make_capture_request_state("capture-incomplete-spool")
+    message = {"id": "msg_1", "type": "message", "role": "assistant", "content": "done"}
+    request_state.response_output_items = [message]
+    request_state.response_output_items_complete = True
+    session = _make_capture_session(request_state, key_value="capture-incomplete-spool")
+    update_operation = AsyncMock(return_value=True)
+    service._durable_bridge = cast(
+        Any,
+        SimpleNamespace(
+            update_operation=update_operation,
+            get_operation=AsyncMock(
+                return_value=SimpleNamespace(event_spool_complete=False),
+            ),
+        ),
+    )
+
+    await http_bridge_upstream_events_module._update_http_bridge_operation_state(
+        service,
+        session,
+        request_state,
+        state="completed",
+        response_id="resp-capture-incomplete-spool",
+    )
+
+    update_operation.assert_awaited_once()
+    update_call = update_operation.await_args
+    assert update_call is not None
+    assert update_call.kwargs["response_output_items_json"] is None
+    assert update_call.kwargs["response_output_items_complete"] is False
+
+
+@pytest.mark.asyncio
+async def test_capture_materializes_empty_collector_from_durable_spool(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _enable_capture(monkeypatch, enabled=True)
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    request_state = _make_capture_request_state("capture-materialized")
+    message = {"id": "msg_1", "type": "message", "role": "assistant", "content": "done"}
+    session = _make_capture_session(request_state, key_value="capture-materialized")
+    update_operation = AsyncMock(return_value=True)
+    service._durable_bridge = cast(
+        Any,
+        SimpleNamespace(
+            update_operation=update_operation,
+            get_operation=AsyncMock(
+                return_value=SimpleNamespace(event_spool_complete=True),
+            ),
+            get_operation_events=AsyncMock(
+                return_value=[
+                    'data: {"type":"response.output_item.done","output_index":0,'
+                    '"item":{"id":"msg_1","type":"message","role":"assistant","content":"done"}}\n\n',
+                    'data: {"type":"response.completed","response":{"id":"resp_1","output":[]}}\n\n',
+                ]
+            ),
+        ),
+    )
+
+    await http_bridge_upstream_events_module._update_http_bridge_operation_state(
+        service,
+        session,
+        request_state,
+        state="completed",
+        response_id="resp-capture-materialized",
+    )
+
+    update_operation.assert_awaited_once()
+    update_call = update_operation.await_args
+    assert update_call is not None
+    assert update_call.kwargs["response_output_items_complete"] is True
+    assert json.loads(update_call.kwargs["response_output_items_json"]) == [message]
+
+
+@pytest.mark.asyncio
+async def test_capture_skips_persistence_when_flag_is_off(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _enable_capture(monkeypatch, enabled=False)
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    request_state = _make_capture_request_state("capture-flag-off")
+    message = {"id": "msg_1", "type": "message", "role": "assistant", "content": "done"}
+    request_state.response_output_items = [message]
+    request_state.response_output_items_complete = True
+    session = _make_capture_session(request_state, key_value="capture-flag-off")
+    update_operation = AsyncMock(return_value=True)
+    get_operation = AsyncMock()
+    service._durable_bridge = cast(
+        Any,
+        SimpleNamespace(
+            update_operation=update_operation,
+            get_operation=get_operation,
+        ),
+    )
+
+    await http_bridge_upstream_events_module._update_http_bridge_operation_state(
+        service,
+        session,
+        request_state,
+        state="completed",
+        response_id="resp-capture-flag-off",
+    )
+
+    update_operation.assert_awaited_once()
+    update_call = update_operation.await_args
+    assert update_call is not None
+    assert update_call.kwargs["response_output_items_json"] is None
+    assert update_call.kwargs["response_output_items_complete"] is False
+    get_operation.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_capture_drops_over_bound_transcript_without_truncation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _enable_capture(monkeypatch, enabled=True)
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    request_state = _make_capture_request_state("capture-over-bound")
+    huge = {"id": "msg_1", "type": "message", "role": "assistant", "content": "x" * (8 * 1024 * 1024)}
+    request_state.response_output_items = [huge]
+    request_state.response_output_items_complete = True
+    session = _make_capture_session(request_state, key_value="capture-over-bound")
+    update_operation = AsyncMock(return_value=True)
+    service._durable_bridge = cast(
+        Any,
+        SimpleNamespace(
+            update_operation=update_operation,
+            get_operation=AsyncMock(
+                return_value=SimpleNamespace(event_spool_complete=True),
+            ),
+        ),
+    )
+
+    await http_bridge_upstream_events_module._update_http_bridge_operation_state(
+        service,
+        session,
+        request_state,
+        state="completed",
+        response_id="resp-capture-over-bound",
+    )
+
+    update_operation.assert_awaited_once()
+    update_call = update_operation.await_args
+    assert update_call is not None
+    # An over-bound capture is dropped, never truncated into a partial
+    # transcript marked complete.
+    assert update_call.kwargs["response_output_items_json"] is None
+    assert update_call.kwargs["response_output_items_complete"] is False
+
+
+@pytest.mark.asyncio
 async def test_terminal_append_exception_falls_back_to_live_terminal_delivery() -> None:
     service = proxy_service.ProxyService(cast(Any, nullcontext()))
     event_queue: asyncio.Queue[str | None] = asyncio.Queue()

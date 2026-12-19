@@ -1473,6 +1473,22 @@ class _WebSocketRequestState:
     pending_tool_call_identities: dict[str, str] = field(default_factory=dict)
     downstream_tool_call_identities: dict[str, str] = field(default_factory=dict)
     tool_call_manifest_invalid: bool = False
+    # The terminal response output is retained independently of the SSE event
+    # spool.  It is the assistant side of the durable replay transcript and
+    # is only collected while the gated capture writer is enabled.
+    response_output_items: list[JsonValue] = field(default_factory=list)
+    # Some Codex streams put the canonical output only on output_item.done
+    # events and leave response.completed.response.output empty. Keep the
+    # completed items keyed by output_index until the terminal event arrives.
+    response_output_items_by_index: dict[int, JsonValue] = field(default_factory=dict)
+    # Keep output_item.added indexes so a missing output_item.done cannot be
+    # mistaken for a complete replay transcript at response.completed.
+    response_output_item_added_indexes: set[int] = field(default_factory=set)
+    # Keep the stable identity observed on each added item so a later done
+    # frame cannot replace it with a different output item at the same index.
+    response_output_item_added_identities: dict[int, dict[str, str]] = field(default_factory=dict)
+    response_output_items_event_invalid: bool = False
+    response_output_items_complete: bool = False
     seen_tool_call_keys: dict[ToolCallDedupeKey, None] = field(default_factory=dict)
     completed_output_items: list[_CompletedOutputItemSignature] = field(default_factory=list)
     input_item_count: int = 0

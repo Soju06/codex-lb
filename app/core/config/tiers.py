@@ -66,6 +66,9 @@ SETTING_TIERS: Final[dict[str, Tier]] = {
     # per-image budget, 64 MiB complete-frame budget); explicit false is the
     # documented rollback to the blanket image bypass.
     "http_responses_session_bridge_inline_images_enabled": "T4",
+    # T4 kill switch for the gated transcript-core capture writer; opt-in
+    # because transcripts retain sensitive prompt/output content.
+    "http_responses_session_bridge_complete_transcript_capture_enabled": "T4",
     "http_responses_session_bridge_request_budget_seconds": "T3",
     "http_responses_session_bridge_codex_prewarm_enabled": "T3",
     "http_responses_session_bridge_max_sessions": "T1",

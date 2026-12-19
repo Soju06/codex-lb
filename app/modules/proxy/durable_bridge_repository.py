@@ -3341,6 +3341,8 @@ class DurableBridgeRepository:
         owner_epoch: int,
         state: str,
         response_id: str | None = None,
+        response_output_items_json: str | None = None,
+        response_output_items_complete: bool = False,
     ) -> bool:
         async with sqlite_writer_section():
             owner_exists = await self._session.scalar(
@@ -3358,6 +3360,15 @@ class DurableBridgeRepository:
             values: dict[str, object] = {"state": state, "updated_at": utcnow()}
             if response_id is not None:
                 values["response_id"] = response_id
+            if response_output_items_json is not None:
+                # The terminal append is the spool completeness fence: the
+                # gated capture writer only reaches this path after the
+                # terminal SSE block committed, so a persisted payload is
+                # always marked version 1 and carries its own completeness
+                # flag rather than an unconditional ``true``.
+                values["response_output_items_json"] = response_output_items_json
+                values["response_output_items_complete"] = response_output_items_complete
+                values["transcript_version"] = 1
             result = await self._session.execute(
                 update(HttpBridgeOperationRecord)
                 .where(

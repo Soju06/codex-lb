@@ -1,13 +1,89 @@
 from __future__ import annotations
 
+import json
+
 from app.core.types import JsonValue
 from app.modules.proxy.complete_transcript import (
     deduplicate_exact_replayed_tool_items,
     items_match_for_echo,
+    materialize_output_items_from_events,
     output_item_identities_match,
     output_item_identity,
     output_item_identity_is_valid,
+    terminal_output_is_valid,
 )
+
+
+def test_terminal_output_is_valid_accepts_object_response_with_list_output() -> None:
+    assert terminal_output_is_valid({"id": "resp_1", "output": [{"type": "message"}]})
+    assert terminal_output_is_valid({"id": "resp_1"})
+    assert terminal_output_is_valid({})
+    assert not terminal_output_is_valid(None)
+    assert not terminal_output_is_valid([])
+    assert not terminal_output_is_valid({"output": None})
+    assert not terminal_output_is_valid({"output": {}})
+    assert not terminal_output_is_valid({"output": ["not-an-object"]})
+
+
+def _spool_event(payload: JsonValue) -> str:
+    return f"data: {json.dumps(payload)}\n\n"
+
+
+def _item_event(event_type: str, output_index: int, item: JsonValue) -> str:
+    return _spool_event({"type": event_type, "output_index": output_index, "item": item})
+
+
+def _completed_event(output: JsonValue = []) -> str:
+    return _spool_event({"type": "response.completed", "response": {"id": "resp_1", "output": output}})
+
+
+def test_materializer_recovers_items_from_done_events_with_empty_terminal_output() -> None:
+    message = {"id": "msg_1", "type": "message", "role": "assistant", "content": "done"}
+    events = [
+        _item_event("response.output_item.added", 0, message),
+        _item_event("response.output_item.done", 0, message),
+        _completed_event(),
+    ]
+
+    assert materialize_output_items_from_events(events) == [message]
+
+
+def test_materializer_prefers_terminal_output_when_present_and_consistent() -> None:
+    message = {"id": "msg_1", "type": "message", "role": "assistant", "content": "done"}
+    events = [
+        _item_event("response.output_item.done", 0, message),
+        _completed_event([message]),
+    ]
+
+    assert materialize_output_items_from_events(events) == [message]
+
+
+def test_materializer_fails_closed_on_malformed_or_incomplete_spools() -> None:
+    completed = _completed_event()
+    item = {"id": "m", "type": "message"}
+    in_progress = completed.replace("response.completed", "response.in_progress")
+    # Missing terminal event.
+    assert materialize_output_items_from_events([in_progress]) is None
+    # Unfinished added item.
+    assert materialize_output_items_from_events([_item_event("response.output_item.added", 0, item), completed]) is None
+    # Duplicate output index.
+    duplicate = _item_event("response.output_item.done", 0, item)
+    assert materialize_output_items_from_events([duplicate, duplicate, completed]) is None
+    # Identity mismatch between added and done frames.
+    mismatch = _item_event("response.output_item.done", 0, {"id": "other", "type": "message"})
+    assert (
+        materialize_output_items_from_events([_item_event("response.output_item.added", 0, item), mismatch, completed])
+        is None
+    )
+    # A second terminal completion is a different/corrupt stream.
+    assert materialize_output_items_from_events([completed, completed]) is None
+    # Lifecycle frames after the terminal response belong to a corrupt stream.
+    late_done = _item_event("response.output_item.done", 0, item)
+    assert materialize_output_items_from_events([completed, late_done]) is None
+    # Non-object terminal output.
+    assert materialize_output_items_from_events([_completed_event("nope")]) is None
+    # Comment/keepalive blocks and [DONE] are ignored, not fatal.
+    assert materialize_output_items_from_events([": keepalive", "data: [DONE]\n\n", completed]) == []
 
 
 def test_output_item_identity_collects_stable_fields_and_validates_tool_shapes() -> None:

@@ -65,8 +65,13 @@ max_items = 5
 # switch / documented rollback for the default-on bounded inline-image
 # bridge contract; see the allow-bounded-inline-images-on-bridge openspec
 # change — a routing change on the hot proxy path must be revertible
-# without a deploy, so the flag cannot be a hardcoded default).
-max = 97
+# without a deploy, so the flag cannot be a hardcoded default);
+# 97 -> 98 http_responses_session_bridge_complete_transcript_capture_enabled
+# (T4 kill switch for the gated transcript-core capture writer — the
+# follow-up to add-http-bridge-transcript-core. Transcripts retain
+# sensitive prompt/output content, so persisting them cannot be a default;
+# see the wire-http-bridge-transcript-capture openspec change).
+max = 98
 
 [root_files]
 # Complete allowlist of tracked repository-root entries (files and

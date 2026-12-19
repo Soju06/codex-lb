@@ -49,6 +49,8 @@ def _replace_key(bind: Connection, *, normalized: bool) -> None:
     inspector = sa.inspect(bind)
     old_pk = inspector.get_pk_constraint(_REPORTS)["name"] or f"pk_{_REPORTS}"
     with op.batch_alter_table(_REPORTS, naming_convention={"pk": "pk_%(table_name)s"}) as batch:
+        if not normalized:
+            batch.drop_constraint("fk_report_hourly_model", type_="foreignkey")
         batch.drop_constraint(old_pk, type_="primary")
         batch.drop_column("model" if normalized else "model_id")
         batch.alter_column(

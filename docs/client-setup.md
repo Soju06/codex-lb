@@ -209,6 +209,13 @@ Note: Codex itself does not currently expose a stable documented
 HTTP fallback. Removed `responses_websockets` feature flags are not a
 fail-closed transport control.
 
+If HTTP Responses requests can use an outbound WebSocket, set
+`WSS_PROXY=http://your-proxy:port` in the codex-lb environment as well as
+`HTTPS_PROXY`. The aiohttp path used for HTTP-to-WSS streaming looks up the proxy
+by the upstream URL scheme. With only `HTTPS_PROXY` configured it can try to
+resolve the upstream host directly and fail in a proxy-only Docker network.
+If you also export `wss_proxy`, give it the same value.
+
 Upstream websocket handshakes automatically honor standard proxy environment variables when they are
 present. `wss://` handshakes check `wss_proxy`, `socks_proxy`, `https_proxy`, and `all_proxy`;
 plain `ws://` handshakes also check `ws_proxy` and `http_proxy`. Set

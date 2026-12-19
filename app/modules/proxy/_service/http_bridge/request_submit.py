@@ -73,6 +73,7 @@ from app.core.utils.request_id import (
     reset_request_id,
     set_request_id,
 )
+from app.core.utils.shared_future import _await_cleanup_deferring_cancellation
 from app.core.utils.sse import format_sse_event, parse_sse_data_json
 from app.db.models import DashboardSettings, StickySessionKind
 from app.modules.api_keys.service import (
@@ -3871,15 +3872,6 @@ class _HTTPBridgeRequestSubmitMixin:
         admission_waiter_registered: bool = False,
     ) -> None:
         retire_closed_session = False
-        async with session.pending_lock:
-            if request_enqueued and request_state in session.pending_requests:
-                session.pending_requests.remove(request_state)
-            if counted_in_queue:
-                session.queued_request_count = max(0, session.queued_request_count - 1)
-            if admission_waiter_registered or request_state.admission_waiter_preregistered:
-                session.admission_waiter_count = max(0, session.admission_waiter_count - 1)
-                request_state.admission_waiter_preregistered = False
-            retire_closed_session = session.closed and session.admission_waiter_count == 0
         cleanup_error: BaseException | None = None
         deferred_cancellation: asyncio.CancelledError | None = None
 
@@ -3890,6 +3882,29 @@ class _HTTPBridgeRequestSubmitMixin:
                     deferred_cancellation = exc
             elif cleanup_error is None:
                 cleanup_error = exc
+
+        async def _detach_pending_locked() -> None:
+            nonlocal retire_closed_session
+            async with session.pending_lock:
+                if request_enqueued and request_state in session.pending_requests:
+                    session.pending_requests.remove(request_state)
+                if counted_in_queue:
+                    session.queued_request_count = max(0, session.queued_request_count - 1)
+                if admission_waiter_registered or request_state.admission_waiter_preregistered:
+                    session.admission_waiter_count = max(0, session.admission_waiter_count - 1)
+                    request_state.admission_waiter_preregistered = False
+                retire_closed_session = session.closed and session.admission_waiter_count == 0
+
+        try:
+            pending_lock_cancellation = await _await_cleanup_deferring_cancellation(
+                _detach_pending_locked(),
+                scheduler=scheduler_for(self),
+            )
+        except BaseException as exc:
+            _capture_cleanup_failure(exc)
+        else:
+            if pending_lock_cancellation is not None:
+                _capture_cleanup_failure(pending_lock_cancellation)
 
         try:
             try:
@@ -3924,6 +3939,8 @@ class _HTTPBridgeRequestSubmitMixin:
                                 owner_epoch=session.durable_owner_epoch,
                                 request_fingerprint=request_state.recovery_attempt_fingerprint,
                             )
+                        except asyncio.CancelledError as cancellation:
+                            _capture_cleanup_failure(cancellation)
                         except Exception:
                             logger.warning(
                                 "Failed to roll back pre-dispatch HTTP bridge recovery checkpoint request_id=%s",
@@ -3962,6 +3979,9 @@ class _HTTPBridgeRequestSubmitMixin:
                                     owner_epoch=session.durable_owner_epoch,
                                 )
                             )
+                        except asyncio.CancelledError as cancellation:
+                            rolled_back = False
+                            _capture_cleanup_failure(cancellation)
                         except Exception:
                             rolled_back = False
                             logger.warning(

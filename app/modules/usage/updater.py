@@ -1162,7 +1162,7 @@ class UsageUpdater:
                 cooldown_deadline = plausible_rate_limit_reset_at(account.reset_at, now=now) or (
                     float(account.blocked_at) + RATE_LIMITED_MIN_COOLDOWN_SECONDS
                 )
-                if now < cooldown_deadline and not confirmed_redemption:
+                if now < cooldown_deadline and reset_credit_snapshot is None:
                     return False
             long_window = monthly or secondary
             if primary is None and monthly is None:

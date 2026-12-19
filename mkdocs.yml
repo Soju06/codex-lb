@@ -76,6 +76,7 @@ nav:
       - Docker: deployment/docker.md
       - Kubernetes: deployment/kubernetes.md
       - Remote Access: deployment/remote.md
+      - macOS Dashboard App: deployment/macos-dashboard.md
   - Reference:
       - Settings: reference/settings.md
       - Session Retagging: session-retag.md

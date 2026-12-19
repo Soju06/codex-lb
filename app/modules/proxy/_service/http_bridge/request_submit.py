@@ -4041,7 +4041,12 @@ class _HTTPBridgeRequestSubmitMixin:
                                 account_response_create_lease is not None
                                 and account_response_create_release is not None
                             ):
-                                await account_response_create_release(account_response_create_lease)
+                                account_release_cancellation = await _await_cleanup_deferring_cancellation(
+                                    account_response_create_release(account_response_create_lease),
+                                    scheduler=scheduler_for(self),
+                                )
+                                if account_release_cancellation is not None:
+                                    _capture_cleanup_failure(account_release_cancellation)
                         finally:
                             # The admission this request claimed is ours to hand
                             # back even when the account lease release raised or

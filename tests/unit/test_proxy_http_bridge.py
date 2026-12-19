@@ -34078,6 +34078,8 @@ async def test_http_bridge_submit_cleanup_releases_claim_when_account_release_is
     gate = asyncio.Semaphore(1)
     await gate.acquire()
     release_started = asyncio.Event()
+    allow_release_finish = asyncio.Event()
+    release_completed = False
     admission = cast(Any, SimpleNamespace(release=Mock()))
     lease = proxy_service.AccountLease(
         lease_id="lease-account-release-cancelled",
@@ -34087,8 +34089,10 @@ async def test_http_bridge_submit_cleanup_releases_claim_when_account_release_is
     )
 
     async def release_account_lease(_lease: proxy_service.AccountLease | None) -> None:
+        nonlocal release_completed
         release_started.set()
-        await asyncio.Event().wait()
+        await allow_release_finish.wait()
+        release_completed = True
 
     request_state = proxy_service._WebSocketRequestState(
         request_id="req-pre-dispatch-account-release-cancelled",
@@ -34120,9 +34124,13 @@ async def test_http_bridge_submit_cleanup_releases_claim_when_account_release_is
     )
     await release_started.wait()
     cleanup_task.cancel()
+    await asyncio.sleep(0)
+    allow_release_finish.set()
 
     with pytest.raises(asyncio.CancelledError):
         await cleanup_task
+
+    assert release_completed is True
 
     release_claim.assert_awaited_once()
     claim_call = release_claim.await_args

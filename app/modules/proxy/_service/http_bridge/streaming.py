@@ -234,6 +234,7 @@ from app.modules.proxy._service.support import (
     _signal_propagated_capacity_startup_ready,
     _signal_propagated_capacity_startup_wait,
     _signal_propagated_responses_service_cleanup_ready,
+    _trim_replayed_completed_output_prefix,
     _ttft_event_visible_at,
     _WebSocketRequestState,
     configured_upstream_stream_transport,
@@ -4009,10 +4010,20 @@ class _HTTPBridgeStreamingMixin:
                         recovery_input = cast(list[JsonValue], recovery_payload.input)
                         recovery_anchor_input_count = len(recovery_input)
                         recovery_anchor_input_fingerprint = _fingerprint_input_items(recovery_input)
+                        recovery_suffix = recovery_input[durable_full_resend_anchor_count:]
+                        if (
+                            session.last_completed_output_items
+                            and session.last_completed_output_response_id == durable_lookup.latest_response_id
+                            and durable_lookup.latest_response_id == session.last_completed_response_id
+                        ):
+                            recovery_suffix = _trim_replayed_completed_output_prefix(
+                                recovery_suffix,
+                                session.last_completed_output_items,
+                            )
                         recovery_payload = recovery_payload.model_copy(
                             update={
                                 "previous_response_id": durable_lookup.latest_response_id,
-                                "input": recovery_input[durable_full_resend_anchor_count:],
+                                "input": recovery_suffix,
                             }
                         )
                         recovery_anchor_fence_response_id = durable_lookup.latest_response_id
@@ -4027,6 +4038,8 @@ class _HTTPBridgeStreamingMixin:
                         )
                         if durable_lookup.latest_response_id != session.last_completed_response_id:
                             session.last_pending_tool_calls = {}
+                            session.last_completed_output_items = ()
+                            session.last_completed_output_response_id = None
                         session.last_completed_response_id = durable_lookup.latest_response_id
                         session.last_completed_response_account_id = durable_lookup.account_id
                         session.last_completed_input_count = durable_full_resend_anchor_count
@@ -4385,6 +4398,26 @@ class _HTTPBridgeStreamingMixin:
                     store_context_original_count - stored_count,
                     effective_payload.previous_response_id,
                 )
+                if isinstance(submit_payload.input, list):
+                    trimmed_suffix = cast(list[JsonValue], submit_payload.input)
+                    if (
+                        session.last_completed_output_items
+                        and session.last_completed_output_response_id == effective_payload.previous_response_id
+                        and effective_payload.previous_response_id == session.last_completed_response_id
+                    ):
+                        trimmed_suffix = _trim_replayed_completed_output_prefix(
+                            trimmed_suffix,
+                            session.last_completed_output_items,
+                        )
+                    if trimmed_suffix != submit_payload.input:
+                        submit_payload = submit_payload.model_copy(update={"input": trimmed_suffix})
+                        logger.info(
+                            "store_context_replayed_outputs_trimmed request_id=%s "
+                            "trimmed_to=%s previous_response_id=%s",
+                            request_id,
+                            len(trimmed_suffix),
+                            effective_payload.previous_response_id,
+                        )
             else:
                 logger.warning(
                     "store_context_input_trim_skipped_prefix_mismatch request_id=%s incoming_items=%s "

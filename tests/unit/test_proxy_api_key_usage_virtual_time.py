@@ -90,6 +90,7 @@ def _fake_api_keys_service(
     monkeypatch: pytest.MonkeyPatch,
     *,
     release: Callable[[str], Awaitable[None]] | None = None,
+    fail: Callable[[str], Awaitable[bool]] | None = None,
     touch: Callable[[str], Awaitable[bool]] | None = None,
 ) -> None:
     class FakeApiKeysService:
@@ -99,6 +100,10 @@ def _fake_api_keys_service(
         async def release_usage_reservation(self, reservation_id: str) -> None:
             assert release is not None, "unexpected release"
             await release(reservation_id)
+
+        async def fail_usage_reservation(self, reservation_id: str, **_kwargs: object) -> bool:
+            assert fail is not None, "unexpected failed settlement"
+            return await fail(reservation_id)
 
         async def finalize_usage_reservation(self, reservation_id: str, **_kwargs: object) -> None:
             raise AssertionError(f"unexpected finalize for {reservation_id}")
@@ -240,6 +245,47 @@ async def test_ordering_sensitive_settlement_fallback_is_scheduler_owned(monkeyp
     await scheduler.drain()
     assert not service._background_cleanup_tasks
     assert not scheduler.owned_tasks
+
+
+@pytest.mark.asyncio
+async def test_ordered_charge_wait_expires_while_owned_retry_continues(monkeypatch: pytest.MonkeyPatch) -> None:
+    scheduler = _RecordingVirtualScheduler(VirtualClock())
+    service = _service(scheduler)
+    can_commit = False
+    captured: list[str] = []
+
+    async def fail(reservation_id: str) -> bool:
+        captured.append(reservation_id)
+        if not can_commit:
+            raise RuntimeError("credit settlement temporarily unavailable")
+        return True
+
+    _fake_api_keys_service(monkeypatch, fail=fail)
+    settlement = support._StreamSettlement(status="error", model="gpt-5.5", input_tokens=1, output_tokens=0)
+    foreground = scheduler.create_task(
+        service._settle_stream_api_key_usage(
+            _api_key(), _reservation(), settlement, "req-ordered-charge", wait_for_settlement=True
+        )
+    )
+    try:
+        await scheduler.drain()
+        assert not foreground.done()
+        assert settlement.usage_settlement_transferred
+        await scheduler.advance(1.0)
+        assert foreground.done()
+        assert foreground.result() is False
+        (retry_task,) = service._background_cleanup_tasks
+        assert not retry_task.done()
+        can_commit = True
+        await scheduler.advance(5.0)
+        assert retry_task.result() is True
+        assert len(captured) >= 2
+        assert set(captured) == {"resv-virtual"}
+        assert not service._background_cleanup_tasks
+    finally:
+        can_commit = True
+        await scheduler.advance(5.0)
+        await scheduler.cancel_owned_tasks()
 
 
 @pytest.mark.asyncio

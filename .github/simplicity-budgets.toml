@@ -65,8 +65,10 @@ max_items = 5
 # switch / documented rollback for the default-on bounded inline-image
 # bridge contract; see the allow-bounded-inline-images-on-bridge openspec
 # change — a routing change on the hot proxy path must be revertible
-# without a deploy, so the flag cannot be a hardcoded default).
-max = 97
+# without a deploy, so the flag cannot be a hardcoded default);
+# 97 -> 98 account_bundle_max_bytes (bounds upload/decrypt memory amplification
+# while still permitting large portable account bundles).
+max = 98
 
 [root_files]
 # Complete allowlist of tracked repository-root entries (files and

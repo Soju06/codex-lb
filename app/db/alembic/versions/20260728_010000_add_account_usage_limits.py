@@ -11,6 +11,8 @@ import sqlalchemy as sa
 from alembic import op
 from sqlalchemy.engine import Connection
 
+from app.db.alembic.sqlite_batch import preserve_sqlite_table_indexes
+
 revision = "20260728_010000_add_account_usage_limits"
 down_revision = "20260918_000000_merge_scim_and_overflow_heads"
 branch_labels = None
@@ -48,7 +50,7 @@ def upgrade() -> None:
         return
     constraints = _check_constraint_names(bind)
 
-    with op.batch_alter_table(_TABLE) as batch_op:
+    with preserve_sqlite_table_indexes(bind, _TABLE), op.batch_alter_table(_TABLE) as batch_op:
         if _ENABLED_COLUMN not in columns:
             batch_op.add_column(
                 sa.Column(
@@ -79,7 +81,7 @@ def downgrade() -> None:
         return
     constraints = _check_constraint_names(bind)
 
-    with op.batch_alter_table(_TABLE) as batch_op:
+    with preserve_sqlite_table_indexes(bind, _TABLE), op.batch_alter_table(_TABLE) as batch_op:
         if _ENABLED_REQUIRES_PERCENT_CONSTRAINT in constraints:
             batch_op.drop_constraint(_ENABLED_REQUIRES_PERCENT_CONSTRAINT, type_="check")
         if _RANGE_CONSTRAINT in constraints:

@@ -35,7 +35,6 @@ import type {
   ApiKey,
   ApiKeyUpdateRequest,
   LimitRuleCreate,
-  LimitType,
   ReasoningEffortType,
   ServiceTierType,
   TrafficClass,
@@ -100,6 +99,7 @@ type ApiKeyEditDraft = {
   limitRules: LimitRuleCreate[];
   expiresAt: Date | null;
   applyToCodexModel: boolean;
+  autoEnableAstraNotes: boolean;
   enforcedModel: string;
   enforcedReasoningEffort: string;
   enforcedServiceTier: string;
@@ -118,6 +118,7 @@ function createApiKeyEditDraft(apiKey: ApiKey): ApiKeyEditDraft {
     limitRules: limitsToCreateRules(apiKey),
     expiresAt: parseDate(apiKey.expiresAt),
     applyToCodexModel: apiKey.applyToCodexModel,
+    autoEnableAstraNotes: apiKey.autoEnableAstraNotes,
     enforcedModel: apiKey.enforcedModel || "",
     enforcedReasoningEffort: apiKey.enforcedReasoningEffort || "none",
     enforcedServiceTier: apiKey.enforcedServiceTier || "none",
@@ -168,6 +169,7 @@ function ApiKeyEditForm({ apiKey, busy, onSubmit, onClose }: ApiKeyEditFormProps
       name: values.name,
       allowedModels: draft.selectedModels.length > 0 ? draft.selectedModels : null,
       applyToCodexModel: draft.applyToCodexModel,
+      autoEnableAstraNotes: draft.autoEnableAstraNotes,
       enforcedModel: draft.enforcedModel.trim() ? draft.enforcedModel.trim() : null,
       enforcedReasoningEffort:
         draft.enforcedReasoningEffort === "none" ? null : draft.enforcedReasoningEffort as ReasoningEffortType,
@@ -237,6 +239,24 @@ function ApiKeyEditForm({ apiKey, busy, onSubmit, onClose }: ApiKeyEditFormProps
               </label>
             </div>
 
+            <div className="flex items-start gap-2 rounded-md border p-2 text-sm">
+              <Checkbox
+                id="edit-api-key-astra-notes"
+                className="mt-0.5"
+                checked={draft.autoEnableAstraNotes}
+                onCheckedChange={(checked) => updateDraft({ autoEnableAstraNotes: checked === true })}
+                aria-describedby="edit-api-key-astra-notes-description"
+              />
+              <div className="space-y-1">
+                <label htmlFor="edit-api-key-astra-notes" className="cursor-pointer">
+                  {t("apiKeys.form.astraNotes")}
+                </label>
+                <p id="edit-api-key-astra-notes-description" className="text-xs text-muted-foreground">
+                  {t("apiKeys.form.astraNotesDescription")}
+                </p>
+              </div>
+            </div>
+
             <div className="space-y-1">
               <div className="text-sm font-medium">{t("apiKeys.form.assignedAccounts")}</div>
               <AccountMultiSelect value={draft.selectedAccountIds} onChange={(selectedAccountIds) => updateDraft({ selectedAccountIds })} />
@@ -303,6 +323,7 @@ function ApiKeyEditForm({ apiKey, busy, onSubmit, onClose }: ApiKeyEditFormProps
                   <SelectItem value="xhigh">{t("common.reasoning.xhigh")}</SelectItem>
                   <SelectItem value="max">{t("common.reasoning.max")}</SelectItem>
                   <SelectItem value="ultra">{t("common.reasoning.ultra")}</SelectItem>
+                  <SelectItem value="persistent">{t("common.reasoning.persistent")}</SelectItem>
                 </SelectContent>
               </Select>
             </div>
@@ -426,13 +447,14 @@ function ApiKeyEditForm({ apiKey, busy, onSubmit, onClose }: ApiKeyEditFormProps
 }
 
 function LimitUsageBar({ limit }: { limit: ApiKey["limits"][number] }) {
+  const { t } = useTranslation();
   const isCost = limit.limitType === "cost_usd";
   const percent = limit.maxValue > 0 ? Math.min(100, (limit.currentValue / limit.maxValue) * 100) : 0;
   const current = isCost ? `$${(limit.currentValue / 1_000_000).toFixed(2)}` : formatTokenCount(limit.currentValue);
   const max = isCost ? `$${(limit.maxValue / 1_000_000).toFixed(2)}` : formatTokenCount(limit.maxValue);
-  const typeLabel = LIMIT_TYPE_SHORT[limit.limitType];
-  const windowLabel = limit.limitWindow;
-  const modelLabel = limit.modelFilter || "all";
+  const typeLabel = t(`apiKeys.limitTypes.${limit.limitType}`);
+  const windowLabel = t(`apiKeys.limitWindows.${limit.limitWindow}`);
+  const modelLabel = limit.modelFilter || t("apiKeys.modelSelect.all");
 
   return (
     <div className="rounded border p-1.5">
@@ -453,14 +475,6 @@ function LimitUsageBar({ limit }: { limit: ApiKey["limits"][number] }) {
     </div>
   );
 }
-
-const LIMIT_TYPE_SHORT: Record<LimitType, string> = {
-  total_tokens: "Tokens",
-  input_tokens: "Input",
-  output_tokens: "Output",
-  cost_usd: "Cost",
-  credits: "Credits",
-};
 
 function formatTokenCount(n: number): string {
   if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(1)}B`;

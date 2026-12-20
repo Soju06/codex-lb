@@ -5,7 +5,10 @@ import logging
 from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
-from typing import Generic, Literal, Protocol, TypeVar, assert_never
+from typing import TYPE_CHECKING, Generic, Literal, Protocol, TypeVar, assert_never
+
+if TYPE_CHECKING:
+    from app.modules.proxy._load_balancer.quota_selection import WeeklyQuota
 
 from app.core.balancer import (
     HEALTH_TIER_DRAINING,
@@ -23,6 +26,7 @@ from app.core.balancer import (
     TrafficClass,
     evaluate_health_tier,
     evaluate_routing_pool,
+    reauth_reason_blocks_routing,
     select_account,
 )
 from app.core.balancer.logic import (
@@ -54,6 +58,7 @@ from app.modules.proxy._load_balancer.types import (
     AccountLeaseKind,
     ProbeReservation,
     RuntimeState,
+    filter_states_for_account_caps,
 )
 from app.modules.proxy.account_cache import AccountSelectionCache
 from app.modules.proxy.affinity import _CodexSessionSource
@@ -89,6 +94,8 @@ AccountCapRejectionCallback = Callable[[AccountLeaseKind | None], None]
 
 
 class SelectionInputsProtocol(Protocol):
+    def weekly_used(self, account_id: str) -> float | None: ...
+
     @property
     def accounts(self) -> list[Account]: ...
 
@@ -130,6 +137,167 @@ class SelectionInputsProtocol(Protocol):
 
     @property
     def effective_sticky_mutation_authority_account_ids(self) -> frozenset[str]: ...
+
+    @property
+    def standard_windows(self) -> dict[str, tuple[UsageHistory | None, UsageHistory | None]]: ...
+
+    @property
+    def ignore_standard_quota_status(self) -> bool: ...
+
+    @property
+    def weekly_quota(self) -> dict[str, WeeklyQuota]: ...
+
+    def with_weekly_quota(
+        self,
+        *,
+        accounts: list[Account],
+        weekly_quota: dict[str, WeeklyQuota],
+    ) -> SelectionInputsProtocol: ...
+
+
+@dataclass(frozen=True, slots=True)
+class InitialStickyOwnerLookups:
+    legacy_existing_account_id: str | None = None
+    legacy_abandoned_account_id: str | None = None
+    legacy_owner_conflict: bool = False
+    sticky_seed_account_id: str | None = None
+    initial_sticky_owner_lookup: StickyOwnerLookup | None = None
+
+
+async def lookup_initial_sticky_owners(
+    repo_factory: ProxyRepoFactory,
+    *,
+    sticky_key: str | None,
+    sticky_kind: StickySessionKind | None,
+    sticky_source: _CodexSessionSource | None,
+    sticky_max_age_seconds: int | None,
+    legacy_sticky_key: str | None,
+    legacy_continuity_source: _CodexSessionSource | None,
+    sticky_seed_key: str | None,
+    sticky_seed_kind: StickySessionKind | None,
+    required_account_id: str | None,
+) -> InitialStickyOwnerLookups:
+    needs_owner_lookups = (
+        legacy_sticky_key is not None
+        or (sticky_seed_key is not None and sticky_seed_kind is not None)
+        or (sticky_key is not None and sticky_kind is not None)
+    )
+    if not needs_owner_lookups:
+        return InitialStickyOwnerLookups()
+
+    legacy_existing_account_id: str | None = None
+    legacy_abandoned_account_id: str | None = None
+    sticky_seed_account_id: str | None = None
+    initial_sticky_owner_lookup: StickyOwnerLookup | None = None
+    # One shared session serves the legacy/seed/first-sticky owner
+    # lookups. The SELECTs stay separate on purpose so the per-source
+    # predicate semantics of get_account_id_and_abandonment (tombstone
+    # visibility, max_age handling) are untouched; the saving is the
+    # 2-3 extra pool checkouts + session create/teardown lifecycles
+    # per request. Each later source still starts a fresh read
+    # transaction (release_read_snapshot): on SQLite/WAL the shared
+    # session would otherwise pin one snapshot at the first SELECT
+    # and hide a hard sticky or seed owner committed concurrently
+    # between the reads, letting selection overwrite that mapping.
+    async with repo_factory() as repos:
+        owner_snapshot_pinned = False
+        if legacy_sticky_key is not None:
+            legacy_owner_lookup = await repos.sticky_sessions.get_account_id_and_abandonment(
+                legacy_sticky_key,
+                kind=StickySessionKind.CODEX_SESSION,
+                max_age_seconds=None,
+                continuity_source=legacy_continuity_source or "session_header",
+            )
+            legacy_existing_account_id = legacy_owner_lookup.account_id
+            abandoned_account_id = legacy_owner_lookup.abandoned_account_id
+            if legacy_owner_lookup.continuity_abandoned is True and isinstance(abandoned_account_id, str):
+                legacy_abandoned_account_id = abandoned_account_id
+            if required_account_id is not None and (
+                legacy_existing_account_id is not None and legacy_existing_account_id != required_account_id
+            ):
+                return InitialStickyOwnerLookups(
+                    legacy_existing_account_id=legacy_existing_account_id,
+                    legacy_abandoned_account_id=legacy_abandoned_account_id,
+                    legacy_owner_conflict=True,
+                )
+            owner_snapshot_pinned = True
+        if sticky_seed_key is not None and sticky_seed_kind is not None:
+            if owner_snapshot_pinned:
+                await repos.sticky_sessions.release_read_snapshot()
+            sticky_seed_account_id = await repos.sticky_sessions.get_account_id(
+                sticky_seed_key,
+                kind=sticky_seed_kind,
+            )
+            owner_snapshot_pinned = True
+        if sticky_key is not None and sticky_kind is not None:
+            if owner_snapshot_pinned:
+                await repos.sticky_sessions.release_read_snapshot()
+            initial_sticky_owner_lookup = await repos.sticky_sessions.get_account_id_and_abandonment(
+                sticky_key,
+                kind=sticky_kind,
+                max_age_seconds=sticky_max_age_seconds,
+                continuity_source=sticky_source,
+            )
+    return InitialStickyOwnerLookups(
+        legacy_existing_account_id=legacy_existing_account_id,
+        legacy_abandoned_account_id=legacy_abandoned_account_id,
+        sticky_seed_account_id=sticky_seed_account_id,
+        initial_sticky_owner_lookup=initial_sticky_owner_lookup,
+    )
+
+
+def resolved_hard_sticky_owner_id(
+    *,
+    sticky_key: str | None,
+    sticky_kind: StickySessionKind | None,
+    sticky_source: _CodexSessionSource | None,
+    legacy_sticky_key: str | None,
+    legacy_existing_account_id: str | None,
+    initial_sticky_owner_lookup: StickyOwnerLookup | None,
+    abandon_unavailable_legacy_owner: bool,
+    selection_inputs: SelectionInputsProtocol,
+) -> str | None:
+    if sticky_key is None or sticky_kind is None:
+        return None
+    sticky_existing_is_legacy = isinstance(legacy_existing_account_id, str)
+    sticky_existing_account_id = (
+        legacy_existing_account_id
+        if sticky_existing_is_legacy
+        else (initial_sticky_owner_lookup.account_id if initial_sticky_owner_lookup is not None else None)
+    )
+    if not isinstance(sticky_existing_account_id, str):
+        return None
+    bare_session_key = (
+        sticky_kind == StickySessionKind.CODEX_SESSION
+        and sticky_source == "session_header"
+        and legacy_sticky_key is not None
+        and not sticky_existing_is_legacy
+    )
+    hard_sticky = sticky_existing_is_legacy or (sticky_kind == StickySessionKind.CODEX_SESSION and not bare_session_key)
+    if not hard_sticky:
+        return None
+    if (
+        abandon_unavailable_legacy_owner
+        and sticky_existing_is_legacy
+        and sticky_source in {"session_header", "thread_header"}
+        and legacy_sticky_key is not None
+        and sticky_existing_account_id in selection_inputs.effective_sticky_mutation_authority_account_ids
+    ):
+        owner_account = next(
+            (
+                account
+                for account in (selection_inputs.runtime_accounts or selection_inputs.accounts)
+                if account.id == sticky_existing_account_id
+            ),
+            None,
+        )
+        if owner_account is not None and owner_account.status in {
+            AccountStatus.PAUSED,
+            AccountStatus.RATE_LIMITED,
+            AccountStatus.QUOTA_EXCEEDED,
+        }:
+            return None
+    return sticky_existing_account_id
 
 
 SelectionInputsT = TypeVar("SelectionInputsT", bound=SelectionInputsProtocol)
@@ -182,8 +350,8 @@ def prepare_selection_states(
         latest_primary=selection_inputs.latest_primary,
         latest_secondary=selection_inputs.latest_secondary,
         latest_monthly=selection_inputs.latest_monthly,
-        standard_latest_primary=selection_inputs.standard_latest_primary,
-        standard_latest_secondary=selection_inputs.standard_latest_secondary,
+        standard_latest_primary=getattr(selection_inputs, "standard_latest_primary", None),
+        standard_latest_secondary=getattr(selection_inputs, "standard_latest_secondary", None),
         runtime=owner._runtime,
         now=owner._clock.time(),
         routing_policy_override=selection_inputs.routing_policy_override,
@@ -199,6 +367,8 @@ def prepare_selection_states(
         ),
         model=model,
     )
+    for state in states:
+        state.weekly_subscription_used = selection_inputs.weekly_used(state.account_id)
     if required_account_id is None:
         return states, account_map
     return (
@@ -250,6 +420,7 @@ class StickySelectionOwner(Protocol):
         estimated_tokens: float,
         record_selection: bool = True,
         api_key_id: str | None = None,
+        protected_until: float | None = None,
     ) -> AccountLease: ...
 
     def _record_account_selection_locked(self, account_id: str) -> None: ...
@@ -460,6 +631,7 @@ class StickySelectionRequest(Generic[SelectionInputsT]):
     # owner-lookup session (see load_balancer.select_account). Consumed exactly
     # once; retries re-read fresh ownership evidence through a repo bundle.
     initial_sticky_owner_lookup: StickyOwnerLookup | None = None
+    lease_protected_until: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -500,6 +672,7 @@ class StickySelectionOutcome(Generic[SelectionInputsT]):
     error_code: str | None
     resets_at: int | None = None
     disposition: StickySelectionDisposition = "shared_result"
+    hard_affinity_bound: bool = False
     # Set only alongside ``hard_affinity_saturated`` when the resolved hard
     # owner is one of the caller's own ``exclude_account_ids``
     # (``_hard_affinity_owner_excluded_by_caller``).
@@ -661,6 +834,14 @@ async def run_sticky_selection_path(
             # always has, rather than silently bypassing the ambiguous
             # owner check below.
             sticky_continuity_abandoned = sticky_owner_lookup.continuity_abandoned is True
+            if sticky_source == "history_session" and sticky_continuity_abandoned:
+                # An earlier replica can retire this row. A tombstone cannot
+                # justify choosing a replacement for account-local history.
+                return _direct_error(
+                    account=None,
+                    error_message="Hard affinity owner account is unavailable",
+                    error_code="hard_affinity_saturated",
+                )
             # ``isinstance`` for the same test-double reason as above. The
             # deadline is only ever an optimization hint: None always
             # falls back to today's write-on-every-request refresh
@@ -895,7 +1076,9 @@ async def run_sticky_selection_path(
                     # about an ambiguous conversation owner, not a locality
                     # preference, so a caller cannot waive it.
                     and not reallocate_sticky
-                    and any(state.account_id == sticky_existing_account_id for state in states)
+                    and any(
+                        state.account_id == sticky_existing_account_id and not state.blocks_routing for state in states
+                    )
                     and (
                         pinned_grace_blocked
                         or not any(state.account_id == sticky_existing_account_id for state in selection_states)
@@ -920,19 +1103,21 @@ async def run_sticky_selection_path(
                 # while its persisted status is still recoverable -- keeps its
                 # mapping. Same rule as bare-session cap spillover: serve the
                 # alternate for this request so the conversation returns to
-                # its warm owner next turn. A PAUSED/DEACTIVATED owner or one
-                # outside the request's continuity scope is still rebound.
-                # The PAUSED/DEACTIVATED half of that rule needs no test here:
-                # ``_selectable_accounts`` drops both before ``_build_states``,
-                # so such an owner never reaches ``states`` and this predicate
-                # is already false for it. Only the exclusion arm below can see
-                # an owner outside that filter, and it checks the status.
+                # its warm owner next turn. A PAUSED/DEACTIVATED owner, a
+                # routing-blocked REAUTH_REQUIRED owner, or one outside the
+                # request's continuity scope is still rebound.
+                # ``_selectable_accounts`` drops PAUSED/DEACTIVATED before
+                # ``_build_states``, while routing-blocked REAUTH_REQUIRED
+                # stays in ``states`` with ``state.blocks_routing = True``, so
+                # both arms must check routing-block state explicitly.
                 preserve_reason_request_local = any(
-                    state.account_id == sticky_existing_account_id for state in states
+                    state.account_id == sticky_existing_account_id and not state.blocks_routing for state in states
                 ) or (
                     sticky_existing_account_id in request.exclude_account_ids
                     and any(
-                        account.id == sticky_existing_account_id and account.status in _RECOVERABLE_STATUSES
+                        account.id == sticky_existing_account_id
+                        and account.status in _RECOVERABLE_STATUSES
+                        and not reauth_reason_blocks_routing(account.deactivation_reason)
                         for account in selection_inputs.effective_continuity_owner_candidates
                     )
                 )
@@ -1051,6 +1236,7 @@ async def run_sticky_selection_path(
                 # exceeded, expired reauth) filters the owner out earlier and
                 # still fails closed here.
                 hard_owner_pool=True,
+                now=owner._clock.time(),
             )
             if result.account is None:
                 selection_error_code = result.error_code or "hard_affinity_saturated"
@@ -1255,6 +1441,7 @@ async def run_sticky_selection_path(
                             # persistence commits the admission.
                             record_selection=False,
                             api_key_id=api_key_id,
+                            protected_until=request.lease_protected_until,
                         )
                     if not selected_reserved_probe:
                         # The cursor is a local fairness hint. Publish it while
@@ -1405,8 +1592,38 @@ async def run_sticky_selection_path(
             selected_account_map = {}
             await asyncio.sleep(0)
             continue
+        claim_history_owner = (
+            sticky_source == "history_session"
+            and sticky_existing_account_id is None
+            and not sticky_continuity_abandoned
+            and selected_snapshot is not None
+        )
+        if claim_history_owner:
+            assert selected_snapshot is not None and sticky_key is not None and sticky_kind is not None
+            try:
+                async with owner._repo_factory() as repos:
+                    claimed_owner = await repos.sticky_sessions.insert_if_absent(
+                        sticky_key, selected_snapshot.id, sticky_kind
+                    )
+            except BaseException:
+                await owner.release_account_lease(selected_lease)
+                async with owner._runtime_lock:
+                    owner._release_due_probe_reservation_locked(probe_reservation)
+                raise
+            if claimed_owner != selected_snapshot.id:
+                # Losing the durable claim cancels the provisional probe.
+                # Selection must admit the durable owner before sending.
+                await owner.release_account_lease(selected_lease)
+                async with owner._runtime_lock:
+                    owner._release_due_probe_reservation_locked(probe_reservation)
+                return _direct_error(
+                    account=None,
+                    error_message="Hard affinity owner account is unavailable",
+                    error_code="hard_affinity_saturated",
+                )
         should_persist_sticky_mutation = (
-            sticky_outcome.mutation is not None
+            not claim_history_owner
+            and sticky_outcome.mutation is not None
             and selection_error_code is None
             and (selected_snapshot is not None or result.account is None)
         )
@@ -1610,6 +1827,7 @@ async def run_sticky_selection_path(
         error_message=error_message,
         error_code=selection_error_code,
         resets_at=selection_resets_at,
+        hard_affinity_bound=hard_sticky,
         hard_affinity_owner_excluded=_hard_affinity_owner_excluded_by_caller(
             error_code=selection_error_code,
             owner_account_id=sticky_existing_account_id,
@@ -1771,7 +1989,7 @@ async def _select_with_stickiness(
             usage_exhaustion_states=usage_exhaustion_state_list,
         )
 
-    if not existing and initial_preferred_account_id is not None:
+    if routing_strategy != "weekly_first" and not existing and initial_preferred_account_id is not None:
         initial_preferred = next(
             (state for state in states if state.account_id == initial_preferred_account_id),
             None,
@@ -1821,7 +2039,7 @@ async def _select_with_stickiness(
                     persist_account_id=initial_preferred.account_id,
                 )
 
-    if existing:
+    if routing_strategy != "weekly_first" and existing:
         pinned = next((state for state in states if state.account_id == existing), None)
         if pinned is not None:
             # Retaining the pinned owner persists only to advance
@@ -1899,6 +2117,7 @@ async def _select_with_stickiness(
                 # recover" -- it is gone, and it must fall through to the
                 # unchanged rebind path below so the mapping is released on
                 # this turn rather than held for the isolation window.
+                and not pinned.blocks_routing
                 and pinned.status in _RECOVERABLE_STATUSES
             ):
                 overload_reroute_pool = sticky_owner_isolation_reroute_pool(
@@ -2014,6 +2233,7 @@ async def _select_with_stickiness(
                         routing_costs_by_account_id=routing_costs_by_account_id,
                         allow_usage_exhaustion_error=allow_usage_exhaustion_error,
                         usage_exhaustion_states=usage_exhaustion_states,
+                        now=now,
                     )
                     pool_also_exhausted = pool_best.account is not None and (
                         pool_best.account.account_id == pinned.account_id
@@ -2095,9 +2315,9 @@ async def _select_with_stickiness(
                     )
             elif reallocate_sticky:
                 pending_mutation = _StickyMutation(account_id=None)
-            elif pinned.status not in _RECOVERABLE_STATUSES:
-                # Permanently down (PAUSED/DEACTIVATED) — let the
-                # fallback be persisted to rebind the mapping.
+            elif pinned.blocks_routing or pinned.status not in _RECOVERABLE_STATUSES:
+                # Permanently down (PAUSED/DEACTIVATED or routing-blocked REAUTH_REQUIRED)
+                # — let the fallback be persisted to rebind the mapping.
                 pass
             elif sticky_max_age_seconds is not None:
                 # TTL-based kind (PROMPT_CACHE): preserve the original
@@ -2315,28 +2535,7 @@ async def _persist_sticky_mutation(
     await sticky_repo.upsert(sticky_key, mutation.account_id, kind=sticky_kind)
 
 
-def _filter_states_for_account_caps(
-    states: Iterable[AccountState],
-    *,
-    lease_kind: AccountLeaseKind | None,
-    caps: AccountConcurrencyCaps,
-    stream_reserve_slots: int = 0,
-) -> list[AccountState]:
-    if lease_kind is None:
-        return list(states)
-    filtered: list[AccountState] = []
-    for state in states:
-        if lease_kind == "response_create":
-            cap = caps.response_create_limit
-            if cap > 0 and state.inflight_response_creates >= cap:
-                continue
-        else:
-            cap = caps.stream_limit
-            effective_cap = max(1, cap - max(0, stream_reserve_slots))
-            if cap > 0 and state.inflight_streams >= effective_cap:
-                continue
-        filtered.append(state)
-    return filtered
+_filter_states_for_account_caps = filter_states_for_account_caps
 
 
 def _filter_states_for_usage_limit_and_account_caps(
@@ -2384,7 +2583,7 @@ def _probing_result_requires_recovery_reservation(
     traffic_class: TrafficClass,
     now: float,
 ) -> bool:
-    if routing_strategy in ("sequential_drain", "reset_drain", "single_account"):
+    if routing_strategy in ("sequential_drain", "reset_drain", "single_account", "weekly_first"):
         return False
     if result_account is None or result_account.health_tier != HEALTH_TIER_PROBING:
         return False
@@ -2517,6 +2716,18 @@ def _select_account_preferring_budget_safe(
     all_states = list(states)
     usage_limit_blocked = [state for state in all_states if state.usage_limit_state.blocks_account_use]
     state_list = [state for state in all_states if not state.usage_limit_state.blocks_account_use]
+    if routing_strategy == "weekly_first":
+        return select_account(
+            all_states,
+            now=now,
+            routing_strategy=routing_strategy,
+            traffic_class=traffic_class,
+            ignore_standard_quota=ignore_standard_quota,
+            allow_backoff_fallback=allow_backoff_fallback,
+            hard_owner_pool=hard_owner_pool,
+            allow_usage_exhaustion_error=allow_usage_exhaustion_error,
+            usage_exhaustion_states=usage_exhaustion_states,
+        )
     # Classify before the recovery prepass: select_account resets error_count and
     # last_error_at on the shared states once the error backoff expires, which
     # would erase the error evidence evaluate_health_tier still counts as drain.

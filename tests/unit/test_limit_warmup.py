@@ -77,7 +77,7 @@ def _settings(**overrides: object) -> DashboardSettings:
         "limit_warmup_model": "gpt-5.1-codex-mini",
         "limit_warmup_prompt": "Say OK.",
         "limit_warmup_cooldown_seconds": 3600,
-        "limit_warmup_exhausted_threshold_percent": 99.0,
+        "limit_warmup_exhausted_threshold_percent": 0.0,
         "limit_warmup_idle_threshold_percent": 1.0,
         "limit_warmup_min_available_percent": 100.0,
         "limit_warmup_staggered_idle_enabled": False,
@@ -841,7 +841,7 @@ async def test_reset_warms_after_pre_reset_99_percent_usage() -> None:
 
 
 @pytest.mark.asyncio
-async def test_reset_warms_regardless_of_pre_reset_usage() -> None:
+async def test_zero_threshold_warms_regardless_of_pre_reset_usage() -> None:
     repo = FakeWarmupRepo()
     sender = FakeSender()
     service = LimitWarmupService(repo, FakeRequestLogsRepo(), sender=sender)
@@ -850,7 +850,7 @@ async def test_reset_warms_regardless_of_pre_reset_usage() -> None:
     await _run_after_usage_refresh(
         service,
         accounts=[account],
-        settings=_settings(limit_warmup_exhausted_threshold_percent=99.0),
+        settings=_settings(limit_warmup_exhausted_threshold_percent=0.0),
         before_primary={account.id: _usage(account.id, used_percent=15.0, reset_at=1000)},
         before_secondary={},
         after_primary={account.id: _usage(account.id, used_percent=0, reset_at=2000)},
@@ -859,6 +859,143 @@ async def test_reset_warms_regardless_of_pre_reset_usage() -> None:
 
     assert sender.calls == [(account.id, "gpt-5.1-codex-mini")]
     assert [(row.window, row.reset_at, row.status) for row in repo.rows] == [("primary", 2000, "succeeded")]
+
+
+@pytest.mark.asyncio
+async def test_reset_respects_configured_pre_reset_usage_threshold() -> None:
+    repo = FakeWarmupRepo()
+    sender = FakeSender()
+    service = LimitWarmupService(repo, FakeRequestLogsRepo(), sender=sender)
+    account = _account()
+
+    await service.run_after_usage_refresh(
+        accounts=[account],
+        settings=_settings(limit_warmup_exhausted_threshold_percent=50.0),
+        before_primary={account.id: _usage(account.id, used_percent=15.0, reset_at=1000)},
+        before_secondary={},
+        after_primary={account.id: _usage(account.id, used_percent=0, reset_at=2000)},
+        after_secondary={},
+    )
+
+    assert sender.calls == []
+    assert repo.rows == []
+
+
+@pytest.mark.asyncio
+async def test_reset_accepts_usage_at_configured_threshold() -> None:
+    repo = FakeWarmupRepo()
+    sender = FakeSender()
+    service = LimitWarmupService(repo, FakeRequestLogsRepo(), sender=sender)
+    account = _account()
+
+    await service.run_after_usage_refresh(
+        accounts=[account],
+        settings=_settings(limit_warmup_exhausted_threshold_percent=50.0),
+        before_primary={account.id: _usage(account.id, used_percent=50.0, reset_at=1000)},
+        before_secondary={},
+        after_primary={account.id: _usage(account.id, used_percent=0, reset_at=2000)},
+        after_secondary={},
+    )
+
+    assert sender.calls == [(account.id, "gpt-5.1-codex-mini")]
+    assert [(row.window, row.reset_at, row.status) for row in repo.rows] == [("primary", 2000, "succeeded")]
+
+
+@pytest.mark.asyncio
+async def test_positive_threshold_skips_below_threshold_free_reset_without_prior_attempt() -> None:
+    repo = FakeWarmupRepo()
+    sender = FakeSender()
+    service = LimitWarmupService(repo, FakeRequestLogsRepo(), sender=sender)
+    account = _account()
+    account.plan_type = "free"
+    refresh_started_at = datetime(2026, 9, 8, 12, 0, tzinfo=timezone.utc).replace(tzinfo=None)
+    before_reset_at = int(refresh_started_at.replace(tzinfo=timezone.utc).timestamp()) - 60
+    monthly_reset_at = int(refresh_started_at.replace(tzinfo=timezone.utc).timestamp()) + 43_200 * 60
+
+    await service.run_after_usage_refresh(
+        accounts=[account],
+        settings=_settings(
+            limit_warmup_windows="secondary",
+            limit_warmup_exhausted_threshold_percent=50.0,
+        ),
+        before_primary={},
+        before_secondary={
+            account.id: _usage(
+                account.id,
+                used_percent=15.0,
+                reset_at=before_reset_at,
+                window="monthly",
+                recorded_at=refresh_started_at - timedelta(minutes=5),
+            )
+        },
+        after_primary={},
+        after_secondary={
+            account.id: _usage(
+                account.id,
+                used_percent=0.0,
+                reset_at=monthly_reset_at,
+                window="monthly",
+                recorded_at=refresh_started_at,
+            )
+        },
+        previous_plan_types={account.id: "free"},
+        refresh_started_at=refresh_started_at,
+    )
+
+    assert sender.calls == []
+    assert repo.rows == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prior_used_percent", [None, 0.0], ids=["no-prior-sample", "zero-prior-sample"])
+async def test_initial_free_quota_warms_unused_account_under_positive_threshold(
+    prior_used_percent: float | None,
+) -> None:
+    repo = FakeWarmupRepo()
+    sender = FakeSender()
+    service = LimitWarmupService(repo, FakeRequestLogsRepo(), sender=sender)
+    account = _account()
+    account.plan_type = "free"
+    refresh_started_at = datetime(2026, 9, 8, 12, 0, tzinfo=timezone.utc).replace(tzinfo=None)
+    monthly_reset_at = int(refresh_started_at.replace(tzinfo=timezone.utc).timestamp()) + 43_200 * 60
+    before_secondary = (
+        {}
+        if prior_used_percent is None
+        else {
+            account.id: _usage(
+                account.id,
+                used_percent=prior_used_percent,
+                reset_at=monthly_reset_at,
+                window="monthly",
+                recorded_at=refresh_started_at - timedelta(minutes=1),
+            )
+        }
+    )
+
+    await service.run_after_usage_refresh(
+        accounts=[account],
+        settings=_settings(
+            limit_warmup_windows="secondary",
+            limit_warmup_exhausted_threshold_percent=50.0,
+        ),
+        before_primary={},
+        before_secondary=before_secondary,
+        after_primary={},
+        after_secondary={
+            account.id: _usage(
+                account.id,
+                used_percent=0.0,
+                reset_at=monthly_reset_at,
+                window="monthly",
+                recorded_at=refresh_started_at,
+            )
+        },
+        previous_plan_types={account.id: "free"},
+        refresh_started_at=refresh_started_at,
+    )
+
+    assert sender.calls == [(account.id, "gpt-5.1-codex-mini")]
+    assert [(row.window, row.reset_at, row.status) for row in repo.rows] == [("monthly", monthly_reset_at, "succeeded")]
 
 
 @pytest.mark.asyncio
@@ -896,6 +1033,32 @@ async def test_early_reset_reanchor_uses_sampling_interval() -> None:
 
     assert sender.calls == [(account.id, "gpt-5.1-codex-mini")]
     assert [(row.window, row.reset_at, row.status) for row in repo.rows] == [("primary", 19_000, "succeeded")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("boundary,expected", [(999, False), (1015, True), (1028, True), (1031, False)])
+async def test_warmup_covers_both_request_intervals(boundary: int, expected: bool) -> None:
+    def at(epoch: int) -> datetime:
+        return datetime.fromtimestamp(epoch, timezone.utc).replace(tzinfo=None)
+
+    repo = FakeWarmupRepo()
+    sender = FakeSender()
+    service = LimitWarmupService(repo, FakeRequestLogsRepo(), sender=sender)
+    account = _account()
+    before = _usage(account.id, used_percent=100, reset_at=boundary, recorded_at=at(1000))
+    before.response_received_at = at(1020)
+    after = _usage(account.id, used_percent=0, reset_at=boundary + 18_000, recorded_at=at(1025))
+    after.response_received_at = at(1030)
+    await service.run_after_usage_refresh(
+        accounts=[account],
+        settings=_settings(),
+        before_primary={account.id: before},
+        before_secondary={},
+        after_primary={account.id: after},
+        after_secondary={},
+    )
+    assert len(sender.calls) == int(expected)
+    assert len(repo.rows) == int(expected)
 
 
 @pytest.mark.asyncio
@@ -1622,6 +1785,76 @@ async def test_confirmed_paid_to_free_transition_warms_fresh_monthly_window() ->
 
     assert sender.calls == [(account.id, "gpt-5.1-codex-mini")]
     assert [(row.window, row.reset_at, row.status) for row in repo.rows] == [("monthly", monthly_reset_at, "succeeded")]
+
+
+@pytest.mark.asyncio
+async def test_paid_to_free_transition_respects_pre_reset_usage_threshold() -> None:
+    repo = FakeWarmupRepo()
+    sender = FakeSender()
+    service = LimitWarmupService(repo, FakeRequestLogsRepo(), sender=sender)
+    account = _account()
+    account.plan_type = "free"
+    refresh_started_at = datetime(2026, 8, 18, 18, 8, tzinfo=timezone.utc).replace(tzinfo=None)
+
+    await service.run_after_usage_refresh(
+        accounts=[account],
+        settings=_settings(
+            limit_warmup_windows="secondary",
+            limit_warmup_exhausted_threshold_percent=50.0,
+        ),
+        before_primary={},
+        before_secondary={account.id: _usage(account.id, used_percent=37, reset_at=10_000, window="secondary")},
+        after_primary={},
+        after_secondary={
+            account.id: _usage(
+                account.id,
+                used_percent=0,
+                reset_at=2_000_000_000,
+                window="monthly",
+                recorded_at=refresh_started_at,
+            )
+        },
+        previous_plan_types={account.id: "plus"},
+        refresh_started_at=refresh_started_at,
+    )
+
+    assert sender.calls == []
+    assert repo.rows == []
+
+
+@pytest.mark.asyncio
+async def test_paid_to_free_transition_does_not_use_non_monthly_history_for_threshold() -> None:
+    repo = FakeWarmupRepo()
+    sender = FakeSender()
+    service = LimitWarmupService(repo, FakeRequestLogsRepo(), sender=sender)
+    account = _account()
+    account.plan_type = "free"
+    refresh_started_at = datetime(2026, 8, 18, 18, 8, tzinfo=timezone.utc).replace(tzinfo=None)
+
+    await service.run_after_usage_refresh(
+        accounts=[account],
+        settings=_settings(
+            limit_warmup_windows="secondary",
+            limit_warmup_exhausted_threshold_percent=50.0,
+        ),
+        before_primary={},
+        before_secondary={account.id: _usage(account.id, used_percent=75, reset_at=10_000, window="secondary")},
+        after_primary={},
+        after_secondary={
+            account.id: _usage(
+                account.id,
+                used_percent=0,
+                reset_at=2_000_000_000,
+                window="monthly",
+                recorded_at=refresh_started_at,
+            )
+        },
+        previous_plan_types={account.id: "plus"},
+        refresh_started_at=refresh_started_at,
+    )
+
+    assert sender.calls == []
+    assert repo.rows == []
 
 
 @pytest.mark.asyncio
@@ -2502,3 +2735,376 @@ async def test_recent_attempt_cooldown_does_not_block_distinct_reset() -> None:
 
     assert sender.calls == [(account.id, "gpt-5.1-codex-mini")]
     assert [(row.reset_at, row.status) for row in repo.rows] == [(1000, "failed"), (3000, "succeeded")]
+
+
+def test_staggered_idle_due_sliding_grid_spreads_nonzero_slots() -> None:
+    cohort = ["acc_1", "acc_2", "acc_3", "acc_4"]
+    grid_start = 1_767_222_000  # divisible by 18_000 (5h)
+    due_ticks: list[int] = []
+
+    for offset in range(0, 18_000, 60):
+        now = datetime.fromtimestamp(grid_start + offset, tz=timezone.utc).replace(tzinfo=None)
+        due = limit_warmup_service._staggered_idle_due(
+            "acc_2",
+            cohort,
+            now=now,
+            reset_at=grid_start + offset + 18_000,
+            interval_started_at=now,
+            usage_refresh_interval_seconds=60,
+            window_seconds=18_000,
+            sliding=True,
+        )
+        if due is not None:
+            due_ticks.append(offset)
+
+    assert due_ticks == [4_500]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reset_at_is_absolute", [False, True, None], ids=["relative", "absolute", "legacy"])
+async def test_staggered_idle_sliding_reset_at_fires_nonzero_slot_once_across_60s_ticks(
+    monkeypatch,
+    reset_at_is_absolute: bool | None,
+) -> None:
+    repo = FakeWarmupRepo()
+    sender = FakeSender()
+    service = LimitWarmupService(repo, FakeRequestLogsRepo(), sender=sender)
+    accounts = [_account("acc_1"), _account("acc_2"), _account("acc_3")]
+    target = accounts[1]
+    settings = _settings(
+        limit_warmup_windows="secondary",
+        limit_warmup_staggered_idle_enabled=True,
+        limit_warmup_cooldown_seconds=0,
+    )
+    grid_start = 1_767_222_000
+    fired_offsets: list[int] = []
+    previous_entry: UsageHistory | None = None
+
+    for offset in range(0, 18_000, 60):
+        now = datetime.fromtimestamp(grid_start + offset, tz=timezone.utc).replace(tzinfo=None)
+        monkeypatch.setattr(limit_warmup_service, "utcnow", lambda current=now: current)
+        current_entry = UsageHistory(
+            account_id=target.id,
+            used_percent=0.0,
+            reset_at=grid_start + offset + 18_000,
+            reset_at_is_absolute=reset_at_is_absolute,
+            window="primary",
+            window_minutes=300,
+            recorded_at=now,
+            response_received_at=now,
+        )
+        before_calls = len(sender.calls)
+        await service.run_after_usage_refresh(
+            accounts=[target],
+            stagger_accounts=accounts,
+            settings=settings,
+            before_primary={target.id: previous_entry} if previous_entry is not None else {},
+            before_secondary={},
+            after_primary={target.id: current_entry},
+            after_secondary={},
+            refresh_started_at=now - timedelta(seconds=1),
+            usage_refresh_interval_seconds=60,
+        )
+        if len(sender.calls) > before_calls:
+            fired_offsets.append(offset)
+        previous_entry = current_entry
+
+    assert fired_offsets == [6_000]
+    assert sender.calls == [(target.id, "gpt-5.1-codex-mini")]
+    assert len(repo.rows) == 1
+    assert repo.rows[0].window == "primary_idle"
+    assert repo.rows[0].reset_at == grid_start + 6_000 + 18_000
+
+
+@pytest.mark.asyncio
+async def test_staggered_idle_sliding_reset_at_dedupes_after_real_window_starts(monkeypatch) -> None:
+    repo = FakeWarmupRepo()
+    sender = FakeSender()
+    service = LimitWarmupService(repo, FakeRequestLogsRepo(), sender=sender)
+    accounts = [_account("acc_1"), _account("acc_2"), _account("acc_3")]
+    target = accounts[1]
+    settings = _settings(
+        limit_warmup_windows="secondary",
+        limit_warmup_staggered_idle_enabled=True,
+        limit_warmup_cooldown_seconds=0,
+    )
+    grid_start = 1_767_222_000
+    prestart_epoch = grid_start + 6_000
+    prestart_now = datetime.fromtimestamp(prestart_epoch, tz=timezone.utc).replace(tzinfo=None)
+    established_reset_at = prestart_epoch + 18_000
+
+    monkeypatch.setattr(limit_warmup_service, "utcnow", lambda: prestart_now)
+    sliding_entry = UsageHistory(
+        account_id=target.id,
+        used_percent=0.0,
+        reset_at=established_reset_at,
+        reset_at_is_absolute=False,
+        window="primary",
+        window_minutes=300,
+        recorded_at=prestart_now,
+        response_received_at=prestart_now,
+    )
+    await service.run_after_usage_refresh(
+        accounts=[target],
+        stagger_accounts=accounts,
+        settings=settings,
+        before_primary={},
+        before_secondary={},
+        after_primary={target.id: sliding_entry},
+        after_secondary={},
+        refresh_started_at=prestart_now,
+        usage_refresh_interval_seconds=60,
+    )
+    assert len(sender.calls) == 1
+    assert repo.rows[0].reset_at == established_reset_at
+
+    # Once upstream locks the real 5h window (with minor timestamp jitter) and
+    # elapsed reaches acc_2's slot inside the newly started window, durable
+    # dedupe prevents a second primary_idle attempt.
+    for tick_offset in (60, 6_000, 6_002):
+        tick_now = datetime.fromtimestamp(prestart_epoch + tick_offset, tz=timezone.utc).replace(tzinfo=None)
+        monkeypatch.setattr(limit_warmup_service, "utcnow", lambda current=tick_now: current)
+        fixed_entry = UsageHistory(
+            account_id=target.id,
+            used_percent=0.0,
+            reset_at=established_reset_at + 2,
+            reset_at_is_absolute=True,
+            window="primary",
+            window_minutes=300,
+            recorded_at=tick_now,
+            response_received_at=tick_now,
+        )
+        await service.run_after_usage_refresh(
+            accounts=[target],
+            stagger_accounts=accounts,
+            settings=settings,
+            before_primary={target.id: sliding_entry},
+            before_secondary={},
+            after_primary={target.id: fixed_entry},
+            after_secondary={},
+            refresh_started_at=tick_now,
+            usage_refresh_interval_seconds=60,
+        )
+
+    assert len(sender.calls) == 1
+    assert len(repo.rows) == 1
+
+
+@pytest.mark.asyncio
+async def test_staggered_idle_sliding_reset_at_dedupes_within_long_refresh_grace_window(monkeypatch) -> None:
+    repo = FakeWarmupRepo()
+    sender = FakeSender()
+    service = LimitWarmupService(repo, FakeRequestLogsRepo(), sender=sender)
+    accounts = [_account("acc_1"), _account("acc_2"), _account("acc_3")]
+    target = accounts[1]
+    settings = _settings(
+        limit_warmup_windows="secondary",
+        limit_warmup_staggered_idle_enabled=True,
+        limit_warmup_cooldown_seconds=0,
+    )
+    grid_start = 1_767_222_000
+
+    for offset in (6_000, 6_060):
+        now = datetime.fromtimestamp(grid_start + offset, tz=timezone.utc).replace(tzinfo=None)
+        monkeypatch.setattr(limit_warmup_service, "utcnow", lambda current=now: current)
+        entry = UsageHistory(
+            account_id=target.id,
+            used_percent=0.0,
+            reset_at=grid_start + offset + 18_000,
+            reset_at_is_absolute=False,
+            window="primary",
+            window_minutes=300,
+            recorded_at=now,
+            response_received_at=now,
+        )
+        await service.run_after_usage_refresh(
+            accounts=[target],
+            stagger_accounts=accounts,
+            settings=settings,
+            before_primary={},
+            before_secondary={},
+            after_primary={target.id: entry},
+            after_secondary={},
+            refresh_started_at=now,
+            usage_refresh_interval_seconds=120,
+        )
+
+    assert len(sender.calls) == 1
+    assert len(repo.rows) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("weekly_in_primary", [True, False], ids=["weekly-primary-slot", "weekly-secondary-only"])
+async def test_staggered_idle_mixed_short_and_weekly_cohort_excludes_long_windows(
+    monkeypatch,
+    weekly_in_primary: bool,
+) -> None:
+    grid_start = 1_767_222_000
+    now = datetime.fromtimestamp(grid_start, tz=timezone.utc).replace(tzinfo=None)
+    monkeypatch.setattr(limit_warmup_service, "utcnow", lambda: now)
+    repo = FakeWarmupRepo()
+    sender = FakeSender()
+    service = LimitWarmupService(repo, FakeRequestLogsRepo(), sender=sender)
+    a_weekly = _account("a-weekly")
+    b_short = _account("b-short")
+    c_weekly = _account("c-weekly")
+    d_weekly = _account("d-weekly")
+    accounts = [a_weekly, b_short, c_weekly, d_weekly]
+
+    after_primary: dict[str, UsageHistory] = {
+        b_short.id: UsageHistory(
+            account_id=b_short.id,
+            used_percent=0.0,
+            reset_at=grid_start + 18_000,
+            reset_at_is_absolute=False,
+            window="primary",
+            window_minutes=300,
+            recorded_at=now,
+            response_received_at=now,
+        )
+    }
+    after_secondary: dict[str, UsageHistory] = {}
+    for weekly in (a_weekly, c_weekly, d_weekly):
+        weekly_entry = UsageHistory(
+            account_id=weekly.id,
+            used_percent=0.0,
+            reset_at=grid_start + 604_800,
+            window="primary" if weekly_in_primary else "secondary",
+            window_minutes=10_080,
+            recorded_at=now,
+            response_received_at=now,
+        )
+        if weekly_in_primary:
+            after_primary[weekly.id] = weekly_entry
+        else:
+            after_secondary[weekly.id] = weekly_entry
+
+    await service.run_after_usage_refresh(
+        accounts=accounts,
+        settings=_settings(
+            limit_warmup_windows="secondary",
+            limit_warmup_staggered_idle_enabled=True,
+        ),
+        before_primary={},
+        before_secondary={},
+        after_primary=after_primary,
+        after_secondary=after_secondary,
+        refresh_started_at=now,
+        usage_refresh_interval_seconds=60,
+    )
+
+    assert sender.calls == [(b_short.id, "gpt-5.1-codex-mini")]
+    assert [(row.account_id, row.window) for row in repo.rows] == [(b_short.id, "primary_idle")]
+
+
+@pytest.mark.asyncio
+async def test_staggered_idle_mixed_cohort_recomputes_slots_for_multiple_short_accounts(monkeypatch) -> None:
+    grid_start = 1_767_222_000
+    repo = FakeWarmupRepo()
+    sender = FakeSender()
+    service = LimitWarmupService(repo, FakeRequestLogsRepo(), sender=sender)
+    a_weekly = _account("a-weekly")
+    b_short = _account("b-short")
+    c_weekly = _account("c-weekly")
+    d_short = _account("d-short")
+    accounts = [a_weekly, b_short, c_weekly, d_short]
+    settings = _settings(
+        limit_warmup_windows="secondary",
+        limit_warmup_staggered_idle_enabled=True,
+        limit_warmup_cooldown_seconds=0,
+    )
+
+    # With weekly accounts excluded, d-short is index 1 of 2 -> slot offset 9_000s,
+    # NOT 13_500s (index 3 of 4). Verify it does not fire at 13_500s and fires at 9_000s.
+    for offset, expected_fired in ((4_500, []), (9_000, [d_short.id]), (13_500, [])):
+        now = datetime.fromtimestamp(grid_start + offset, tz=timezone.utc).replace(tzinfo=None)
+        monkeypatch.setattr(limit_warmup_service, "utcnow", lambda current=now: current)
+        before_calls = len(sender.calls)
+        after_primary = {
+            short.id: UsageHistory(
+                account_id=short.id,
+                used_percent=0.0,
+                reset_at=grid_start + offset + 18_000,
+                reset_at_is_absolute=False,
+                window="primary",
+                window_minutes=300,
+                recorded_at=now,
+                response_received_at=now,
+            )
+            for short in (b_short, d_short)
+        }
+        after_primary.update(
+            {
+                weekly.id: UsageHistory(
+                    account_id=weekly.id,
+                    used_percent=0.0,
+                    reset_at=grid_start + offset + 604_800,
+                    window="primary",
+                    window_minutes=10_080,
+                    recorded_at=now,
+                    response_received_at=now,
+                )
+                for weekly in (a_weekly, c_weekly)
+            }
+        )
+        await service.run_after_usage_refresh(
+            accounts=[d_short],
+            stagger_accounts=accounts,
+            settings=settings,
+            before_primary={},
+            before_secondary={},
+            after_primary=after_primary,
+            after_secondary={},
+            refresh_started_at=now - timedelta(seconds=1),
+            usage_refresh_interval_seconds=60,
+        )
+        new_calls = [account_id for account_id, _ in sender.calls[before_calls:]]
+        assert new_calls == expected_fired
+
+
+@pytest.mark.asyncio
+async def test_staggered_idle_fixed_reset_at_keeps_account_window_anchor(monkeypatch) -> None:
+    """Non-sliding fixed reset_at values continue to anchor to reset_at - window_seconds
+    rather than snapping to the wall-clock grid."""
+    repo = FakeWarmupRepo()
+    sender = FakeSender()
+    service = LimitWarmupService(repo, FakeRequestLogsRepo(), sender=sender)
+    accounts = [_account("acc_1"), _account("acc_2"), _account("acc_3")]
+    target = accounts[1]
+    settings = _settings(
+        limit_warmup_windows="secondary",
+        limit_warmup_staggered_idle_enabled=True,
+        limit_warmup_cooldown_seconds=3600,
+    )
+    # Choose a fixed window starting 2_000s after a wall-clock grid boundary so
+    # account-window slot (8_000) is distinct from wall-clock grid slot (6_000).
+    grid_start = 1_767_222_000
+    fixed_reset_at = grid_start + 2_000 + 18_000
+
+    for offset, expected_count in ((6_000, 0), (8_000, 1)):
+        now = datetime.fromtimestamp(grid_start + offset, tz=timezone.utc).replace(tzinfo=None)
+        monkeypatch.setattr(limit_warmup_service, "utcnow", lambda current=now: current)
+        entry = UsageHistory(
+            account_id=target.id,
+            used_percent=0.0,
+            reset_at=fixed_reset_at,
+            reset_at_is_absolute=True,
+            window="primary",
+            window_minutes=300,
+            recorded_at=now,
+            response_received_at=now,
+        )
+        await service.run_after_usage_refresh(
+            accounts=[target],
+            stagger_accounts=accounts,
+            settings=settings,
+            before_primary={},
+            before_secondary={},
+            after_primary={target.id: entry},
+            after_secondary={},
+            refresh_started_at=now,
+            usage_refresh_interval_seconds=60,
+        )
+        assert len(sender.calls) == expected_count
+
+    assert repo.rows[0].reset_at == fixed_reset_at

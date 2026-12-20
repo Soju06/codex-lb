@@ -1,10 +1,14 @@
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING
 
 from app.db.models import Account, AdditionalUsageHistory, UsageHistory
 from app.modules.proxy._load_balancer.sticky_selection import SelectionInputsProtocol
 from app.modules.quota_planner.logic import PlannerSettings
+
+if TYPE_CHECKING:
+    from app.modules.proxy._load_balancer.quota_selection import StandardQuotaWindows, WeeklyQuota
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,6 +38,21 @@ class SelectionInputs(SelectionInputsProtocol):
     # C2-3 resilience toggles: resolved once per selection from the dashboard
     # snapshot passed to ``select_account``; None = inherit the env alias.
     soft_drain_enabled: bool | None = None
+    # Standard quota stays independent of model-specific usage windows.
+    standard_windows: StandardQuotaWindows = field(default_factory=dict)
+    weekly_quota: dict[str, WeeklyQuota] = field(default_factory=dict)
+
+    def weekly_used(self, account_id: str) -> float | None:
+        quota = self.weekly_quota.get(account_id)
+        return quota.used if quota else None
+
+    def with_weekly_quota(
+        self,
+        *,
+        accounts: list[Account],
+        weekly_quota: dict[str, WeeklyQuota],
+    ) -> SelectionInputs:
+        return replace(self, accounts=accounts, weekly_quota=weekly_quota)
 
     @property
     def effective_continuity_owner_candidates(self) -> list[Account]:

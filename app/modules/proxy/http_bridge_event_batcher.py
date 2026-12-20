@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from dataclasses import dataclass
+from collections import OrderedDict
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from app.core.config.settings import get_settings
@@ -12,6 +14,7 @@ from app.modules.proxy.durable_bridge_repository import DurableBridgeOperationEv
 logger = logging.getLogger("app.modules.proxy.http_bridge_event_batcher")
 
 _TERMINAL_APPEND_TIMEOUT_SECONDS = 1.0
+_MAX_ADVANCED_SESSION_EPOCHS = 4096
 
 
 @dataclass(frozen=True, slots=True)
@@ -27,6 +30,8 @@ class _PendingOperationEvent:
 class TerminalOperationEventAppendResult:
     persisted: bool
     settlement_required: bool = False
+    owner_epoch: int | None = field(default=None, compare=False)
+    dropped: bool = field(default=False, compare=False)
 
     def __bool__(self) -> bool:
         return self.persisted
@@ -99,6 +104,8 @@ class HttpBridgeOperationEventBatcher:
         self._terminal_append_timeout_seconds = terminal_append_timeout_seconds
         self._pending: dict[str, list[_PendingOperationEvent]] = {}
         self._contexts: dict[str, _PendingOperationEvent] = {}
+        self._advanced_session_epochs: OrderedDict[tuple[str, str], int] = OrderedDict()
+        self._active_session_refs: dict[tuple[str, str], int] = {}
         self._dropped_operations: set[str] = set()
         self._closing_operations: set[str] = set()
         # Attempt token per operation. A terminal append that outlived its
@@ -130,14 +137,18 @@ class HttpBridgeOperationEventBatcher:
         terminal: bool = False,
     ) -> None:
         self._ensure_task()
-        pending = _PendingOperationEvent(
-            operation_id=operation_id,
-            session_id=session_id,
-            instance_id=instance_id,
-            owner_epoch=owner_epoch,
-            event_text=event_text,
-        )
         async with self._lock:
+            effective_epoch = max(
+                owner_epoch,
+                self._advanced_session_epochs.get((session_id, instance_id), owner_epoch),
+            )
+            pending = _PendingOperationEvent(
+                operation_id=operation_id,
+                session_id=session_id,
+                instance_id=instance_id,
+                owner_epoch=effective_epoch,
+                event_text=event_text,
+            )
             self._contexts.setdefault(operation_id, pending)
             if terminal:
                 self._closing_operations.add(operation_id)
@@ -162,6 +173,66 @@ class HttpBridgeOperationEventBatcher:
         self._wake.set()
         if terminal:
             await self.flush_operation(operation_id=operation_id)
+
+    async def advance_session_owner_epoch(
+        self,
+        *,
+        session_id: str,
+        instance_id: str,
+        previous_owner_epoch: int,
+        new_owner_epoch: int,
+    ) -> None:
+        """Advance buffered operation owner_epoch after same-instance successor claim."""
+        if new_owner_epoch <= previous_owner_epoch:
+            return
+        async with self._lock:
+            key = (session_id, instance_id)
+            existing = self._advanced_session_epochs.get(key)
+            self._advanced_session_epochs[key] = (
+                max(existing, new_owner_epoch) if existing is not None else new_owner_epoch
+            )
+            self._advanced_session_epochs.move_to_end(key)
+            while len(self._advanced_session_epochs) > _MAX_ADVANCED_SESSION_EPOCHS:
+                self._advanced_session_epochs.popitem(last=False)
+            for op_id, ctx in list(self._contexts.items()):
+                if (
+                    ctx.session_id == session_id
+                    and ctx.instance_id == instance_id
+                    and ctx.owner_epoch <= previous_owner_epoch
+                ):
+                    self._contexts[op_id] = replace(ctx, owner_epoch=new_owner_epoch)
+            for op_id, items in self._pending.items():
+                for idx, item in enumerate(items):
+                    if (
+                        item.session_id == session_id
+                        and item.instance_id == instance_id
+                        and item.owner_epoch <= previous_owner_epoch
+                    ):
+                        items[idx] = replace(item, owner_epoch=new_owner_epoch)
+
+    async def forget_session_owner_epoch(
+        self,
+        *,
+        session_id: str,
+        instance_id: str,
+        max_owner_epoch: int,
+    ) -> None:
+        """Reclaim a remembered epoch advance once no writers or finalizers still reference it."""
+        key = (session_id, instance_id)
+        async with self._lock:
+            if self._active_session_refs.get(key, 0) > 0:
+                return
+            if any(ctx.session_id == session_id and ctx.instance_id == instance_id for ctx in self._contexts.values()):
+                return
+            if any(
+                item.session_id == session_id and item.instance_id == instance_id
+                for items in self._pending.values()
+                for item in items
+            ):
+                return
+            stored = self._advanced_session_epochs.get(key)
+            if stored is not None and stored <= max_owner_epoch:
+                self._advanced_session_epochs.pop(key, None)
 
     def _ensure_task(self) -> None:
         if self._task is None or self._task.done():
@@ -204,13 +275,21 @@ class HttpBridgeOperationEventBatcher:
             async with self._lock:
                 if operation_id in self._dropped_operations:
                     return
+                current_context = self._contexts.get(operation_id)
             try:
                 events = [
                     DurableBridgeOperationEventInput(
                         operation_id=item.operation_id,
                         session_id=item.session_id,
                         instance_id=item.instance_id,
-                        owner_epoch=item.owner_epoch,
+                        owner_epoch=(
+                            current_context.owner_epoch
+                            if current_context is not None
+                            and current_context.session_id == item.session_id
+                            and current_context.instance_id == item.instance_id
+                            and current_context.owner_epoch > item.owner_epoch
+                            else item.owner_epoch
+                        ),
                         event_text=item.event_text,
                     )
                     for item in batch
@@ -289,23 +368,36 @@ class HttpBridgeOperationEventBatcher:
         state: str,
         expected_recovery_dispatch_count: int | None = None,
         response_id: str | None = None,
+        await_handoff: Callable[[], Awaitable[None]] | None = None,
     ) -> TerminalOperationEventAppendResult:
         """Drain queued events and atomically append the terminal outcome."""
         async with self._lock:
-            self._contexts.setdefault(
-                operation_id,
-                _PendingOperationEvent(
+            effective_epoch = max(
+                owner_epoch,
+                self._advanced_session_epochs.get((session_id, instance_id), owner_epoch),
+            )
+            existing_context = self._contexts.get(operation_id)
+            if (
+                existing_context is None
+                or existing_context.session_id != session_id
+                or existing_context.instance_id != instance_id
+                or existing_context.owner_epoch < effective_epoch
+            ):
+                self._contexts[operation_id] = _PendingOperationEvent(
                     operation_id=operation_id,
                     session_id=session_id,
                     instance_id=instance_id,
-                    owner_epoch=owner_epoch,
+                    owner_epoch=effective_epoch,
                     event_text=event_text,
-                ),
-            )
+                )
+            else:
+                effective_epoch = existing_context.owner_epoch
             self._closing_operations.add(operation_id)
             self._attempt_counter += 1
             attempt = self._attempt_counter
             self._operation_attempts[operation_id] = attempt
+            session_key = (session_id, instance_id)
+            self._active_session_refs[session_key] = self._active_session_refs.get(session_key, 0) + 1
         append_task = asyncio.create_task(
             self._append_terminal_event_unbounded(
                 operation_id=operation_id,
@@ -315,6 +407,7 @@ class HttpBridgeOperationEventBatcher:
                 expected_recovery_dispatch_count=expected_recovery_dispatch_count,
                 response_id=response_id,
                 attempt=attempt,
+                session_key=session_key,
             ),
             name=f"http-bridge-terminal-spool-{operation_id}",
         )
@@ -326,7 +419,6 @@ class HttpBridgeOperationEventBatcher:
                 timeout=max(self._terminal_append_timeout_seconds, 0.0),
             )
         except asyncio.CancelledError:
-            append_task.cancel()
             await self._clear_operation(operation_id, attempt=attempt)
             raise
         if append_task in done:
@@ -342,12 +434,21 @@ class HttpBridgeOperationEventBatcher:
                     operation_id=operation_id,
                     session_id=session_id,
                     instance_id=instance_id,
-                    owner_epoch=owner_epoch,
+                    owner_epoch=(
+                        append_result.owner_epoch if append_result.owner_epoch is not None else effective_epoch
+                    ),
                     expected_state=state,
+                    await_handoff=await_handoff,
                 )
             return append_result
 
-        append_task.cancel()
+        # Leave the append running; ``_terminal_append_tasks`` owns it until it
+        # commits or fails under busy_timeout. Cancelling it here lands inside
+        # a statement or commit under ``sqlite_writer_section()``: SQLAlchemy
+        # invalidates the connection mid-statement and the aiosqlite handle can
+        # keep its write transaction open, so every later writer fails with
+        # ``database is locked`` (issue #1981). Fallback settlement refuses or
+        # overwrites a late commit through ``terminal_append_phase``.
         await self._clear_operation(operation_id, attempt=attempt)
         logger.info(
             "Timed out persisting HTTP bridge terminal transcript operation_id=%s timeout_seconds=%.1f",
@@ -369,22 +470,29 @@ class HttpBridgeOperationEventBatcher:
         expected_recovery_dispatch_count: int | None,
         response_id: str | None,
         attempt: int,
+        session_key: tuple[str, str],
     ) -> TerminalOperationEventAppendResult:
         try:
+            async with self._lock:
+                if self._operation_attempts.get(operation_id) != attempt:
+                    return TerminalOperationEventAppendResult(persisted=False, settlement_required=True)
             await self.flush_pending_operation(operation_id=operation_id)
             async with self._lock:
+                if self._operation_attempts.get(operation_id) != attempt:
+                    return TerminalOperationEventAppendResult(persisted=False, settlement_required=True)
                 context = self._contexts.get(operation_id)
                 dropped = operation_id in self._dropped_operations
             if context is None:
-                return TerminalOperationEventAppendResult(persisted=False, settlement_required=True)
+                return TerminalOperationEventAppendResult(persisted=False, settlement_required=True, dropped=dropped)
             if dropped:
-                return TerminalOperationEventAppendResult(persisted=False, settlement_required=True)
+                return TerminalOperationEventAppendResult(persisted=False, settlement_required=True, dropped=True)
+            write_epoch = context.owner_epoch
             if self._spool_format == HTTP_BRIDGE_SPOOL_FORMAT_CHUNKS_V2:
                 persisted = await self._durable_bridge.append_terminal_operation_chunk(
                     operation_id=operation_id,
                     session_id=context.session_id,
                     instance_id=context.instance_id,
-                    owner_epoch=context.owner_epoch,
+                    owner_epoch=write_epoch,
                     event_text=event_text,
                     max_bytes=max_bytes,
                     state=state,
@@ -397,7 +505,7 @@ class HttpBridgeOperationEventBatcher:
                     operation_id=operation_id,
                     session_id=context.session_id,
                     instance_id=context.instance_id,
-                    owner_epoch=context.owner_epoch,
+                    owner_epoch=write_epoch,
                     event_text=event_text,
                     max_bytes=max_bytes,
                     state=state,
@@ -405,10 +513,14 @@ class HttpBridgeOperationEventBatcher:
                     response_id=response_id,
                     complete_spool=False,
                 )
+            async with self._lock:
+                dropped = dropped or operation_id in self._dropped_operations
             terminal_persisted = bool(persisted and not dropped)
             return TerminalOperationEventAppendResult(
                 persisted=terminal_persisted,
                 settlement_required=not terminal_persisted,
+                owner_epoch=write_epoch,
+                dropped=dropped,
             )
         except asyncio.CancelledError:
             raise
@@ -424,6 +536,12 @@ class HttpBridgeOperationEventBatcher:
             )
         finally:
             await self._clear_operation(operation_id, attempt=attempt)
+            async with self._lock:
+                remaining = self._active_session_refs.get(session_key, 0) - 1
+                if remaining > 0:
+                    self._active_session_refs[session_key] = remaining
+                else:
+                    self._active_session_refs.pop(session_key, None)
 
     async def _clear_operation(self, operation_id: str, *, attempt: int) -> None:
         async with self._lock:
@@ -463,7 +581,10 @@ class HttpBridgeOperationEventBatcher:
         instance_id: str,
         owner_epoch: int,
         expected_state: str,
+        await_handoff: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
+        session_key = (session_id, instance_id)
+        self._active_session_refs[session_key] = self._active_session_refs.get(session_key, 0) + 1
         finalize_task = asyncio.create_task(
             self._finalize_terminal_spool(
                 operation_id=operation_id,
@@ -471,6 +592,7 @@ class HttpBridgeOperationEventBatcher:
                 instance_id=instance_id,
                 owner_epoch=owner_epoch,
                 expected_state=expected_state,
+                await_handoff=await_handoff,
             ),
             name=f"http-bridge-terminal-spool-finalize-{operation_id}",
         )
@@ -485,7 +607,9 @@ class HttpBridgeOperationEventBatcher:
         instance_id: str,
         owner_epoch: int,
         expected_state: str,
+        await_handoff: Callable[[], Awaitable[None]] | None = None,
     ) -> None:
+        session_key = (session_id, instance_id)
         try:
             finalized = await self._durable_bridge.finalize_operation_event_spool(
                 operation_id=operation_id,
@@ -495,6 +619,19 @@ class HttpBridgeOperationEventBatcher:
                 expected_state=expected_state,
             )
             if not finalized:
+                if callable(await_handoff):
+                    await await_handoff()
+                async with self._lock:
+                    advanced_epoch = self._advanced_session_epochs.get(session_key)
+                if isinstance(advanced_epoch, int) and advanced_epoch > owner_epoch:
+                    finalized = await self._durable_bridge.finalize_operation_event_spool(
+                        operation_id=operation_id,
+                        session_id=session_id,
+                        instance_id=instance_id,
+                        owner_epoch=advanced_epoch,
+                        expected_state=expected_state,
+                    )
+            if not finalized:
                 logger.debug("Terminal HTTP bridge spool finalization was fenced operation_id=%s", operation_id)
         except Exception:
             logger.debug(
@@ -502,6 +639,13 @@ class HttpBridgeOperationEventBatcher:
                 operation_id,
                 exc_info=True,
             )
+        finally:
+            async with self._lock:
+                remaining = self._active_session_refs.get(session_key, 0) - 1
+                if remaining > 0:
+                    self._active_session_refs[session_key] = remaining
+                else:
+                    self._active_session_refs.pop(session_key, None)
 
     def _terminal_finalize_done(self, task: asyncio.Task[None]) -> None:
         self._terminal_finalize_tasks.discard(task)
@@ -594,18 +738,14 @@ class HttpBridgeOperationEventBatcher:
     async def _drain_terminal_tasks(self, tasks: tuple[asyncio.Task[Any], ...], *, kind: str) -> None:
         if not tasks:
             return
-        for task in tasks:
-            task.cancel()
+        if kind == "finalize":
+            for task in tasks:
+                task.cancel()
         _, pending = await asyncio.wait(tasks, timeout=max(self._terminal_append_timeout_seconds, 0.0))
         if not pending:
             return
-        # A cancelled append/finalize whose session rollback/close is shielded
-        # behind the SQLite writer absorbs the cancellation and keeps owning an
-        # AsyncSession until the durable layer's own bounded teardown returns.
-        # Dropping it from the tracking set here would leave a live task to be
-        # destroyed with the event loop; own it to completion instead, as the
-        # pre-batcher handler did when it awaited the write directly. The
-        # durable layer bounds a wedged SQLite teardown, so this cannot hang.
+        # Keep owning unfinished writes before database teardown. The first wait
+        # sets the warning threshold; it does not cancel an in-flight append.
         logger.warning(
             "HTTP bridge terminal %s tasks still pending after close bound; awaiting completion "
             "count=%d timeout_seconds=%.1f task_names=%s",
@@ -614,4 +754,4 @@ class HttpBridgeOperationEventBatcher:
             self._terminal_append_timeout_seconds,
             sorted(task.get_name() for task in pending),
         )
-        await asyncio.gather(*pending, return_exceptions=True)
+        await asyncio.wait(pending)

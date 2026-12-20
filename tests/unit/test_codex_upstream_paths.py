@@ -411,6 +411,76 @@ async def test_thread_goal_request_uses_codex_client_when_route_is_resolved(rout
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("value", "expected"), [("req-image-1", "req-image-1"), ("bad\r\nX-Test: injected", None), ("x" * 257, None)]
+)
+async def test_routed_image_error_preserves_safe_imagegen_id(
+    route: ResolvedUpstreamRoute, value: str, expected: str | None
+) -> None:
+    class Failure:
+        status_code = 400
+        headers = {"X-Codex-ImageGen-Request-Id": value}
+        content = b'{"error":{"message":"invalid image","type":"invalid_request_error"}}'
+
+    with pytest.raises(ProxyResponseError) as error:
+        await codex_control_request(
+            "images/edits",
+            method="POST",
+            payload=b"{}",
+            query_params={},
+            headers={},
+            access_token="access",
+            account_id="chatgpt_account",
+            route=route,
+            codex_client=cast(Any, _CodexClient(Failure())),
+        )
+    assert error.value.imagegen_request_id == expected
+
+
+@pytest.mark.parametrize("routed", [False, True])
+@pytest.mark.parametrize("overflow", [False, True])
+@pytest.mark.parametrize(("status", "expected"), [(200, 502), (401, 401), (429, 429)])
+async def test_image_read_failure_preserves_id_and_rejection_status(
+    monkeypatch, route: ResolvedUpstreamRoute, routed: bool, overflow: bool, status: int, expected: int
+) -> None:
+    class Body:
+        async def iter_chunked(self, size: int):
+            yield b"1234"
+            if overflow:
+                yield b"5"
+                pytest.fail("read beyond response limit")
+            raise aiohttp.ClientPayloadError("truncated")
+
+    monkeypatch.setattr(proxy_module, "_NATIVE_IMAGE_MAX_BYTES", 4)
+    response = MagicMock(
+        status=status, status_code=status, headers={"X-Codex-ImageGen-Request-Id": "req-image"}, content=Body()
+    )
+    client = _CodexClient(response)
+    session = MagicMock()
+    session.request.return_value.__aenter__.return_value = response
+    with pytest.raises(ProxyResponseError) as error:
+        await codex_control_request(
+            "images/generations",
+            method="POST",
+            payload=b"{}",
+            query_params={},
+            headers={},
+            access_token="access",
+            account_id="chatgpt_account",
+            route=route if routed else None,
+            codex_client=cast(Any, client) if routed else None,
+            session=None if routed else session,
+        )
+    assert error.value.status_code == expected
+    if not overflow:
+        assert isinstance(error.value.__cause__, aiohttp.ClientPayloadError)
+    assert error.value.failure_phase == "body_read"
+    assert error.value.imagegen_request_id == "req-image"
+    if routed:
+        assert client.calls[0]["buffer_response"] is False
+
+
+@pytest.mark.asyncio
 async def test_codex_control_request_uses_codex_client_when_route_is_resolved(route: ResolvedUpstreamRoute) -> None:
     client = _CodexClient()
     trace = UpstreamProxyRouteTrace()
@@ -1666,9 +1736,82 @@ async def test_routed_stream_tolerates_response_without_release(route: ResolvedU
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("status_code", [200, 403])
+async def test_context_control_transport_preserves_bytes_headers_and_redacts_traces(
+    route: ResolvedUpstreamRoute,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    status_code: int,
+) -> None:
+    import logging
+
+    from app.core.clients.proxy import CodexControlRequestPrivacyPolicy
+    from app.core.config.settings import Settings
+
+    private_value = "context-private-content-sentinel"
+    response_body = b'{"result":"opaque-upstream-response"}'
+
+    class ContextResponse:
+        status = status_code
+        headers = {"content-type": "application/json"}
+        content = response_body
+
+        def json(self):
+            return {"error": {"code": "private_context_error", "message": private_value}}
+
+    client = _CodexClient(ContextResponse())
+    settings = Settings(trace="upstream_summary,upstream_payload")
+    monkeypatch.setattr(proxy_module, "get_settings", lambda: settings)
+    caplog.set_level(logging.DEBUG)
+    payload = ('{ "content": "' + private_value + '" }').encode()
+    request = codex_control_request(
+        "alpha/notes/v2/write_file",
+        method="POST",
+        payload=payload,
+        query_params=[("limit", "1"), ("limit", "2")],
+        headers={
+            "content-type": "application/json",
+            "authorization": "Bearer proxy-key",
+            "x-openai-encrypted-tool-arguments": "true",
+            "x-openai-tool-output-truncation-policy": '{"Bytes":4000}',
+        },
+        access_token="upstream-secret",
+        account_id="private-account",
+        base_url="https://chatgpt.test/backend-api",
+        route=route,
+        codex_client=cast(Any, client),
+        privacy_policy=CodexControlRequestPrivacyPolicy.PRIVATE_CONTEXT,
+    )
+    if status_code == 200:
+        response = await request
+        assert response.body == response_body
+    else:
+        with pytest.raises(ProxyResponseError) as error:
+            await request
+        assert error.value.status_code == 403
+    call = client.calls[0]
+    assert call["url"] == "https://chatgpt.test/backend-api/codex/alpha/notes/v2/write_file"
+    assert call["data"] == payload
+    assert call["params"] == [("limit", "1"), ("limit", "2")]
+    headers = {k.lower(): v for k, v in call["headers"].items()}
+    assert headers["authorization"] == "Bearer upstream-secret"
+    assert headers["chatgpt-account-id"] == "private-account"
+    assert headers["x-openai-encrypted-tool-arguments"] == "true"
+    assert headers["x-openai-tool-output-truncation-policy"] == '{"Bytes":4000}'
+    assert "redacted" in caplog.text
+    for secret in [private_value, "upstream-secret", "proxy-key", "private-account"]:
+        assert secret not in caplog.text
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
+    # "auto-size-budget" expects 0 full-body dumps: transport sizing uses the
+    # exact allocation-free estimator instead of serializing the payload
+    # (PR #2792 CodeRabbit follow-up), so sizing no longer prepares JSON;
+    # the upstream-body hash assertion below still proves the transport
+    # decision is unchanged.
     ("transport", "trace_payload", "image_generation", "expected_preparation_dumps"),
-    [("http", False, False, 0), ("http", True, False, 1), ("auto", False, False, 1), ("auto", False, True, 0)],
+    [("http", False, False, 0), ("http", True, False, 1), ("auto", False, False, 0), ("auto", False, True, 0)],
     ids=["no-payload-consumer", "raw-payload-trace", "auto-size-budget", "auto-image-generation"],
 )
 async def test_stream_responses_python_http_prepares_only_consumed_json(

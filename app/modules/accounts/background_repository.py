@@ -55,6 +55,7 @@ class BackgroundAccountsRepository:
         expected_reset_at: int | None = None,
         expected_blocked_at: int | None | object = _UNSET,
         expected_refresh_token_encrypted: bytes | None = None,
+        expected_usage_snapshot: tuple[datetime, tuple[int, ...]] | None = None,
     ) -> bool:
         async with get_background_session() as session:
             repo = AccountsRepository(session)
@@ -63,6 +64,7 @@ class BackgroundAccountsRepository:
                 "expected_deactivation_reason": expected_deactivation_reason,
                 "expected_reset_at": expected_reset_at,
                 "expected_refresh_token_encrypted": expected_refresh_token_encrypted,
+                "expected_usage_snapshot": expected_usage_snapshot,
             }
             if expected_blocked_at is not _UNSET:
                 kwargs["expected_blocked_at"] = expected_blocked_at
@@ -81,6 +83,26 @@ class BackgroundAccountsRepository:
                 reset_at,
                 blocked_at,
                 **kwargs,
+            )
+
+    async def restore_validated_bundle_account(
+        self,
+        account_id: str,
+        *,
+        expected_refresh_token_encrypted: bytes,
+        status: AccountStatus,
+        deactivation_reason: str | None,
+        reset_at: int | None,
+        blocked_at: int | None,
+    ) -> bool:
+        async with get_background_session() as session:
+            return await AccountsRepository(session).restore_validated_bundle_account(
+                account_id,
+                expected_refresh_token_encrypted=expected_refresh_token_encrypted,
+                status=status,
+                deactivation_reason=deactivation_reason,
+                reset_at=reset_at,
+                blocked_at=blocked_at,
             )
 
     async def rotate_tokens(

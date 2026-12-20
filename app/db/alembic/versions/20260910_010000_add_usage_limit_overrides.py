@@ -1,7 +1,11 @@
 """Add optional window overrides to account usage limits."""
 
+from __future__ import annotations
+
 import sqlalchemy as sa
 from alembic import op
+
+from app.db.alembic.sqlite_batch import preserve_sqlite_table_indexes
 
 revision = "20260910_010000_add_usage_limit_overrides"
 down_revision = "20260728_010000_add_account_usage_limits"
@@ -10,12 +14,13 @@ depends_on = None
 
 
 def upgrade() -> None:
-    inspector = sa.inspect(op.get_bind())
+    bind = op.get_bind()
+    inspector = sa.inspect(bind)
     if not inspector.has_table("accounts"):
         return
     columns = {column["name"] for column in inspector.get_columns("accounts")}
     constraints = {constraint["name"] for constraint in inspector.get_check_constraints("accounts")}
-    with op.batch_alter_table("accounts") as batch:
+    with preserve_sqlite_table_indexes(bind, "accounts"), op.batch_alter_table("accounts") as batch:
         if "ck_accounts_usage_limit_enabled_requires_percent" in constraints:
             batch.drop_constraint("ck_accounts_usage_limit_enabled_requires_percent", type_="check")
         for window in ("5h", "weekly"):
@@ -34,7 +39,8 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
-    inspector = sa.inspect(op.get_bind())
+    bind = op.get_bind()
+    inspector = sa.inspect(bind)
     if not inspector.has_table("accounts"):
         return
     columns = {column["name"] for column in inspector.get_columns("accounts")}
@@ -42,7 +48,7 @@ def downgrade() -> None:
     has_base_policy = {"usage_limit_enabled", "usage_limit_percent"} <= columns
     if has_base_policy:
         op.execute("UPDATE accounts SET usage_limit_enabled = false WHERE usage_limit_percent IS NULL")
-    with op.batch_alter_table("accounts") as batch:
+    with preserve_sqlite_table_indexes(bind, "accounts"), op.batch_alter_table("accounts") as batch:
         if "ck_accounts_usage_limit_enabled_requires_percent" in constraints:
             batch.drop_constraint("ck_accounts_usage_limit_enabled_requires_percent", type_="check")
         for window in ("5h", "weekly"):

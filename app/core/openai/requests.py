@@ -1,15 +1,17 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from typing import cast
+from typing import Any, cast
 
 from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    ModelWrapValidatorHandler,
     PrivateAttr,
     SerializeAsAny,
     SkipValidation,
@@ -223,7 +225,8 @@ def extract_input_file_ids(input_value: JsonValue) -> set[str]:
         collect_part(item)
         for part in _json_parts(item.get("content")):
             collect_part(part)
-        if item.get("type") in _COMPACT_TOOL_CALL_OUTPUT_ITEM_TYPES:
+        item_type = item.get("type")
+        if isinstance(item_type, str) and item_type in _COMPACT_TOOL_CALL_OUTPUT_ITEM_TYPES:
             for part in _json_parts(item.get("output")):
                 collect_part(part)
     return file_ids
@@ -315,6 +318,26 @@ def _is_preserved_non_message_directive(item: Mapping[str, JsonValue]) -> bool:
     return item_type is not None and item_type != "message"
 
 
+def _extract_non_string_tool_output_ids(input_items: list[JsonValue]) -> dict[int, JsonValue]:
+    raw_ids: dict[int, JsonValue] = {}
+    sanitized_index = 0
+    for item in input_items:
+        item_mapping = _json_mapping_or_none(item)
+        if item_mapping is not None and _is_preserved_non_message_directive(item_mapping):
+            sanitized_index += 1
+            continue
+        sanitized_item = _sanitize_interleaved_reasoning_input_item(item)
+        if sanitized_item is None:
+            continue
+        sanitized_mapping = _json_mapping_or_none(sanitized_item)
+        if sanitized_mapping is not None and sanitized_mapping.get("role") == "tool" and "id" in sanitized_mapping:
+            item_id = sanitized_mapping["id"]
+            if not isinstance(item_id, str):
+                raw_ids[sanitized_index] = item_id
+        sanitized_index += 1
+    return raw_ids
+
+
 def _sanitize_input_items(input_items: list[JsonValue]) -> list[JsonValue]:
     sanitized_input: list[JsonValue] = []
     for item in input_items:
@@ -333,21 +356,24 @@ def _sanitize_input_items(input_items: list[JsonValue]) -> list[JsonValue]:
     return sanitized_input
 
 
-def _normalize_responses_input_instructions(data: JsonValue, *, keep_json_mode_instructions: bool = False) -> JsonValue:
+def _normalize_responses_input_instructions_with_positions(
+    data: JsonValue, *, keep_json_mode_instructions: bool = False
+) -> tuple[JsonValue, tuple[int, ...]]:
     if not is_json_mapping(data):
-        return data
+        return data, ()
     input_value = data.get("input")
     if not is_json_list(input_value):
-        return data
+        return data, ()
     # Codex deliberately places the Lite tool bundle and base instructions in
     # the input prefix. Keep that wire shape intact instead of lifting its
     # developer message into the top-level ``instructions`` field.
     if responses_input_uses_lite_tools(input_value):
-        return data
+        return data, ()
     keep_json_mentions = keep_json_mode_instructions and _requests_json_object_format(data.get("text"))
 
     instruction_parts: list[str] = []
     input_items: list[JsonValue] = []
+    hoisted_positions: list[int] = []
     changed = False
     for item in input_value:
         item_mapping = _json_mapping_or_none(item)
@@ -367,7 +393,18 @@ def _normalize_responses_input_instructions(data: JsonValue, *, keep_json_mode_i
             changed = True
             continue
         role = item_mapping.get("role")
-        if role not in ("system", "developer"):
+        if role == "developer":
+            # Upstream accepts developer messages in ``input`` and carries
+            # ``input`` forward across ``previous_response_id`` chains, whereas
+            # top-level ``instructions`` are per-request and dropped on the
+            # next chained turn (issue #2563). Keep developer messages in
+            # ``input``; default missing ``instructions`` to "" so the request
+            # still validates.
+            input_items.append(item)
+            if not isinstance(data.get("instructions"), str):
+                changed = True
+            continue
+        if role != "system":
             input_items.append(item)
             continue
         instruction_text, preserved_content = _split_responses_instruction_item_content(item_mapping)
@@ -380,6 +417,7 @@ def _normalize_responses_input_instructions(data: JsonValue, *, keep_json_mode_i
             input_items.append(kept_item)
             changed = True
             continue
+        hoisted_positions.append(len(input_items))
         if instruction_text:
             instruction_parts.append(instruction_text)
         if preserved_content is not None:
@@ -390,7 +428,7 @@ def _normalize_responses_input_instructions(data: JsonValue, *, keep_json_mode_i
         changed = True
 
     if not changed:
-        return data
+        return data, ()
 
     normalized: MutableJsonObject = dict(data)
     existing_instructions = normalized.get("instructions")
@@ -400,6 +438,13 @@ def _normalize_responses_input_instructions(data: JsonValue, *, keep_json_mode_i
     )
     normalized["instructions"] = merged_instructions
     normalized["input"] = input_items
+    return normalized, tuple(hoisted_positions)
+
+
+def _normalize_responses_input_instructions(data: JsonValue, *, keep_json_mode_instructions: bool = False) -> JsonValue:
+    normalized, _hoisted_positions = _normalize_responses_input_instructions_with_positions(
+        data, keep_json_mode_instructions=keep_json_mode_instructions
+    )
     return normalized
 
 
@@ -550,11 +595,15 @@ def _normalize_tool_input_item(value: Mapping[str, JsonValue]) -> JsonValue:
         raise ValueError("tool input items must include 'tool_call_id'")
     output = value.get("output")
     output_value = output if output is not None else value.get("content")
-    return {
+    normalized: dict[str, JsonValue] = {
         "type": "function_call_output",
         "call_id": resolved_call_id,
         "output": _normalize_tool_output_value(output_value),
     }
+    item_id = value.get("id")
+    if isinstance(item_id, str):
+        normalized["id"] = item_id
+    return normalized
 
 
 def _normalize_tool_output_value(content: JsonValue) -> str:
@@ -668,16 +717,53 @@ class ResponsesTextControls(BaseModel):
 class ResponsesRequest(BaseModel):
     model_config = ConfigDict(extra="allow")
     _codex_lb_client_reasoning_effort: str | None = PrivateAttr(default=None)
+    _codex_lb_context_ciphertexts: set[str] = PrivateAttr(default_factory=set)
     _codex_lb_request_reasoning_effort: str | None = PrivateAttr(default=None)
     _codex_lb_configuration_update_effort: str | None = PrivateAttr(default=None)
     _codex_lb_provider_reasoning_effort_materialized: bool = PrivateAttr(default=False)
+    _codex_lb_turn_state_owner_account_id: str | None = PrivateAttr(default=None)
+    _codex_lb_turn_state_owner_lookup_completed: bool = PrivateAttr(default=False)
+    _codex_lb_turn_state_owner_required: bool = PrivateAttr(default=False)
+    _codex_lb_hoisted_instruction_positions: tuple[int, ...] = PrivateAttr(default=())
+    _codex_lb_raw_tool_output_ids: dict[int, JsonValue] = PrivateAttr(default_factory=dict)
+    _codex_lb_raw_tool_output_input_ref: list[JsonValue] | None = PrivateAttr(default=None)
 
-    @model_validator(mode="before")
+    @model_validator(mode="wrap")
     @classmethod
-    def _move_input_instruction_messages(cls, data: JsonValue) -> JsonValue:
+    def _move_input_instruction_messages(
+        cls,
+        data: Any,
+        handler: ModelWrapValidatorHandler["ResponsesRequest"],
+    ) -> "ResponsesRequest":
+        if isinstance(data, cls):
+            request = handler(data)
+            request._codex_lb_hoisted_instruction_positions = data._codex_lb_hoisted_instruction_positions
+            if (
+                data._codex_lb_raw_tool_output_ids
+                and data.input is data._codex_lb_raw_tool_output_input_ref
+                and isinstance(request.input, list)
+                and len(request.input) == len(data.input)
+            ):
+                request._codex_lb_raw_tool_output_ids = dict(data._codex_lb_raw_tool_output_ids)
+                request._codex_lb_raw_tool_output_input_ref = request.input
+            return request
         # Compact requests drop ``text`` before upstream, so only this request
         # type can carry JSON mode.
-        return _normalize_responses_input_instructions(data, keep_json_mode_instructions=True)
+        normalized_data, hoisted_positions = _normalize_responses_input_instructions_with_positions(
+            cast(JsonValue, data), keep_json_mode_instructions=True
+        )
+        raw_tool_output_ids: dict[int, JsonValue] = {}
+        if is_json_mapping(normalized_data):
+            input_value = normalized_data.get("input")
+            if is_json_list(input_value):
+                raw_tool_output_ids = _extract_non_string_tool_output_ids(input_value)
+        request = handler(normalized_data)
+        if hoisted_positions:
+            request._codex_lb_hoisted_instruction_positions = hoisted_positions
+        if raw_tool_output_ids and isinstance(request.input, list):
+            request._codex_lb_raw_tool_output_ids = raw_tool_output_ids
+            request._codex_lb_raw_tool_output_input_ref = request.input
+        return request
 
     model: str = Field(min_length=1)
     instructions: str
@@ -798,13 +884,73 @@ class ResponsesRequest(BaseModel):
         _normalize_compaction_trigger_singleton(payload)
         return payload
 
+    def replay_safety_input(self) -> JsonValue:
+        """Return ``input`` with raw non-string tool-role ``id`` evidence restored for replay guards."""
+        if (
+            not self._codex_lb_raw_tool_output_ids
+            or not isinstance(self.input, list)
+            or self.input is not self._codex_lb_raw_tool_output_input_ref
+        ):
+            return self.input
+        items = list(self.input)
+        for index, raw_id in self._codex_lb_raw_tool_output_ids.items():
+            if 0 <= index < len(items):
+                item_mapping = _json_mapping_or_none(items[index])
+                if item_mapping is not None:
+                    updated = dict(item_mapping)
+                    updated["id"] = raw_id
+                    items[index] = updated
+        return items
+
     def to_replay_safety_payload(self) -> JsonObject:
-        return _strip_unsupported_fields(self.model_dump_for_forwarding(), strip_replayed_tool_call_namespaces=False)
+        payload = _strip_unsupported_fields(
+            self.model_dump_for_forwarding(),
+            strip_replayed_tool_call_namespaces=False,
+        )
+        if (
+            self._codex_lb_raw_tool_output_ids
+            and isinstance(self.input, list)
+            and self.input is self._codex_lb_raw_tool_output_input_ref
+        ):
+            payload["input"] = self.replay_safety_input()
+        return project_verified_context_outputs(payload, self._codex_lb_context_ciphertexts)
+
+
+def project_verified_context_outputs(payload: JsonObject, trusted_ciphertexts: set[str]) -> JsonObject:
+    # Only authenticated context-tool outputs issued by this proxy are
+    # transferable. Native reasoning and all unknown ciphertext stay fenced.
+    input_value = payload.get("input")
+    if trusted_ciphertexts and isinstance(input_value, list):
+        projected_items: list[JsonValue] | None = None
+        for item_index, item in enumerate(input_value):
+            if not isinstance(item, dict) or item.get("type") != "function_call_output":
+                continue
+            output = item.get("output")
+            if not isinstance(output, list):
+                continue
+            projected_output: list[JsonValue] | None = None
+            for index, part in enumerate(output):
+                if not isinstance(part, dict) or set(part) != {"type", "encrypted_content"}:
+                    continue
+                ciphertext = part.get("encrypted_content")
+                if part.get("type") == "encrypted_content" and isinstance(ciphertext, str):
+                    if hashlib.sha256(ciphertext.encode()).hexdigest() in trusted_ciphertexts:
+                        if projected_output is None:
+                            projected_output = list(output)
+                        projected_output[index] = {"type": "input_text", "text": "Verified context tool output"}
+            if projected_output is not None:
+                if projected_items is None:
+                    projected_items = list(input_value)
+                projected_items[item_index] = {**item, "output": projected_output}
+        if projected_items is not None:
+            payload = {**payload, "input": projected_items}
+    return payload
 
 
 class ResponsesCompactRequest(BaseModel):
     model_config = ConfigDict(extra="allow")
     _codex_lb_client_reasoning_effort: str | None = PrivateAttr(default=None)
+    _codex_lb_context_ciphertexts: set[str] = PrivateAttr(default_factory=set)
     _codex_lb_request_reasoning_effort: str | None = PrivateAttr(default=None)
     _codex_lb_configuration_update_effort: str | None = PrivateAttr(default=None)
 
@@ -940,6 +1086,45 @@ _COMPACT_OMITTED_INLINE_IMAGE_TEXT = (
 )
 
 
+def normalize_configuration_update_wire_reasoning_efforts(
+    input_value: JsonValue | None,
+) -> list[JsonValue] | None:
+    """Return a copy of ``input_value`` with ``configuration_update`` ``persistent`` efforts mapped to ``disabled``.
+
+    Returns ``None`` when no item required normalization so callers avoid
+    unnecessary copies and leave existing ``"disabled"`` entries untouched.
+    """
+    if not is_json_list(input_value):
+        return None
+    normalized_items: list[JsonValue] | None = None
+    for index, item in enumerate(input_value):
+        if not is_json_mapping(item) or item.get("type") != "configuration_update":
+            continue
+        item_reasoning = item.get("reasoning")
+        if not is_json_mapping(item_reasoning):
+            continue
+        item_effort = item_reasoning.get("effort")
+        if not isinstance(item_effort, str) or item_effort.strip().lower() != "persistent":
+            continue
+        if normalized_items is None:
+            normalized_items = list(input_value)
+        copied_reasoning = dict(item_reasoning)
+        copied_reasoning["effort"] = "disabled"
+        copied_item = dict(item)
+        copied_item["reasoning"] = copied_reasoning
+        normalized_items[index] = copied_item
+    return normalized_items
+
+
+def normalize_configuration_update_wire_reasoning_efforts_in_payload(
+    payload: MutableJsonObject,
+) -> None:
+    """Normalize ``configuration_update`` ``persistent`` efforts to ``disabled`` on an outbound payload copy."""
+    normalized_input = normalize_configuration_update_wire_reasoning_efforts(payload.get("input"))
+    if normalized_input is not None:
+        payload["input"] = normalized_input
+
+
 def _strip_unsupported_fields(
     payload: MutableJsonObject,
     *,
@@ -949,6 +1134,7 @@ def _strip_unsupported_fields(
     _normalize_service_tier_aliases(payload)
     _strip_subscription_prompt_cache_controls(payload)
     _sanitize_interleaved_reasoning_input(payload)
+    normalize_configuration_update_wire_reasoning_efforts_in_payload(payload)
     _strip_poisoned_local_compact_fallback_items(payload)
     if strip_replayed_tool_call_namespaces:
         strip_replayed_tool_call_namespaces_from_payload(payload)
@@ -1119,8 +1305,15 @@ def _trim_compact_input_for_upstream(payload: MutableJsonObject) -> None:
         if losslessly_trimmed_input is not None:
             payload["input"] = losslessly_trimmed_input
             return
+    message = (
+        "Compact input exceeds the upstream size limit and cannot be trimmed without removing required state anchors."
+    )
+    hosted_screenshots = hosted_computer_screenshot_count(input_value[index] for index in sorted(required_indices))
+    if hosted_screenshots:
+        note = hosted_computer_screenshot_note(hosted_screenshots, slimmer="compaction")
+        message = f"{message} {note}"
     raise ClientPayloadError(
-        "Compact input exceeds the upstream size limit and cannot be trimmed without removing required state anchors.",
+        message,
         param="input",
         code="responses_compact_input_too_large",
     )
@@ -1504,6 +1697,40 @@ def _compact_elide_inline_images(value: JsonValue) -> tuple[JsonValue, bool]:
         if replacements:
             return rewritten_value, True
     return value, False
+
+
+def hosted_computer_screenshot_count(items: Iterable[JsonValue]) -> int:
+    """Count hosted ``computer_call_output`` screenshots that carry inline image bytes.
+
+    Neither compact preparation nor ``response.create`` slimming can replace one: a
+    ``computer_screenshot`` output has no schema-valid text placeholder yet (#1950).
+    """
+
+    count = 0
+    for item in items:
+        if not is_json_mapping(item) or item.get("type") != "computer_call_output":
+            continue
+        output = item.get("output")
+        if not is_json_mapping(output) or output.get("type") != "computer_screenshot":
+            continue
+        image_url = output.get("image_url")
+        if isinstance(image_url, str) and image_url.startswith("data:image/"):
+            count += 1
+    return count
+
+
+def hosted_computer_screenshot_note(count: int, *, slimmer: str) -> str:
+    """Name the hosted screenshots a size error cannot slim, so the caller knows what to remove."""
+
+    if count == 1:
+        return (
+            "The input holds a hosted computer screenshot (computer_call_output with a computer_screenshot output) "
+            f"that {slimmer} cannot slim; remove the screenshot or start a new thread."
+        )
+    return (
+        f"The input holds {count} hosted computer screenshots (computer_call_output with a computer_screenshot "
+        f"output) that {slimmer} cannot slim; remove the screenshots or start a new thread."
+    )
 
 
 def _compact_fit_selected_indices_to_wire_budget(
@@ -1893,8 +2120,8 @@ def normalize_reasoning_aliases(payload: MutableJsonObject) -> None:
         reasoning_map = {}
 
     existing_effort = reasoning_map.get("effort")
-    if isinstance(existing_effort, str) and not existing_effort.strip():
-        reasoning_map.pop("effort")
+    if existing_effort is None or (isinstance(existing_effort, str) and not existing_effort.strip()):
+        reasoning_map.pop("effort", None)
 
     alias_effort = next(
         (
@@ -1933,7 +2160,7 @@ def _normalize_thinking_alias(
             return {"effort": "medium"}
     if isinstance(thinking, str):
         normalized = thinking.strip().lower()
-        if normalized in {"minimal", "low", "medium", "high", "xhigh", "max", "ultra"}:
+        if normalized in {"minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"}:
             return {"effort": normalized}
         if normalized in {"enabled", "true", "on"}:
             return {"effort": "medium"}

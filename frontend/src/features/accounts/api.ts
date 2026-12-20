@@ -1,10 +1,14 @@
-import { del, get, patch, post, put } from "@/lib/api-client";
+import { del, get, handleUnauthorizedResponse, patch, post, put } from "@/lib/api-client";
 
 import {
+  AccountSubscriptionInfoRequestSchema,
+  AccountSubscriptionInfoResponseSchema,
   AccountActionResponseSchema,
   AccountAliasRequestSchema,
   AccountAliasResponseSchema,
   AccountAuthExportResponseSchema,
+  AccountBundleCommitResponseSchema,
+  AccountBundlePreflightResponseSchema,
   AccountImportResponseSchema,
   AccountLimitWarmupUpdateRequestSchema,
   AccountLimitWarmupUpdateResponseSchema,
@@ -20,6 +24,7 @@ import {
   AccountTrendsResponseSchema,
   AccountProbeRequestSchema,
   AccountProbeResponseSchema,
+  AccountRoutingObservationSchema,
   ConsumeRateLimitResetCreditResponseSchema,
   ManualOauthCallbackRequestSchema,
   ManualOauthCallbackResponseSchema,
@@ -32,6 +37,7 @@ import {
   RuntimeConnectAddressResponseSchema,
 } from "@/features/accounts/schemas";
 import type {
+  AccountSubscriptionInfoRequest,
   AccountRoutingPolicy,
   AccountUsageLimitUpdateRequest,
   AccountUsageResetConsumeRequest,
@@ -44,12 +50,69 @@ export function listAccounts() {
   return get(ACCOUNTS_BASE_PATH, AccountsResponseSchema);
 }
 
+export function getAccountRoutingObservation(accountId: string) {
+  return get(`${ACCOUNTS_BASE_PATH}/${encodeURIComponent(accountId)}/routing-observation`, AccountRoutingObservationSchema);
+}
+
 export function importAccount(file: File) {
   const formData = new FormData();
   formData.append("auth_json", file);
   return post(`${ACCOUNTS_BASE_PATH}/import`, AccountImportResponseSchema, {
     body: formData,
   });
+}
+
+export async function exportAccountBundle(accountIds: string[] | null, passphrase: string) {
+  const response = await fetch(`${ACCOUNTS_BASE_PATH}/bundle/export`, {
+    method: "POST",
+    credentials: "same-origin",
+    cache: "no-store",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ accountIds, passphrase }),
+  });
+  handleUnauthorizedResponse(response);
+  if (!response.ok) {
+    throw new Error(await safeBundleError(response));
+  }
+  return response.blob();
+}
+
+export function preflightAccountBundle(file: File, passphrase: string) {
+  const formData = new FormData();
+  formData.append("bundle", file);
+  formData.append("passphrase", passphrase);
+  return post(`${ACCOUNTS_BASE_PATH}/bundle/import/preflight`, AccountBundlePreflightResponseSchema, {
+    body: formData,
+    cache: "no-store",
+  });
+}
+
+export function commitAccountBundle(params: {
+  file: File;
+  passphrase: string;
+  integrityToken: string;
+  conflictMode: "skip" | "replace";
+  confirmReplace: boolean;
+}) {
+  const formData = new FormData();
+  formData.append("bundle", params.file);
+  formData.append("passphrase", params.passphrase);
+  formData.append("integrity_token", params.integrityToken);
+  formData.append("conflict_mode", params.conflictMode);
+  formData.append("confirm_replace", String(params.confirmReplace));
+  return post(`${ACCOUNTS_BASE_PATH}/bundle/import/commit`, AccountBundleCommitResponseSchema, {
+    body: formData,
+    cache: "no-store",
+  });
+}
+
+async function safeBundleError(response: Response): Promise<string> {
+  try {
+    const payload = await response.json() as { error?: { message?: unknown } };
+    return typeof payload.error?.message === "string" ? payload.error.message : "Account bundle request failed";
+  } catch {
+    return "Account bundle request failed";
+  }
 }
 
 export function pauseAccount(accountId: string) {
@@ -63,6 +126,14 @@ export function reactivateAccount(accountId: string) {
   return post(
     `${ACCOUNTS_BASE_PATH}/${encodeURIComponent(accountId)}/reactivate`,
     AccountActionResponseSchema,
+  );
+}
+
+export function setAccountSubscriptionInfo(accountId: string, payload: AccountSubscriptionInfoRequest) {
+  return put(
+    `${ACCOUNTS_BASE_PATH}/${encodeURIComponent(accountId)}/subscription`,
+    AccountSubscriptionInfoResponseSchema,
+    { body: AccountSubscriptionInfoRequestSchema.parse(payload) },
   );
 }
 

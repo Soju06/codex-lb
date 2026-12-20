@@ -202,6 +202,45 @@ def capacity_for_plan(plan_type: str | None, window: str) -> float | None:
     return None
 
 
+def monthly_usage_is_current(
+    plan_type: str | None,
+    primary: UsageHistory | AdditionalUsageHistory | UsageWindowRow | None,
+    secondary: UsageHistory | AdditionalUsageHistory | UsageWindowRow | None,
+    monthly: UsageHistory | UsageWindowRow,
+) -> bool:
+    if capacity_for_plan(plan_type, "monthly") is None and monthly.used_percent is None:
+        return False
+    for row in (primary, secondary):
+        if (
+            row is not None
+            and row.window_minutes != 0
+            and not is_monthly_window_minutes(row.window_minutes)
+            and row.recorded_at is not None
+            and monthly.recorded_at is not None
+            and (row.recorded_at - monthly.recorded_at).total_seconds() > SIBLING_FETCH_MARGIN_SECONDS
+        ):
+            if capacity_for_plan(plan_type, "monthly") is None or is_weekly_window_minutes(row.window_minutes):
+                return False
+    return True
+
+
+def current_usage_with_long_window[Entry: UsageHistory | AdditionalUsageHistory](
+    entry: Entry | None, long_window: UsageHistory | AdditionalUsageHistory | None
+) -> Entry | None:
+    """Ignore an older slot after a monthly-only snapshot replaces it."""
+    if (
+        entry is not None
+        and long_window is not None
+        and long_window.window == "monthly"
+        and long_window.used_percent is not None
+        and long_window.recorded_at is not None
+        and entry.recorded_at is not None
+        and (long_window.recorded_at - entry.recorded_at).total_seconds() > SIBLING_FETCH_MARGIN_SECONDS
+    ):
+        return None
+    return entry
+
+
 def select_long_window_entry[Secondary: UsageHistory | AdditionalUsageHistory](
     *,
     account: Account,

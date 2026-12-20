@@ -525,10 +525,14 @@ describe("AccountList", () => {
 
     const scrollRegion = screen.getByTestId("account-list-scroll-region");
 
-    expect(scrollRegion).toHaveClass("overflow-y-auto");
-    expect(scrollRegion.parentElement).toHaveClass("max-h-[calc(100dvh-15rem)]");
+    expect(scrollRegion).toHaveClass("flex-1", "min-h-0", "overflow-y-auto");
+    expect(scrollRegion.parentElement).toHaveClass("max-h-[calc(100dvh-14rem)]");
     expect(scrollRegion).not.toHaveClass("max-h-[calc(100dvh-23rem)]");
     expect(scrollRegion).not.toHaveClass("lg:max-h-none");
+    expect(scrollRegion).not.toHaveClass("[scrollbar-width:none]");
+    expect(scrollRegion).not.toHaveClass("[&::-webkit-scrollbar]:hidden");
+    expect(scrollRegion).not.toHaveClass("scrollbar-none");
+    expect(scrollRegion).not.toHaveClass("no-scrollbar");
   });
 
   it("filters re-auth required accounts by status", async () => {
@@ -681,5 +685,68 @@ describe("AccountList", () => {
           !!el.textContent?.match(/unique@example\.com \| ID/),
       ),
     ).not.toBeInTheDocument();
+  });
+  describe("redeem all reset credits action", () => {
+    const accounts = [
+      {
+        accountId: "acc-1",
+        email: "primary@example.com",
+        displayName: "Primary",
+        planType: "plus",
+        status: "active",
+        limitWarmupEnabled: false,
+        additionalQuotas: [],
+        availableResetCredits: 2,
+      },
+    ];
+
+    it("shows the count and triggers the handler", async () => {
+      const user = userEvent.setup();
+      const onRedeemAll = vi.fn();
+
+      render(
+        <AccountList
+          accounts={accounts}
+          selectedAccountId="acc-1"
+          onSelect={() => {}}
+          onOpenImport={() => {}}
+          onOpenOauth={() => {}}
+          redeemAllAccountCount={1}
+          onRedeemAllResetCredits={onRedeemAll}
+        />,
+      );
+
+      await user.click(screen.getByRole("button", { name: "Redeem all resets (1)" }));
+      expect(onRedeemAll).toHaveBeenCalledTimes(1);
+    });
+
+    it("is hidden when no account can redeem or the session is read-only", () => {
+      const { rerender } = render(
+        <AccountList
+          accounts={accounts}
+          selectedAccountId="acc-1"
+          onSelect={() => {}}
+          onOpenImport={() => {}}
+          onOpenOauth={() => {}}
+          redeemAllAccountCount={0}
+          onRedeemAllResetCredits={() => {}}
+        />,
+      );
+      expect(screen.queryByRole("button", { name: /Redeem all resets/ })).not.toBeInTheDocument();
+
+      rerender(
+        <AccountList
+          accounts={accounts}
+          selectedAccountId="acc-1"
+          onSelect={() => {}}
+          onOpenImport={() => {}}
+          onOpenOauth={() => {}}
+          redeemAllAccountCount={1}
+          onRedeemAllResetCredits={() => {}}
+          readOnly
+        />,
+      );
+      expect(screen.queryByRole("button", { name: /Redeem all resets/ })).not.toBeInTheDocument();
+    });
   });
 });

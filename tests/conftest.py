@@ -48,8 +48,8 @@ class _NoopScheduler:
     async def start(self) -> None:
         return None
 
-    async def stop(self) -> None:
-        return None
+    async def stop(self) -> bool:
+        return True
 
 
 # Every background loop the app lifespan builds through an ``app.main``
@@ -66,6 +66,7 @@ class _NoopScheduler:
 # themselves (e.g. test_otel, test_telemetry_consent,
 # test_model_registry_replication) and keep working.
 BACKGROUND_LOOP_BUILDERS: tuple[str, ...] = (
+    "build_read_snapshot_scheduler",
     "build_metadata_refresh_scheduler",
     "build_usage_refresh_scheduler",
     "build_model_refresh_scheduler",
@@ -267,16 +268,16 @@ def _disable_request_path_usage_refresh(request, monkeypatch):
     """
     if request.node.get_closest_marker("usage_refresh_request_path") is not None:
         return
-    from app.modules.usage.updater import UsageUpdater
+    from app.modules.usage.updater import AccountRefreshResult, UsageUpdater
 
     async def _noop_refresh_accounts(
         self, accounts, latest_usage, *, own_singleflight_sessions=False, join_existing=None
     ):
         del self, accounts, latest_usage, own_singleflight_sessions, join_existing
-        return False
+        return AccountRefreshResult(usage_written=False, fetch_succeeded=True)
 
     monkeypatch.setattr(UsageUpdater, "refresh_accounts", _noop_refresh_accounts)
-    monkeypatch.setattr(UsageUpdater, "request_refresh", staticmethod(lambda account_id: None))
+    monkeypatch.setattr(UsageUpdater, "request_refresh", staticmethod(lambda account_id, *, join_inflight=False: None))
 
 
 @pytest.fixture(autouse=True)
@@ -567,6 +568,9 @@ def _reset_global_state() -> None:
 @pytest.fixture(autouse=True)
 def _reset_hot_path_caches():
     """Reset T20 hot-path caches between tests to prevent state leakage."""
+    from app.modules.proxy.context_dispatch import get_context_dispatch_cache
+
+    get_context_dispatch_cache().clear()
     _reset_global_state()
     yield
     _reset_global_state()

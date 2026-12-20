@@ -65,16 +65,30 @@ LEGACY_TO_REVISION: dict[str, str] = {
     migration_name: LEGACY_MIGRATION_TO_NEW_REVISION[migration_name] for migration_name in LEGACY_MIGRATION_ORDER
 }
 
-_BRANCHED_ENFORCEMENT_LEGACY_REVISION = "013_add_api_key_enforcement_fields"
-_BRANCHED_ENFORCEMENT_REPAIR_ANCESTOR = OLD_TO_NEW_REVISION_MAP[_BRANCHED_ENFORCEMENT_LEGACY_REVISION]
-_BRANCHED_ENFORCEMENT_DESCENDANT_REVISIONS = frozenset(
-    {
-        "20260225_000000_add_dashboard_settings_routing_strategy",
-        "20260228_020000_align_api_key_limit_enum_types",
-        "20260228_030000_add_api_firewall_allowlist",
-        "20260307_000000_add_api_key_enforcement_fields",
-    }
-)
+
+def _resolve_remapped_revisions(
+    script_directory: ScriptDirectory,
+    current_revisions: Sequence[str],
+) -> tuple[str, ...]:
+    remapped_set = {OLD_TO_NEW_REVISION_MAP.get(revision, revision) for revision in current_revisions}
+    if len(remapped_set) <= 1:
+        return tuple(sorted(remapped_set))
+
+    if not any(revision in OLD_TO_NEW_REVISION_MAP for revision in current_revisions):
+        return tuple(sorted(remapped_set))
+
+    # A legacy branch stamp that remaps to an ancestor of another active stamp
+    # overlaps in Alembic's upgrade planner unless collapsed to the surviving
+    # descendant.
+    strict_ancestors: set[str] = set()
+    for revision in remapped_set:
+        for ancestor in script_directory.iterate_revisions(revision, "base"):
+            if ancestor.revision and ancestor.revision != revision:
+                strict_ancestors.add(ancestor.revision)
+
+    return tuple(sorted(revision for revision in remapped_set if revision not in strict_ancestors))
+
+
 _MANUAL_DRIFT_INDEX_REQUIREMENTS: dict[str, frozenset[str]] = {
     "usage_history": frozenset(
         {
@@ -93,6 +107,7 @@ _MANUAL_DRIFT_INDEX_REQUIREMENTS: dict[str, frozenset[str]] = {
             "idx_logs_model_effort_time",
             "idx_logs_status_error_time",
             "idx_logs_source_requested_at",
+            "idx_logs_model_source_deleted",
             "idx_logs_dash_usage_covering",
             "idx_logs_missing_cost",
             "idx_logs_live_api_key",
@@ -553,16 +568,8 @@ def _remap_legacy_alembic_revisions(config: Config) -> tuple[str, ...]:
                 f"unsupported={','.join(unsupported)}"
             )
 
-        remapped_set = {OLD_TO_NEW_REVISION_MAP.get(revision, revision) for revision in current_revisions}
-
-        if (
-            _BRANCHED_ENFORCEMENT_LEGACY_REVISION in current_revisions
-            and _BRANCHED_ENFORCEMENT_REPAIR_ANCESTOR in remapped_set
-            and remapped_set & _BRANCHED_ENFORCEMENT_DESCENDANT_REVISIONS
-        ):
-            remapped_set.discard(_BRANCHED_ENFORCEMENT_REPAIR_ANCESTOR)
-
-        remapped = tuple(sorted(remapped_set))
+        script_directory = ScriptDirectory.from_config(config)
+        remapped = _resolve_remapped_revisions(script_directory, current_revisions)
         if remapped == current_revisions:
             return ()
 
@@ -787,11 +794,15 @@ _CREDENTIAL_DROP_DRAIN_WARNING = (
 #: Frozen as a literal on both sides for the same reason the revision freezes
 #: its identifiers: neither may import the other.
 LEGACY_CREDENTIALS_RETIRED_SENTINEL = "dashboard_legacy_credentials_retired"
+# Only this merge writes the marker, and its downgrade removes it. Context
+# tables alone are deliberately insufficient evidence to adopt an unknown schema.
+CONTEXT_OIDC_MERGE_REVISION = "20260916_000000_merge_context_oidc_heads"
+_CONTEXT_OIDC_MERGE_SENTINEL = "codex_context_oidc_merge_applied"
 
 _LEDGER_BEHIND_SCHEMA_WARNING = (
     "Database has already retired the legacy dashboard credential columns (%s recorded it in "
     "%s), but its Alembic ledger says %s, which does not include that revision. Stamping the "
-    "ledger at it rather than replaying the chain over this schema: the replay re-creates those "
+    "ledger at its proven revision %s rather than replaying the chain over this schema: the replay re-creates those "
     "columns empty and the re-projection between them reads that emptiness as a removed "
     "password, which would clear the account row that now holds the only dashboard credential "
     "this install has."
@@ -826,9 +837,10 @@ def _pending_revisions(config: Config, current_revisions: Sequence[str], revisio
 
     script_directory = ScriptDirectory.from_config(config)
     known = _known_revisions(config)
-    resolved_current = tuple(_remapped(item) for item in current_revisions)
-    if any(item not in known for item in resolved_current):
+    mapped = {_remapped(item) for item in current_revisions}
+    if any(item not in known for item in mapped):
         return frozenset()
+    resolved_current = _resolve_remapped_revisions(script_directory, current_revisions)
     try:
         # Alembic annotates ``current_rev`` as ``str``, but ``command.upgrade``
         # itself hands it the migration context's *tuple* of heads and the
@@ -1071,7 +1083,9 @@ def _reconcile_retired_credential_ledger(config: Config) -> str | None:
     reached, rather than replayed. The evidence is the marker
     ``CREDENTIAL_DROP_REVISION`` writes into ``runtime_sentinels``, and only
     that revision writes it (its downgrade removes it again), so the marker
-    means the three columns are gone -- whatever the ledger says. A ledger that
+    means the three columns are gone -- whatever the ledger says. The context
+    merge has its own marker, which proves both branches were applied and is
+    removed on downgrade; when present, recover that merge instead. A ledger that
     disagrees has been lost, rewound or restored from a partial backup, and it
     is the ledger that is wrong.
 
@@ -1102,13 +1116,17 @@ def _reconcile_retired_credential_ledger(config: Config) -> str | None:
     with _sync_connection(sync_database_url) as connection:
         has_ledger = _ALEMBIC_VERSION_TABLE in _read_table_names(connection)
         marker = _read_runtime_sentinel(connection, LEGACY_CREDENTIALS_RETIRED_SENTINEL)
+        context_marker = _read_runtime_sentinel(connection, _CONTEXT_OIDC_MERGE_SENTINEL)
         current_revisions = _read_current_revisions_from_connection(connection) if has_ledger else ()
 
     if marker is None:
         return None
     if any(revision not in _known_revisions(config) for revision in current_revisions):
         return None
-    if current_revisions and _ledger_has_applied(config, current_revisions, CREDENTIAL_DROP_REVISION):
+    recovery_revision = (
+        CONTEXT_OIDC_MERGE_REVISION if context_marker == CONTEXT_OIDC_MERGE_REVISION else CREDENTIAL_DROP_REVISION
+    )
+    if current_revisions and _ledger_has_applied(config, current_revisions, recovery_revision):
         return None
 
     logger.warning(
@@ -1116,10 +1134,11 @@ def _reconcile_retired_credential_ledger(config: Config) -> str | None:
         marker,
         _RUNTIME_SENTINELS_TABLE,
         ",".join(current_revisions) if current_revisions else f"no {_ALEMBIC_VERSION_TABLE} table",
+        recovery_revision,
     )
     _ensure_alembic_version_table_capacity(config)
-    command.stamp(config, CREDENTIAL_DROP_REVISION)
-    return CREDENTIAL_DROP_REVISION
+    command.stamp(config, recovery_revision)
+    return recovery_revision
 
 
 DATABASE_RECOVERY_DOCS_URL = (
@@ -1181,6 +1200,18 @@ def _run_upgrade_locked(
     state_before = inspect_migration_state(database_url)
     if state_before.is_ahead:
         raise _schema_ahead_error(state_before)
+
+    # An earlier bundle build could stamp this join without applying the
+    # overflow branch. Replaying later migrations over it can partially
+    # mutate the database before failing to create the pins index.
+    if state_before.current_revision == "20260908_010000_merge_account_bundle_and_subscription_overflow_heads":
+        with _sync_connection(_required_sqlalchemy_url(config)) as connection:
+            tables = _read_table_names(connection)
+            if "model_source_pins" not in tables and "dashboard_scim_tokens" not in tables:
+                raise MigrationBootstrapError(
+                    "The account-bundle revision is recorded but both the overflow and SCIM tables are missing. "
+                    "Restore the backup taken before the incompatible bundle upgrade, then upgrade with this build."
+                )
 
     reconciled_target = _reconcile_usage_limit_ledger(config, revision)
     if reconciled_target is not None:
@@ -1437,6 +1468,16 @@ def _parse_args() -> argparse.Namespace:
     stamp_parser = subparsers.add_parser("stamp", help="Set current revision without running migrations.")
     stamp_parser.add_argument("revision")
 
+    compact_parser = subparsers.add_parser("compact", help="Plan or execute safe file-backed SQLite compaction.")
+    compact_mode = compact_parser.add_mutually_exclusive_group(required=True)
+    compact_mode.add_argument("--dry-run", action="store_true", help="Report reclaimable space without mutation.")
+    compact_mode.add_argument("--execute", action="store_true", help="Build, verify, and install a compacted database.")
+    compact_parser.add_argument(
+        "--confirm-stopped",
+        action="store_true",
+        help="Acknowledge that every codex-lb replica using the database is stopped.",
+    )
+
     return parser.parse_args()
 
 
@@ -1489,6 +1530,30 @@ def main() -> None:
     if args.command == "stamp":
         stamp_revision(database_url, args.revision)
         print(f"stamped={args.revision}")
+        return
+
+    if args.command == "compact":
+        from app.db.compact import execute_sqlite_compaction, plan_sqlite_compaction
+
+        if args.dry_run:
+            plan = plan_sqlite_compaction(database_url)
+            print(f"source={plan.source}")
+            print(f"source_bytes={plan.source_bytes}")
+            print(f"page_size={plan.page_size}")
+            print(f"page_count={plan.page_count}")
+            print(f"freelist_pages={plan.freelist_pages}")
+            print(f"reclaimable_bytes={plan.reclaimable_bytes}")
+            print(f"auto_vacuum={plan.auto_vacuum}")
+            print(f"free_bytes={plan.free_bytes}")
+            print(f"required_free_bytes={plan.required_free_bytes}")
+            return
+        outcome = execute_sqlite_compaction(
+            database_url,
+            confirm_stopped=bool(args.confirm_stopped),
+        )
+        print(f"backup={outcome.backup}")
+        print(f"source_bytes_after={outcome.source_bytes_after}")
+        print(f"reclaimed_bytes={outcome.reclaimed_bytes}")
         return
 
     if args.command == "wait-for-head":

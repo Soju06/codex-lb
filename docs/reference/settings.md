@@ -7,7 +7,7 @@ Regenerate with `uv run python scripts/generate_settings_reference.py`;
 `tests/unit/test_settings_reference.py` fails when this page drifts from
 `app/core/config/settings.py`.
 
-codex-lb currently exposes 96 settings. Every setting is an environment
+codex-lb currently exposes 98 settings. Every setting is an environment
 variable, normally with the `CODEX_LB_` prefix (process environment or `.env` /
 `.env.local` next to the process); aliased settings list every accepted name.
 All defaults work with zero configuration —
@@ -55,6 +55,22 @@ are partitioned per replica via the bridge ring, and multiple worker processes
 inside one instance would silently multiply them. Scale horizontally via
 replicas instead.
 
+## Server log flags (not settings)
+
+Log verbosity and log files are properties of the process launch, so they are
+`codex-lb` command flags rather than `CODEX_LB_*` settings. There is no
+`CODEX_LB_LOG_LEVEL` setting; setting that variable has no effect.
+
+| Flag | Default | Effect |
+| --- | --- | --- |
+| `--log-level {critical,error,warning,info,debug}` | `info` | Level for codex-lb's own (`app.*`) loggers. uvicorn and third-party libraries stay at `info` (or stricter), so `debug` covers codex-lb's own records rather than protocol-level WebSocket and driver tracing. |
+| `--log-file PATH` | none | Also write every log record (application, uvicorn and access), as rendered on stderr/stdout, to `PATH` (output that bypasses `logging` is not captured), rotated at 50 MiB with 10 backups. The directory is created if missing; startup fails if the file cannot be opened. |
+
+The file uses the same redaction as stderr. URL userinfo is redacted at
+every level, but bearer tokens and `key=value` secrets only at `warning` and
+above, so keep log files on operator-only storage. See
+[proxy-runtime-observability](https://github.com/Soju06/codex-lb/tree/main/openspec/specs/proxy-runtime-observability).
+
 ## Process-level environment variables (not settings)
 
 These are third-party or POSIX conventions codex-lb honors without
@@ -65,6 +81,7 @@ anything else belongs in `app/core/config/settings.py`.
 
 | Environment variable(s) | Consumer |
 | --- | --- |
+| `SQLITE_TMPDIR`, `TMPDIR` | SQLite temporary-file directory precedence; the stopped-instance compaction CLI reads these through the configuration module to check space on the filesystem SQLite will use. |
 | `HOST`, `PORT`, `SSL_CERTFILE`, `SSL_KEYFILE`, `UVICORN_TIMEOUT_KEEP_ALIVE`, `UVICORN_WS_MAX_SIZE` | Uvicorn launch defaults read once by the `codex-lb` CLI (`app/cli.py`); host runs only. |
 | `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `WS_PROXY`, `NO_PROXY` (and lowercase) | Outbound proxy conventions honored by httpx/aiohttp/websockets for upstream egress. |
 | `REQUEST_METHOD` | CGI marker; when present `HTTP_PROXY` is ignored (httpoxy guard, mirrors the httpx/requests rule). |
@@ -101,6 +118,7 @@ anything else belongs in `app/core/config/settings.py`.
 
 | Environment variable | Tier | Type | Default |
 | --- | --- | --- | --- |
+| `CODEX_LB_ACCOUNT_BUNDLE_MAX_BYTES` | T1 | `int` | `8388608` |
 | `CODEX_LB_ENCRYPTION_KEY_FILE` | T0 | `Path` | `<data_dir>/encryption.key` |
 | `CODEX_LB_ENCRYPTION_KEY_FINGERPRINT_MODE` | T0 | `'enforce' \| 'warn' \| 'off'` | `'enforce'` |
 
@@ -117,7 +135,7 @@ anything else belongs in `app/core/config/settings.py`.
 
 | Environment variable | Tier | Type | Default |
 | --- | --- | --- | --- |
-| `CODEX_LB_COMPACT_REQUEST_BUDGET_SECONDS` | T3 (dashboard) | `float` | `180.0` |
+| `CODEX_LB_COMPACT_REQUEST_BUDGET_SECONDS` | T3 (dashboard) | `float` | `900.0` |
 | `CODEX_LB_HTTP_CONNECTOR_LIMIT` | T1 | `int` | `100` |
 | `CODEX_LB_HTTP_CONNECTOR_LIMIT_PER_HOST` | T1 | `int` | `50` |
 | `CODEX_LB_HTTP_RESPONSES_STREAM_REQUEST_BUDGET_SECONDS` | T3 (dashboard) | `float` | `7200.0` |
@@ -132,6 +150,7 @@ anything else belongs in `app/core/config/settings.py`.
 | `CODEX_LB_HTTP_RESPONSES_SESSION_BRIDGE_ADVERTISE_BASE_URL` | T1 | `str \| None` | `None` |
 | `CODEX_LB_HTTP_RESPONSES_SESSION_BRIDGE_CODEX_PREWARM_ENABLED` | T3 (dashboard) | `bool` | `False` |
 | `CODEX_LB_HTTP_RESPONSES_SESSION_BRIDGE_ENABLED` | T4 | `bool` | `True` |
+| `CODEX_LB_HTTP_RESPONSES_SESSION_BRIDGE_INLINE_IMAGES_ENABLED` | T4 | `bool` | `True` |
 | `CODEX_LB_HTTP_RESPONSES_SESSION_BRIDGE_INSTANCE_ID` | T1 | `str` | process hostname |
 | `CODEX_LB_HTTP_RESPONSES_SESSION_BRIDGE_INSTANCE_RING` | T1 | `list[str]` | `[]` |
 | `CODEX_LB_HTTP_RESPONSES_SESSION_BRIDGE_MAX_SESSIONS` | T1 | `int` | `256` |
@@ -189,7 +208,7 @@ anything else belongs in `app/core/config/settings.py`.
 | Environment variable | Tier | Type | Default |
 | --- | --- | --- | --- |
 | `CODEX_LB_MODEL_CONTEXT_WINDOW_OVERRIDES` | T3 (dashboard) | `dict[str, int]` | `{}` |
-| `CODEX_LB_MODEL_REGISTRY_CLIENT_VERSION` | T1 | `str` | `'0.163.0'` |
+| `CODEX_LB_MODEL_REGISTRY_CLIENT_VERSION` | T1 | `str` | `'0.179.0'` |
 | `CODEX_LB_MODEL_REGISTRY_SNAPSHOT_MAX_AGE_SECONDS` | T1 | `int` | `86400` |
 
 ## Firewall
@@ -269,9 +288,10 @@ anything else belongs in `app/core/config/settings.py`.
 
 ## Removed
 
-Images and default account probes choose `gpt-5.6-luna`, then `gpt-5.5`,
-using registry plan visibility and suppression. If neither qualifies, they
-use `gpt-5.6-luna`. Catalog visibility does not guarantee account access.
+Images choose `gpt-5.6-sol`, then `gpt-6-astra`, then `gpt-5.5`, using
+registry plan visibility and suppression. Default account probes choose
+`gpt-5.6-luna`, then `gpt-5.5`. If no candidate qualifies, each falls back to
+its first candidate. Catalog visibility does not guarantee account access.
 There is no host-model setting. See the
 [Images spec](https://github.com/Soju06/codex-lb/tree/main/openspec/specs/images-api-compat)
 and [probe spec](https://github.com/Soju06/codex-lb/tree/main/openspec/specs/usage-refresh-policy).
@@ -326,4 +346,4 @@ issue [#1340](https://github.com/Soju06/codex-lb/issues/1340)):
 
 ---
 
-*Specs: [user-documentation](https://github.com/Soju06/codex-lb/tree/main/openspec/specs/user-documentation) · [responses-api-compat](https://github.com/Soju06/codex-lb/tree/main/openspec/specs/responses-api-compat) · [rate-limit-reset-credits](https://github.com/Soju06/codex-lb/tree/main/openspec/specs/rate-limit-reset-credits) · [deployment-installation](https://github.com/Soju06/codex-lb/tree/main/openspec/specs/deployment-installation) · [proxy-runtime-observability](https://github.com/Soju06/codex-lb/tree/main/openspec/specs/proxy-runtime-observability)*
+*Specs: [user-documentation](https://github.com/Soju06/codex-lb/tree/main/openspec/specs/user-documentation) · [account-bundles](https://github.com/Soju06/codex-lb/tree/main/openspec/specs/account-bundles) · [responses-api-compat](https://github.com/Soju06/codex-lb/tree/main/openspec/specs/responses-api-compat) · [rate-limit-reset-credits](https://github.com/Soju06/codex-lb/tree/main/openspec/specs/rate-limit-reset-credits) · [deployment-installation](https://github.com/Soju06/codex-lb/tree/main/openspec/specs/deployment-installation) · [proxy-runtime-observability](https://github.com/Soju06/codex-lb/tree/main/openspec/specs/proxy-runtime-observability)*

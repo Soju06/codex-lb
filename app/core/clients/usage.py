@@ -5,6 +5,7 @@ import codecs
 import contextlib
 import json
 import logging
+from datetime import datetime
 from typing import Final, Literal, cast
 
 import aiohttp
@@ -35,6 +36,7 @@ from app.core.upstream_proxy import ResolvedUpstreamRoute
 from app.core.usage.models import UsagePayload
 from app.core.utils.proxy_env import resolve_http_proxy_from_env
 from app.core.utils.request_id import get_request_id
+from app.core.utils.time import utcnow
 
 RETRYABLE_STATUS = {408, 429, 500, 502, 503, 504}
 RETRY_START_TIMEOUT = 0.5
@@ -90,6 +92,7 @@ async def fetch_usage(
     route: ResolvedUpstreamRoute | None = None,
     codex_client: CodexClient | None = None,
     allow_direct_egress: bool = False,
+    redact_sensitive_logs: bool = False,
 ) -> UsagePayload:
     settings = get_settings()
     usage_base = base_url or settings.upstream_base_url
@@ -97,7 +100,6 @@ async def fetch_usage(
     timeout = aiohttp.ClientTimeout(total=timeout_seconds or USAGE_FETCH_TIMEOUT_SECONDS)
     retries = max_retries if max_retries is not None else USAGE_FETCH_MAX_RETRIES
     headers = _usage_headers(access_token, account_id)
-    retry_options = _retry_options(retries + 1)
     require_route_or_direct_egress_opt_in(
         route=route,
         allow_direct_egress=allow_direct_egress,
@@ -113,6 +115,7 @@ async def fetch_usage(
                 timeout_seconds=timeout_seconds or USAGE_FETCH_TIMEOUT_SECONDS,
                 retries=retries,
                 codex_client=codex_client,
+                redact_sensitive_logs=redact_sensitive_logs,
             )
         native_client = discover_native_egress_client() if client is None else None
         if native_client is not None:
@@ -127,21 +130,41 @@ async def fetch_usage(
             except NativeEgressUnavailable:
                 pass
         async with lease_retry_client(client) as retry_client:
-            async with retry_client.request(
-                "GET",
-                url,
-                headers=headers,
-                timeout=timeout,
-                retry_options=retry_options,
-            ) as resp:
-                data = await _safe_json(resp)
-                return _usage_payload_or_raise(data, resp.status)
+            attempts = max(1, retries + 1)
+            retry_options = _retry_options(attempts)
+            single_attempt = _retry_options(1)
+            for attempt in range(1, attempts + 1):
+                request_started_at = utcnow()
+                async with contextlib.AsyncExitStack() as stack:
+                    try:
+                        resp = await stack.enter_async_context(
+                            retry_client.request(
+                                "GET", url, headers=headers, timeout=timeout, retry_options=single_attempt
+                            )
+                        )
+                    except (aiohttp.ClientError, asyncio.TimeoutError):
+                        if attempt == attempts:
+                            raise
+                    else:
+                        if resp.status not in RETRYABLE_STATUS or attempt == attempts:
+                            data = await _safe_json(resp)
+                            return _usage_payload_or_raise(
+                                data,
+                                resp.status,
+                                redact_sensitive_logs=redact_sensitive_logs,
+                                request_started_at=request_started_at,
+                            )
+                await asyncio.sleep(retry_options.get_timeout(attempt))
+        raise RuntimeError("unreachable Python usage retry state")
     except (aiohttp.ClientError, asyncio.TimeoutError, CodexTransportError, NativeEgressError) as exc:
-        logger.warning(
-            "Usage fetch error request_id=%s error=%s",
-            get_request_id(),
-            exc,
-        )
+        if redact_sensitive_logs:
+            logger.warning("Usage fetch error request_id=%s", get_request_id())
+        else:
+            logger.warning(
+                "Usage fetch error request_id=%s error=%s",
+                get_request_id(),
+                exc,
+            )
         raise UsageFetchError(0, f"Usage fetch failed: {exc}") from exc
 
 
@@ -167,6 +190,7 @@ async def _fetch_usage_via_native(
         proxy_url=resolve_http_proxy_from_env(url),
     )
     for attempt in range(attempts):
+        request_started_at = utcnow()
         try:
             response = await client.request(request)
         except NativeEgressUnavailable as exc:
@@ -183,7 +207,7 @@ async def _fetch_usage_via_native(
             status = response.status
             if status not in RETRYABLE_STATUS or attempt == attempts - 1:
                 data = await _native_usage_json(response)
-                return _usage_payload_or_raise(data, status)
+                return _usage_payload_or_raise(data, status, request_started_at=request_started_at)
         await asyncio.sleep(retry_options.get_timeout(attempt + 1))
     raise RuntimeError("unreachable native usage retry state")
 
@@ -271,12 +295,14 @@ async def _fetch_usage_via_codex(
     timeout_seconds: float,
     retries: int,
     codex_client: CodexClient | None,
+    redact_sensitive_logs: bool,
 ) -> UsagePayload:
     attempts = max(1, retries + 1)
     owns_codex_client = codex_client is None
     active_codex_client = codex_client or CodexClient(create_codex_session())
     try:
         for attempt in range(attempts):
+            request_started_at = utcnow()
             try:
                 resp = await active_codex_client.request(
                     "GET",
@@ -296,7 +322,12 @@ async def _fetch_usage_via_codex(
             if status in RETRYABLE_STATUS and attempt < attempts - 1:
                 await asyncio.sleep(_retry_delay_seconds(attempt))
                 continue
-            return _usage_payload_or_raise(data, status)
+            return _usage_payload_or_raise(
+                data,
+                status,
+                redact_sensitive_logs=redact_sensitive_logs,
+                request_started_at=request_started_at,
+            )
     finally:
         if owns_codex_client:
             close = getattr(active_codex_client, "close", None)
@@ -349,20 +380,35 @@ async def _consume_rate_limit_reset_via_codex(
     raise RuntimeError("unreachable usage limit reset retry state")
 
 
-def _usage_payload_or_raise(data: JsonObject, status: int) -> UsagePayload:
+def _usage_payload_or_raise(
+    data: JsonObject,
+    status: int,
+    *,
+    redact_sensitive_logs: bool = False,
+    request_started_at: datetime | None = None,
+) -> UsagePayload:
     if status >= 400:
         code = _extract_error_code(data)
         message = _extract_error_message(data) or f"Usage fetch failed ({status})"
-        logger.warning(
-            "Usage fetch failed request_id=%s status=%s code=%s message=%s",
-            get_request_id(),
-            status,
-            code,
-            message,
-        )
+        if redact_sensitive_logs:
+            logger.warning(
+                "Usage fetch failed request_id=%s status=%s",
+                get_request_id(),
+                status,
+            )
+        else:
+            logger.warning(
+                "Usage fetch failed request_id=%s status=%s code=%s message=%s",
+                get_request_id(),
+                status,
+                code,
+                message,
+            )
         raise UsageFetchError(status, message, code=code)
     try:
-        return UsagePayload.model_validate(data)
+        payload = UsagePayload.model_validate(data)
+        payload._request_started_at = request_started_at
+        return payload
     except ValidationError as exc:
         logger.warning(
             "Usage fetch invalid payload request_id=%s",

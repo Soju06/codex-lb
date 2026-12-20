@@ -1,8 +1,12 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from pathlib import Path
 
 import pytest
+import sqlalchemy as sa
+from alembic import command
+from alembic.config import Config
 from anyio import to_thread
 from sqlalchemy import event, text
 from sqlalchemy.engine import Engine
@@ -97,6 +101,74 @@ async def test_run_startup_migrations_preserves_unknown_plan_types(db_setup):
 
     rerun = await run_startup_migrations(_DATABASE_URL)
     assert rerun.current_revision == _HEAD_REVISION
+
+
+def test_staged_limit_warmup_reset_threshold_is_nullable_unbackfilled_and_reversible(tmp_path: Path):
+    db_path = tmp_path / "staged_limit_warmup_threshold.db"
+    config = Config()
+    config.set_main_option(
+        "script_location",
+        str((Path(__file__).resolve().parents[2] / "app/db/alembic").resolve()),
+    )
+    config.set_main_option("sqlalchemy.url", f"sqlite:///{db_path}")
+
+    # The staged revision owns the nullable, unbackfilled shape. The activation
+    # revision that follows it makes the same column non-null with the 0.0
+    # default, so this test pins the stage on the revision itself rather than
+    # on the head, which the activation migration owns.
+    previous_revision = "20261211_000000_merge_cache_write_and_model_source_heads"
+    staged_revision = "20261212_000000_stage_limit_warmup_zero_compat"
+    command.upgrade(config, previous_revision)
+    engine = sa.create_engine(f"sqlite:///{db_path}")
+    try:
+        inspector = sa.inspect(engine)
+        assert "limit_warmup_reset_threshold_percent" not in {
+            str(column["name"]) for column in inspector.get_columns("dashboard_settings")
+        }
+        with engine.connect() as connection:
+            assert (
+                connection.execute(
+                    text("SELECT limit_warmup_exhausted_threshold_percent FROM dashboard_settings WHERE id = 1")
+                ).scalar_one()
+                == 99.0
+            )
+    finally:
+        engine.dispose()
+
+    command.upgrade(config, staged_revision)
+    engine = sa.create_engine(f"sqlite:///{db_path}")
+    try:
+        inspector = sa.inspect(engine)
+        columns = {str(column["name"]): column for column in inspector.get_columns("dashboard_settings")}
+        assert columns["limit_warmup_reset_threshold_percent"]["nullable"] is True
+        assert columns["limit_warmup_reset_threshold_percent"]["default"] is None
+        with engine.connect() as connection:
+            values = connection.execute(
+                text(
+                    "SELECT limit_warmup_reset_threshold_percent, "
+                    "limit_warmup_exhausted_threshold_percent FROM dashboard_settings WHERE id = 1"
+                )
+            ).one()
+        assert values == (None, 99.0)
+    finally:
+        engine.dispose()
+
+    command.downgrade(config, previous_revision)
+    engine = sa.create_engine(f"sqlite:///{db_path}")
+    try:
+        inspector = sa.inspect(engine)
+        columns = {str(column["name"]) for column in inspector.get_columns("dashboard_settings")}
+        assert "limit_warmup_reset_threshold_percent" not in columns
+        assert "limit_warmup_exhausted_threshold_percent" in columns
+        with engine.connect() as connection:
+            assert (
+                connection.execute(
+                    text("SELECT limit_warmup_exhausted_threshold_percent FROM dashboard_settings WHERE id = 1")
+                ).scalar_one()
+                == 99.0
+            )
+    finally:
+        engine.dispose()
 
 
 @pytest.mark.asyncio
@@ -195,6 +267,7 @@ async def test_run_startup_migrations_handles_unknown_legacy_rows(db_setup):
 @pytest.mark.skipif(not _HAS_REVISION_REMAP, reason="requires revision remap support")
 async def test_run_startup_migrations_auto_remaps_legacy_alembic_revision_ids(db_setup):
     await run_startup_migrations(_DATABASE_URL)
+    await _omit_context_tables_from_historical_schema()
 
     legacy_head = "013_add_dashboard_settings_routing_strategy"
     async with SessionLocal() as session:
@@ -214,6 +287,7 @@ async def test_run_startup_migrations_auto_remaps_legacy_alembic_revision_ids(db
 @pytest.mark.skipif(not _HAS_REVISION_REMAP, reason="requires revision remap support")
 async def test_run_startup_migrations_auto_remaps_firewall_legacy_revision_id(db_setup):
     await run_startup_migrations(_DATABASE_URL)
+    await _omit_context_tables_from_historical_schema()
 
     legacy_firewall_revision = "014_add_api_firewall_allowlist"
     async with SessionLocal() as session:
@@ -236,6 +310,7 @@ async def test_run_startup_migrations_auto_remaps_firewall_legacy_revision_id(db
 @pytest.mark.skipif(not _HAS_REVISION_REMAP, reason="requires revision remap support")
 async def test_run_startup_migrations_handles_legacy_schema_table_and_legacy_alembic_id_together(db_setup):
     await run_startup_migrations(_DATABASE_URL)
+    await _omit_context_tables_from_historical_schema()
 
     async with SessionLocal() as session:
         await session.execute(
@@ -305,6 +380,7 @@ async def test_postgresql_upgrade_head_from_empty_database(db_setup):
 )
 async def test_postgresql_startup_migration_auto_remap_legacy_head(db_setup):
     await run_startup_migrations(_DATABASE_URL)
+    await _omit_context_tables_from_historical_schema()
 
     async with SessionLocal() as session:
         await session.execute(
@@ -516,14 +592,20 @@ async def test_run_startup_migrations_drops_accounts_email_unique_with_non_casca
             assert "limit_warmup_prompt" in dashboard_columns
             assert "limit_warmup_cooldown_seconds" in dashboard_columns
             assert "limit_warmup_exhausted_threshold_percent" in dashboard_columns
+            assert "limit_warmup_reset_threshold_percent" in dashboard_columns
             assert "limit_warmup_idle_threshold_percent" in dashboard_columns
             assert "limit_warmup_min_available_percent" in dashboard_columns
-            exhausted_threshold = (
+            legacy_threshold, active_threshold = (
                 await session.execute(
-                    text("SELECT limit_warmup_exhausted_threshold_percent FROM dashboard_settings WHERE id=1")
+                    text(
+                        "SELECT limit_warmup_exhausted_threshold_percent, "
+                        "limit_warmup_reset_threshold_percent "
+                        "FROM dashboard_settings WHERE id=1"
+                    )
                 )
-            ).scalar_one()
-            assert exhausted_threshold == 99.0
+            ).one()
+            assert legacy_threshold == 99.0
+            assert active_threshold == 0.0
             idle_threshold = (
                 await session.execute(
                     text("SELECT limit_warmup_idle_threshold_percent FROM dashboard_settings WHERE id=1")
@@ -938,6 +1020,302 @@ async def test_dashboard_settings_default_flip_migration_updates_pristine_fresh_
             ).one()
             assert row[0] in (True, 1)
             assert row[1] in (True, 1)
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("initial_threshold", "initial_version", "was_updated", "expected_threshold"),
+    [
+        (99.0, 1, False, 0.0),
+        (99.0, 1, True, 0.0),
+        (99.0, 2, False, 0.0),
+        (50.0, 2, False, 0.0),
+    ],
+)
+async def test_limit_warmup_threshold_migration_adds_active_column_without_mutating_legacy(
+    tmp_path,
+    initial_threshold: float,
+    initial_version: int,
+    was_updated: bool,
+    expected_threshold: float,
+):
+    db_filename = f"limit-warmup-threshold-{initial_threshold}-v{initial_version}-u{was_updated}.sqlite"
+    db_url = f"sqlite+aiosqlite:///{tmp_path / db_filename}"
+    parent_revision = "20260830_000000_add_quota_warmup_claim_expiry"
+
+    await to_thread.run_sync(lambda: run_upgrade(db_url, parent_revision, bootstrap_legacy=True))
+
+    engine = create_async_engine(db_url, future=True)
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        async with session_factory() as session:
+            await session.execute(
+                text(
+                    """
+                    UPDATE dashboard_settings
+                    SET limit_warmup_exhausted_threshold_percent = :initial_threshold,
+                        version = :initial_version
+                    WHERE id = 1
+                    """
+                ),
+                {
+                    "initial_threshold": initial_threshold,
+                    "initial_version": initial_version,
+                },
+            )
+            if was_updated:
+                await session.execute(
+                    text(
+                        """
+                        UPDATE dashboard_settings
+                        SET updated_at = '2099-01-01 00:00:00'
+                        WHERE id = 1
+                        """
+                    )
+                )
+            await session.commit()
+
+        await to_thread.run_sync(lambda: run_upgrade(db_url, "head", bootstrap_legacy=False))
+
+        async with session_factory() as session:
+            legacy_value, active_value = (
+                await session.execute(
+                    text(
+                        """
+                        SELECT limit_warmup_exhausted_threshold_percent,
+                               limit_warmup_reset_threshold_percent
+                        FROM dashboard_settings
+                        WHERE id = 1
+                        """
+                    )
+                )
+            ).one()
+            assert legacy_value == initial_threshold
+            assert active_value == expected_threshold
+
+            columns = (await session.execute(text("PRAGMA table_info(dashboard_settings)"))).all()
+            legacy_column = next(row for row in columns if row[1] == "limit_warmup_exhausted_threshold_percent")
+            active_column = next(row for row in columns if row[1] == "limit_warmup_reset_threshold_percent")
+            assert legacy_column[4] in ("99.0", "99")
+            assert active_column[4] in ("0.0", "0")
+
+        from alembic import command
+
+        from app.db.migrate import _build_alembic_config
+
+        compatibility_revision = "20261212_000000_stage_limit_warmup_zero_compat"
+        await to_thread.run_sync(lambda: command.downgrade(_build_alembic_config(db_url), compatibility_revision))
+
+        async with session_factory() as session:
+            legacy_value = (
+                await session.execute(
+                    text(
+                        """
+                        SELECT limit_warmup_exhausted_threshold_percent
+                        FROM dashboard_settings
+                        WHERE id = 1
+                        """
+                    )
+                )
+            ).scalar_one()
+            assert legacy_value == initial_threshold
+
+            columns = (await session.execute(text("PRAGMA table_info(dashboard_settings)"))).all()
+            column_names = {row[1] for row in columns}
+            legacy_column = next(row for row in columns if row[1] == "limit_warmup_exhausted_threshold_percent")
+            assert "limit_warmup_reset_threshold_percent" in column_names
+            assert legacy_column[4] in ("99.0", "99")
+            active_column = next(row for row in columns if row[1] == "limit_warmup_reset_threshold_percent")
+            assert active_column[3] == 0
+            assert active_column[4] is None
+
+        await to_thread.run_sync(lambda: command.upgrade(_build_alembic_config(db_url), "head"))
+
+        async with session_factory() as session:
+            legacy_value, active_value = (
+                await session.execute(
+                    text(
+                        """
+                        SELECT limit_warmup_exhausted_threshold_percent,
+                               limit_warmup_reset_threshold_percent
+                        FROM dashboard_settings
+                        WHERE id = 1
+                        """
+                    )
+                )
+            ).one()
+            assert legacy_value == initial_threshold
+            assert active_value == expected_threshold
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("updated_legacy_threshold", [75.0, 99.0])
+async def test_limit_warmup_threshold_migration_does_not_sync_legacy_writes(
+    tmp_path,
+    updated_legacy_threshold: float,
+):
+    db_url = f"sqlite+aiosqlite:///{tmp_path / f'limit-warmup-legacy-write-{updated_legacy_threshold}.sqlite'}"
+    parent_revision = "20260830_000000_add_quota_warmup_claim_expiry"
+
+    await to_thread.run_sync(lambda: run_upgrade(db_url, parent_revision, bootstrap_legacy=True))
+
+    engine = create_async_engine(db_url, future=True)
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        async with session_factory() as session:
+            await session.execute(
+                text(
+                    """
+                    UPDATE dashboard_settings
+                    SET limit_warmup_exhausted_threshold_percent = 50.0,
+                        version = 2
+                    WHERE id = 1
+                    """
+                )
+            )
+            await session.commit()
+
+        await to_thread.run_sync(lambda: run_upgrade(db_url, "head", bootstrap_legacy=False))
+
+        async with session_factory() as session:
+            await session.execute(
+                text(
+                    """
+                    UPDATE dashboard_settings
+                    SET limit_warmup_exhausted_threshold_percent = :updated_threshold,
+                        version = version + 1
+                    WHERE id = 1
+                    """
+                ),
+                {"updated_threshold": updated_legacy_threshold},
+            )
+            await session.commit()
+
+            active_threshold = (
+                await session.execute(
+                    text(
+                        """
+                        SELECT limit_warmup_reset_threshold_percent
+                        FROM dashboard_settings
+                        WHERE id = 1
+                        """
+                    )
+                )
+            ).scalar_one()
+
+        assert active_threshold == 0.0
+
+        async with session_factory() as session:
+            await session.execute(
+                text(
+                    """
+                    UPDATE dashboard_settings
+                    SET limit_warmup_exhausted_threshold_percent = 99.0,
+                        limit_warmup_reset_threshold_percent = 0.0,
+                        version = version + 1
+                    WHERE id = 1
+                    """
+                )
+            )
+            await session.commit()
+
+            dual_write_values = (
+                await session.execute(
+                    text(
+                        """
+                        SELECT limit_warmup_exhausted_threshold_percent,
+                               limit_warmup_reset_threshold_percent
+                        FROM dashboard_settings
+                        WHERE id = 1
+                        """
+                    )
+                )
+            ).one()
+
+        assert dual_write_values == (99.0, 0.0)
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("active_threshold", "expected_legacy_threshold"),
+    [(0.0, 50.0), (37.5, 50.0)],
+)
+async def test_limit_warmup_threshold_downgrade_restores_compatibility_shape(
+    tmp_path,
+    active_threshold: float,
+    expected_legacy_threshold: float,
+):
+    db_url = f"sqlite+aiosqlite:///{tmp_path / f'limit-warmup-downgrade-{active_threshold}.sqlite'}"
+    parent_revision = "20260830_000000_add_quota_warmup_claim_expiry"
+    compatibility_revision = "20261212_000000_stage_limit_warmup_zero_compat"
+
+    await to_thread.run_sync(lambda: run_upgrade(db_url, parent_revision, bootstrap_legacy=True))
+
+    engine = create_async_engine(db_url, future=True)
+    session_factory = async_sessionmaker(engine, expire_on_commit=False)
+    try:
+        async with session_factory() as session:
+            await session.execute(
+                text(
+                    """
+                    UPDATE dashboard_settings
+                    SET limit_warmup_exhausted_threshold_percent = 50.0,
+                        version = 2
+                    WHERE id = 1
+                    """
+                )
+            )
+            await session.commit()
+
+        await to_thread.run_sync(lambda: run_upgrade(db_url, "head", bootstrap_legacy=False))
+
+        async with session_factory() as session:
+            await session.execute(
+                text(
+                    """
+                    UPDATE dashboard_settings
+                    SET limit_warmup_reset_threshold_percent = :active_threshold
+                    WHERE id = 1
+                    """
+                ),
+                {"active_threshold": active_threshold},
+            )
+            await session.commit()
+
+        from alembic import command
+
+        from app.db.migrate import _build_alembic_config
+
+        await to_thread.run_sync(lambda: command.downgrade(_build_alembic_config(db_url), compatibility_revision))
+
+        async with session_factory() as session:
+            legacy_threshold = (
+                await session.execute(
+                    text(
+                        """
+                        SELECT limit_warmup_exhausted_threshold_percent
+                        FROM dashboard_settings
+                        WHERE id = 1
+                        """
+                    )
+                )
+            ).scalar_one()
+
+        assert legacy_threshold == expected_legacy_threshold
+
+        async with session_factory() as session:
+            active_threshold_after_downgrade = (
+                await session.execute(
+                    text("SELECT limit_warmup_reset_threshold_percent FROM dashboard_settings WHERE id = 1")
+                )
+            ).scalar_one()
+        assert active_threshold_after_downgrade == active_threshold
     finally:
         await engine.dispose()
 
@@ -3280,6 +3658,178 @@ async def test_missing_cost_index_upgrade_downgrade_and_query_plan(tmp_path):
         await engine.dispose()
 
 
+async def _omit_context_tables_from_historical_schema() -> None:
+    """Current metadata must not pre-create tables when simulating older revisions."""
+    async with SessionLocal() as session:
+        await session.execute(text("DROP TABLE IF EXISTS codex_context_participants"))
+        await session.execute(text("DROP TABLE IF EXISTS codex_context_sessions"))
+        await session.commit()
+
+
+@pytest.fixture
+async def db_setup(_reset_db_state):
+    await _omit_context_tables_from_historical_schema()
+    return _reset_db_state
+
+
+@pytest.mark.asyncio
+async def test_codex_context_migration_preserves_rows_and_round_trips(db_setup):
+    from alembic import command
+    from sqlalchemy import inspect as sa_inspect
+
+    from app.db.migrate import _build_alembic_config
+
+    parent = "20260830_000000_add_quota_warmup_claim_expiry"
+    tables = {"codex_context_sessions", "codex_context_participants"}
+    await to_thread.run_sync(lambda: run_upgrade(_DATABASE_URL, "head", bootstrap_legacy=True))
+    async with SessionLocal() as session:
+        await AccountsRepository(session).upsert(_make_account("context-preserved", "test@example.com", "plus"))
+        await session.execute(
+            text("INSERT INTO codex_context_sessions VALUES ('00000000-0000-4000-8000-000000000011', 'key', 'owner')")
+        )
+        await session.execute(
+            text("INSERT INTO codex_context_participants VALUES ('00000000-0000-4000-8000-000000000011', 'owner')")
+        )
+        await session.commit()
+    await to_thread.run_sync(lambda: run_upgrade(_DATABASE_URL, "head", bootstrap_legacy=True))
+    async with SessionLocal() as session:
+        assert await session.scalar(text("SELECT count(*) FROM codex_context_participants")) == 1
+        assert await session.scalar(text("SELECT owner_account_id FROM codex_context_sessions")) == "owner"
+    await to_thread.run_sync(lambda: command.downgrade(_build_alembic_config(_DATABASE_URL), parent))
+    engine = create_async_engine(_DATABASE_URL)
+    try:
+        async with engine.connect() as conn:
+            assert not tables & set(await conn.run_sync(lambda c: sa_inspect(c).get_table_names()))
+        await to_thread.run_sync(lambda: run_upgrade(_DATABASE_URL, "head", bootstrap_legacy=True))
+        async with engine.connect() as conn:
+            assert tables <= set(await conn.run_sync(lambda c: sa_inspect(c).get_table_names()))
+        assert not check_schema_drift(_DATABASE_URL)
+        async with SessionLocal() as session:
+            assert await session.get(Account, "context-preserved") is not None
+            assert await session.scalar(text("SELECT count(*) FROM codex_context_sessions")) == 0
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_astra_notes_key_migration_defaults_and_round_trip(db_setup):
+    from alembic import command
+    from sqlalchemy import inspect as sa_inspect
+
+    from app.db.migrate import _build_alembic_config
+
+    parent = "20260922_000000_merge_context_scim_overflow_heads"
+    config = _build_alembic_config(_DATABASE_URL)
+    await to_thread.run_sync(lambda: run_upgrade(_DATABASE_URL, "head", bootstrap_legacy=True))
+    await to_thread.run_sync(lambda: command.downgrade(config, parent))
+    engine = create_async_engine(_DATABASE_URL)
+    try:
+        async with engine.begin() as conn:
+            assert "auto_enable_astra_notes" not in await conn.run_sync(
+                lambda c: {column["name"] for column in sa_inspect(c).get_columns("api_keys")}
+            )
+            await conn.execute(
+                text(
+                    "INSERT INTO api_keys (id, name, key_hash, key_prefix, is_active) "
+                    "VALUES ('notes-migration', 'Existing key', 'synthetic-hash', 'test', TRUE)"
+                )
+            )
+        for _ in range(2):
+            await to_thread.run_sync(lambda: run_upgrade(_DATABASE_URL, "head", bootstrap_legacy=True))
+            async with engine.begin() as conn:
+                row = (
+                    await conn.execute(
+                        text("SELECT name, auto_enable_astra_notes FROM api_keys WHERE id = 'notes-migration'")
+                    )
+                ).one()
+                assert row[0] == "Existing key"
+                assert not row[1]
+                await conn.execute(text("UPDATE api_keys SET auto_enable_astra_notes = TRUE"))
+            assert not await to_thread.run_sync(lambda: check_schema_drift(_DATABASE_URL))
+            await to_thread.run_sync(lambda: command.downgrade(config, parent))
+        await to_thread.run_sync(lambda: run_upgrade(_DATABASE_URL, "head", bootstrap_legacy=True))
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.parametrize(
+    "existing_tables",
+    [
+        ("codex_context_sessions",),
+        ("codex_context_participants",),
+        ("codex_context_sessions", "codex_context_participants"),
+    ],
+)
+async def test_codex_context_migration_rejects_unowned_tables_without_changes(db_setup, existing_tables):
+    from sqlalchemy import inspect as sa_inspect
+
+    parent = "20260913_000000_add_oidc_provider_flow"
+    await to_thread.run_sync(lambda: run_upgrade(_DATABASE_URL, parent, bootstrap_legacy=False))
+    async with SessionLocal() as session:
+        for table in existing_tables:
+            await session.execute(text(f"CREATE TABLE {table} (marker TEXT NOT NULL)"))
+            await session.execute(text(f"INSERT INTO {table} (marker) VALUES ('preserve-me')"))
+        await session.commit()
+    with pytest.raises(RuntimeError, match="Refusing to adopt pre-existing context tables"):
+        # Exercise the ownership migration itself. Independent upstream branches
+        # may legitimately advance before a later upgrade-to-head failure.
+        await to_thread.run_sync(
+            lambda: run_upgrade(_DATABASE_URL, "20260905_120000_add_codex_context_ownership", bootstrap_legacy=False)
+        )
+    async with SessionLocal() as session:
+        assert await session.scalar(text("SELECT version_num FROM alembic_version")) == parent
+        for table in existing_tables:
+            assert (await session.scalars(text(f"SELECT marker FROM {table}"))).all() == ["preserve-me"]
+    engine = create_async_engine(_DATABASE_URL)
+    try:
+        async with engine.connect() as conn:
+            tables = set(await conn.run_sync(lambda c: sa_inspect(c).get_table_names()))
+            assert tables & {"codex_context_sessions", "codex_context_participants"} == set(existing_tables)
+    finally:
+        await engine.dispose()
+
+
+async def test_model_source_pins_kind_expires_index_upgrade_downgrade_and_query_plan(tmp_path):
+    """The dashboard's live thread-pin count rides the index instead of walking the table."""
+    from alembic import command
+
+    from app.db.migrate import _build_alembic_config
+
+    db_url = f"sqlite+aiosqlite:///{tmp_path / 'pins-kind-expires.sqlite'}"
+    parent = "20260910_020000_add_dashboard_role_mappings"
+    # The subsequent overflow retirement drops this table. Inspect the index
+    # while its owning revision is active, then verify the final head separately.
+    await to_thread.run_sync(
+        lambda: run_upgrade(db_url, "20260911_000000_model_source_pins_kind_expires_index", bootstrap_legacy=False)
+    )
+    engine = create_async_engine(db_url)
+    try:
+        async with engine.connect() as conn:
+            plan = (
+                await conn.execute(
+                    text(
+                        "EXPLAIN QUERY PLAN SELECT count(*) FROM model_source_pins "
+                        "WHERE kind = :kind AND expires_at > :now AND purge_at > :now"
+                    ),
+                    {"kind": "thread", "now": "2026-09-11 00:00:00"},
+                )
+            ).fetchall()
+            assert "ix_model_source_pins_kind_expires_at" in str(plan)
+            assert "SCAN model_source_pins" not in str(plan)
+        await to_thread.run_sync(lambda: command.downgrade(_build_alembic_config(db_url), parent))
+        async with engine.connect() as conn:
+            assert (
+                await conn.scalar(
+                    text("SELECT count(*) FROM sqlite_master WHERE name='ix_model_source_pins_kind_expires_at'")
+                )
+                == 0
+            )
+        await to_thread.run_sync(lambda: run_upgrade(db_url, "head", bootstrap_legacy=False))
+        assert await to_thread.run_sync(lambda: check_schema_drift(db_url)) == ()
+    finally:
+        await engine.dispose()
+
+
 @pytest.mark.asyncio
 async def test_guest_session_generation_migration_upgrade_and_downgrade(tmp_path):
     """Upgrade adds the NOT NULL guest_session_generation counter seeded at 0;
@@ -3408,6 +3958,298 @@ async def test_http_bridge_terminal_append_phase_migration_upgrade_and_downgrade
         await to_thread.run_sync(lambda: command.downgrade(_build_alembic_config(db_url), parent_revision))
         async with engine.connect() as conn:
             assert column not in await conn.run_sync(_columns)
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_http_bridge_transcript_core_migration_upgrade_and_downgrade(tmp_path):
+    """Transcript storage expands the operation row without wiring behavior."""
+    from alembic import command
+    from alembic.script import ScriptDirectory
+
+    from app.db.migrate import _build_alembic_config
+
+    db_url = f"sqlite+aiosqlite:///{tmp_path / 'http-bridge-transcript-core.sqlite'}"
+    revision = "20261212_020000_add_http_bridge_transcript_core"
+    parent_revision = ScriptDirectory.from_config(_build_alembic_config(db_url)).get_revision(revision).down_revision
+    assert isinstance(parent_revision, str)
+    table = "http_bridge_operations"
+    columns_added = (
+        "transcript_version",
+        "response_output_items_json",
+        "response_output_items_complete",
+        "response_replay_input_json",
+        "response_replay_input_complete",
+        "response_replay_input_turn_count",
+    )
+    indexes_added = (
+        "idx_http_bridge_operations_session_state_created",
+        "idx_http_bridge_operations_response_state",
+    )
+
+    async def _schema(engine):
+        async with engine.connect() as conn:
+            columns = {
+                row[1]: {"notnull": row[3], "default": row[4]}
+                for row in (await conn.execute(text(f"PRAGMA table_info({table})"))).all()
+            }
+            indexes = {row[1] for row in (await conn.execute(text("PRAGMA index_list(http_bridge_operations)"))).all()}
+            return columns, indexes
+
+    await to_thread.run_sync(lambda: run_upgrade(db_url, parent_revision, bootstrap_legacy=False))
+    engine = create_async_engine(db_url, future=True)
+    try:
+        before_columns, before_indexes = await _schema(engine)
+        assert all(column not in before_columns for column in columns_added)
+        assert all(index not in before_indexes for index in indexes_added)
+
+        async with engine.begin() as conn:
+            await conn.execute(
+                text(
+                    """
+                    INSERT INTO http_bridge_sessions (
+                        id, session_key_kind, session_key_value, session_key_hash,
+                        api_key_scope, owner_instance_id, owner_epoch, state,
+                        created_at, updated_at, last_seen_at
+                    ) VALUES (
+                        'legacy-transcript-session', 'conversation', 'legacy-transcript-conversation',
+                        'legacy-transcript-hash', 'legacy-transcript-scope', 'legacy-transcript-instance',
+                        1, 'active', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+                    )
+                    """
+                )
+            )
+            await conn.execute(
+                text(
+                    """
+                    INSERT INTO http_bridge_operations (
+                        operation_id, session_id, request_fingerprint, state,
+                        event_bytes, event_spool_complete, spool_format,
+                        created_at, updated_at
+                    ) VALUES (
+                        'legacy-transcript-operation', 'legacy-transcript-session',
+                        'legacy-transcript-fingerprint', 'completed',
+                        0, 1, 'rows_v1', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+                    )
+                    """
+                )
+            )
+
+        await to_thread.run_sync(lambda: run_upgrade(db_url, revision, bootstrap_legacy=False))
+        after_columns, after_indexes = await _schema(engine)
+        assert all(column in after_columns for column in columns_added)
+        assert all(index in after_indexes for index in indexes_added)
+        assert after_columns["transcript_version"]["notnull"] == 1
+        assert after_columns["response_output_items_complete"]["notnull"] == 1
+        assert after_columns["response_replay_input_complete"]["notnull"] == 1
+        assert after_columns["response_replay_input_turn_count"]["notnull"] == 1
+        async with engine.connect() as conn:
+            legacy_values = (
+                await conn.execute(
+                    text(
+                        """
+                        SELECT transcript_version, response_output_items_json,
+                               response_output_items_complete, response_replay_input_json,
+                               response_replay_input_complete, response_replay_input_turn_count
+                        FROM http_bridge_operations
+                        WHERE operation_id = 'legacy-transcript-operation'
+                        """
+                    )
+                )
+            ).one()
+        assert legacy_values == (0, None, 0, None, 0, 0)
+
+        # A fork already using the transcript columns can also carry upstream's
+        # independent merge stamp. Preserve the transcript when the ledgers converge.
+        async with engine.begin() as conn:
+            await conn.execute(text("UPDATE http_bridge_operations SET transcript_version = 7"))
+            await conn.execute(
+                text("UPDATE alembic_version SET version_num = '20260914_010000_add_http_bridge_transcript_core'")
+            )
+            await conn.execute(
+                text("INSERT INTO alembic_version (version_num) VALUES (:parent)"),
+                {"parent": "20260918_000000_merge_scim_and_overflow_heads"},
+            )
+        remapped = await to_thread.run_sync(lambda: run_upgrade(db_url, revision, bootstrap_legacy=False))
+        assert remapped.current_revision == revision
+        async with engine.connect() as conn:
+            assert (await conn.execute(text("SELECT transcript_version FROM http_bridge_operations"))).scalar_one() == 7
+
+        await to_thread.run_sync(lambda: command.downgrade(_build_alembic_config(db_url), parent_revision))
+        reverted_columns, reverted_indexes = await _schema(engine)
+        assert all(column not in reverted_columns for column in columns_added)
+        assert all(index not in reverted_indexes for index in indexes_added)
+        async with engine.connect() as conn:
+            retained_operation = (
+                await conn.execute(
+                    text(
+                        """
+                        SELECT operation_id, state
+                        FROM http_bridge_operations
+                        WHERE operation_id = 'legacy-transcript-operation'
+                        """
+                    )
+                )
+            ).one()
+        assert retained_operation == ("legacy-transcript-operation", "completed")
+
+        result = await to_thread.run_sync(lambda: run_upgrade(db_url, "head", bootstrap_legacy=False))
+        assert result.current_revision == _HEAD_REVISION
+        final_columns, final_indexes = await _schema(engine)
+        assert all(column in final_columns for column in columns_added)
+        assert all(index in final_indexes for index in indexes_added)
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_legacy_79ee944f_transcript_core_upgrade_drops_obsolete_overflow_schema(tmp_path):
+    """A database stamped at legacy 79ee944f runs the guarded overflow withdrawal on upgrade."""
+    from sqlalchemy import inspect as sa_inspect
+
+    db_url = f"sqlite+aiosqlite:///{tmp_path / 'legacy-79ee944f-transcript.sqlite'}"
+    pre_withdrawal_revision = "20260913_000000_add_oidc_provider_flow"
+    transcript_columns = (
+        "transcript_version",
+        "response_output_items_json",
+        "response_output_items_complete",
+        "response_replay_input_json",
+        "response_replay_input_complete",
+        "response_replay_input_turn_count",
+    )
+    transcript_indexes = (
+        "idx_http_bridge_operations_session_state_created",
+        "idx_http_bridge_operations_response_state",
+    )
+
+    assert OLD_TO_NEW_REVISION_MAP["20260914_010000_add_http_bridge_transcript_core"] == pre_withdrawal_revision
+    assert (
+        OLD_TO_NEW_REVISION_MAP["20260914_000001_merge_scim_and_subscription_heads"]
+        == "20260918_000000_merge_scim_and_overflow_heads"
+    )
+    assert (
+        OLD_TO_NEW_REVISION_MAP["20260924_000000_merge_transcript_and_main_heads"]
+        == "20260918_000000_merge_scim_and_overflow_heads"
+    )
+
+    await to_thread.run_sync(lambda: run_upgrade(db_url, pre_withdrawal_revision, bootstrap_legacy=False))
+    engine = create_async_engine(db_url, future=True)
+    try:
+        # Simulate legacy 79ee944f having upgraded from OIDC directly to
+        # 20260914_010000_add_http_bridge_transcript_core without crossing the
+        # subscription-overflow withdrawal or SCIM revisions.
+        async with engine.begin() as conn:
+            await conn.execute(
+                text("ALTER TABLE http_bridge_operations ADD COLUMN transcript_version INTEGER NOT NULL DEFAULT 0")
+            )
+            await conn.execute(text("ALTER TABLE http_bridge_operations ADD COLUMN response_output_items_json TEXT"))
+            await conn.execute(
+                text(
+                    "ALTER TABLE http_bridge_operations "
+                    "ADD COLUMN response_output_items_complete BOOLEAN NOT NULL DEFAULT false"
+                )
+            )
+            await conn.execute(text("ALTER TABLE http_bridge_operations ADD COLUMN response_replay_input_json TEXT"))
+            await conn.execute(
+                text(
+                    "ALTER TABLE http_bridge_operations "
+                    "ADD COLUMN response_replay_input_complete BOOLEAN NOT NULL DEFAULT false"
+                )
+            )
+            await conn.execute(
+                text(
+                    "ALTER TABLE http_bridge_operations "
+                    "ADD COLUMN response_replay_input_turn_count INTEGER NOT NULL DEFAULT 0"
+                )
+            )
+            await conn.execute(
+                text(
+                    "CREATE INDEX idx_http_bridge_operations_session_state_created "
+                    "ON http_bridge_operations (session_id, state, created_at)"
+                )
+            )
+            await conn.execute(
+                text(
+                    "CREATE INDEX idx_http_bridge_operations_response_state "
+                    "ON http_bridge_operations (response_id, state)"
+                )
+            )
+            await conn.execute(
+                text(
+                    """
+                    INSERT INTO http_bridge_sessions (
+                        id, session_key_kind, session_key_value, session_key_hash,
+                        api_key_scope, owner_instance_id, owner_epoch, state,
+                        created_at, updated_at, last_seen_at
+                    ) VALUES (
+                        'legacy-79ee944f-session', 'conversation', 'legacy-79ee944f-conversation',
+                        'legacy-79ee944f-hash', 'legacy-79ee944f-scope', 'legacy-79ee944f-instance',
+                        1, 'active', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+                    )
+                    """
+                )
+            )
+            await conn.execute(
+                text(
+                    """
+                    INSERT INTO http_bridge_operations (
+                        operation_id, session_id, request_fingerprint, state,
+                        event_bytes, event_spool_complete, spool_format,
+                        transcript_version, created_at, updated_at
+                    ) VALUES (
+                        'legacy-79ee944f-operation', 'legacy-79ee944f-session',
+                        'legacy-79ee944f-fingerprint', 'completed',
+                        0, 1, 'rows_v1', 7, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+                    )
+                    """
+                )
+            )
+            await conn.execute(
+                text("UPDATE alembic_version SET version_num = '20260914_010000_add_http_bridge_transcript_core'")
+            )
+
+        def _snapshot(sync_conn):
+            inspector = sa_inspect(sync_conn)
+            return {
+                "has_pins": inspector.has_table("model_source_pins"),
+                "has_scim_tokens": inspector.has_table("dashboard_scim_tokens"),
+                "settings_columns": {col["name"] for col in inspector.get_columns("dashboard_settings")},
+                "identity_columns": {col["name"] for col in inspector.get_columns("dashboard_identities")},
+                "op_columns": {col["name"] for col in inspector.get_columns("http_bridge_operations")},
+                "op_indexes": {idx["name"] for idx in inspector.get_indexes("http_bridge_operations")},
+            }
+
+        async with engine.connect() as conn:
+            before = await conn.run_sync(_snapshot)
+        assert before["has_pins"] is True
+        assert {"subscription_overflow_source_id", "subscription_overflow_drain_until"} <= before["settings_columns"]
+        assert all(col in before["op_columns"] for col in transcript_columns)
+        assert all(idx in before["op_indexes"] for idx in transcript_indexes)
+
+        upgraded = await to_thread.run_sync(lambda: run_upgrade(db_url, "head", bootstrap_legacy=False))
+        assert upgraded.current_revision == _HEAD_REVISION
+
+        async with engine.connect() as conn:
+            after = await conn.run_sync(_snapshot)
+            preserved_version = (
+                await conn.execute(
+                    text(
+                        "SELECT transcript_version FROM http_bridge_operations "
+                        "WHERE operation_id = 'legacy-79ee944f-operation'"
+                    )
+                )
+            ).scalar_one()
+
+        assert after["has_pins"] is False
+        assert "subscription_overflow_source_id" not in after["settings_columns"]
+        assert "subscription_overflow_drain_until" not in after["settings_columns"]
+        assert after["has_scim_tokens"] is True
+        assert "user_name" in after["identity_columns"]
+        assert all(col in after["op_columns"] for col in transcript_columns)
+        assert all(idx in after["op_indexes"] for idx in transcript_indexes)
+        assert preserved_version == 7
+        assert not await to_thread.run_sync(lambda: check_schema_drift(db_url))
     finally:
         await engine.dispose()
 
@@ -3565,6 +4407,54 @@ async def test_account_usage_limits_migrations_upgrade_and_downgrade(tmp_path, d
 
 
 @pytest.mark.asyncio
+async def test_accounts_email_lower_index_migration_round_trips_and_serves_lookup(tmp_path):
+    from alembic import command
+
+    from app.db.migrate import _build_alembic_config
+
+    db_url = f"sqlite+aiosqlite:///{tmp_path / 'accounts-email-lower-index.sqlite'}"
+    parent_revision = "20260828_000000_add_accounts_chatgpt_identity_index"
+    index_revision = "20260828_010000_add_accounts_email_lower_index"
+    index_name = "idx_accounts_email_lower"
+
+    async def _index_sql(engine) -> str | None:
+        async with engine.connect() as conn:
+            return (
+                await conn.execute(
+                    text("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = :index_name"),
+                    {"index_name": index_name},
+                )
+            ).scalar_one_or_none()
+
+    await to_thread.run_sync(lambda: run_upgrade(db_url, parent_revision, bootstrap_legacy=False))
+    engine = create_async_engine(db_url, future=True)
+    try:
+        assert await _index_sql(engine) is None
+
+        await to_thread.run_sync(lambda: run_upgrade(db_url, index_revision, bootstrap_legacy=False))
+        index_sql = await _index_sql(engine)
+        assert index_sql is not None
+        assert "lower(email)" in index_sql.lower()
+
+        async with engine.connect() as conn:
+            query_plan = (
+                await conn.execute(
+                    text("EXPLAIN QUERY PLAN SELECT id FROM accounts WHERE lower(email) = 'bundle@example.invalid'")
+                )
+            ).all()
+        assert any(index_name in str(row) for row in query_plan)
+
+        await to_thread.run_sync(lambda: command.downgrade(_build_alembic_config(db_url), parent_revision))
+        assert await _index_sql(engine) is None
+
+        result = await to_thread.run_sync(lambda: run_upgrade(db_url, "head", bootstrap_legacy=False))
+        assert result.current_revision == _HEAD_REVISION
+        assert await _index_sql(engine) is not None
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_usage_limit_overrides_upgrade_without_previous_enabled_constraint(tmp_path):
     import sqlalchemy as sa
     from alembic.migration import MigrationContext
@@ -3634,6 +4524,54 @@ async def test_usage_limit_overrides_downgrade_with_missing_override_objects(tmp
             }
     finally:
         await engine.dispose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.skipif(
+    not _is_postgresql_database_url(_DATABASE_URL),
+    reason="PostgreSQL-only invalid normalized-email index repair test",
+)
+async def test_accounts_email_lower_index_migration_repairs_invalid_leftover_postgresql(db_setup):
+    from alembic import command
+
+    from app.db.migrate import _build_alembic_config
+
+    parent_revision = "20260828_000000_add_accounts_chatgpt_identity_index"
+    index_name = "idx_accounts_email_lower"
+
+    await run_startup_migrations(_DATABASE_URL)
+    await to_thread.run_sync(lambda: command.downgrade(_build_alembic_config(_DATABASE_URL), parent_revision))
+
+    async with SessionLocal() as session:
+        await session.execute(text(f"CREATE INDEX {index_name} ON accounts (email)"))
+        await session.execute(
+            text("UPDATE pg_index SET indisvalid = false WHERE indexrelid = CAST(:name AS regclass)"),
+            {"name": index_name},
+        )
+        await session.commit()
+
+    result = await run_startup_migrations(_DATABASE_URL)
+    assert result.current_revision == _HEAD_REVISION
+
+    async with SessionLocal() as session:
+        indisvalid = (
+            await session.execute(
+                text(
+                    "SELECT i.indisvalid FROM pg_index i "
+                    "JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = :name"
+                ),
+                {"name": index_name},
+            )
+        ).scalar_one()
+        indexdef = (
+            await session.execute(
+                text("SELECT pg_get_indexdef(CAST(:name AS regclass))"),
+                {"name": index_name},
+            )
+        ).scalar_one()
+
+    assert indisvalid is True
+    assert "lower((email)::text)" in indexdef.lower()
 
 
 @pytest.mark.asyncio

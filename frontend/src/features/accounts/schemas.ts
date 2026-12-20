@@ -68,7 +68,26 @@ export const AccountAdditionalQuotaSchema = z.object({
 // A maximum-used cap: 100 keeps nothing back, and 0 is rejected because it would block every request.
 const UsageLimitPercentSchema = z.number().gt(0).max(100);
 
+export const AccountSubscriptionInfoRequestSchema = z.object({
+  subscriptionExpiresOn: z.iso.date().nullable(),
+  sellerUrl: z.string().trim().max(4096).transform((s) => s || null).nullable().refine((value) => {
+    if (!value) return true;
+    try {
+      const url = new URL(value);
+      return ["http:", "https:"].includes(url.protocol) && !!url.hostname && !url.username && !url.password;
+    } catch { return false; }
+  }),
+});
+export type AccountSubscriptionInfoRequest = z.infer<typeof AccountSubscriptionInfoRequestSchema>;
+export const AccountSubscriptionInfoResponseSchema = z.object({
+  accountId: z.string(),
+  subscriptionExpiresOn: z.iso.date().nullable(),
+  sellerUrl: z.string().nullable(),
+});
+
 export const AccountSummarySchema = z.object({
+  subscriptionExpiresOn: z.iso.date().nullable().optional(),
+  sellerUrl: z.string().nullable().optional(),
   accountId: z.string(),
   chatgptAccountId: z.string().nullable().optional(),
   email: z.string(),
@@ -211,8 +230,22 @@ export const AccountActionResponseSchema = z.object({
   status: z.string(),
 });
 
+export const AccountRoutingObservationSchema = z.object({
+  accountId: z.string(),
+  scope: z.literal("replica_local"),
+  healthTier: z.number().int(),
+  inflightStreams: z.number().int().nonnegative(),
+  inflightResponseCreates: z.number().int().nonnegative(),
+  recentErrors: z.number().int().nonnegative(),
+  lastSelectedAt: z.iso.datetime({ offset: true }).nullable(),
+  cooldownUntil: z.iso.datetime({ offset: true }).nullable(),
+  overloadBackoffUntil: z.iso.datetime({ offset: true }).nullable(),
+  burstBackoffUntil: z.iso.datetime({ offset: true }).nullable(),
+});
+
 export const AccountProbeRequestSchema = z.object({
   model: z.string().min(1).optional(),
+  mode: z.enum(["wakeup", "completion"]).optional(),
 });
 
 export const AccountProbeResponseSchema = z.object({
@@ -225,6 +258,11 @@ export const AccountProbeResponseSchema = z.object({
   secondaryUsedPercentAfter: z.number().nullable(),
   accountStatusBefore: z.string(),
   accountStatusAfter: z.string(),
+  model: z.string().nullable().optional(),
+  outcome: z.enum(["completed", "failed", "incomplete"]).nullable().optional(),
+  latencyMs: z.number().int().nonnegative().nullable().optional(),
+  errorCode: z.string().nullable().optional(),
+  errorMessage: z.string().nullable().optional(),
 });
 
 export const AccountUsageResetConsumeRequestSchema = z.object({
@@ -360,6 +398,43 @@ export const ImportStateSchema = z.object({
   message: z.string().nullable(),
 });
 
+export const AccountBundlePortableMetadataSchema = z.object({
+  alias: z.string().nullable(),
+  planType: z.string(),
+  routingPolicy: AccountRoutingPolicySchema,
+  limitWarmupEnabled: z.boolean(),
+  securityWorkAuthorized: z.boolean(),
+});
+
+export const AccountBundlePreflightResponseSchema = z.object({
+  integrityToken: z.string(),
+  accountCount: z.number().int().nonnegative(),
+  newCount: z.number().int().nonnegative(),
+  matchingCount: z.number().int().nonnegative(),
+  accounts: z.array(z.object({
+    index: z.number().int().nonnegative(),
+    maskedIdentity: z.string(),
+    state: z.enum(["new", "matching"]),
+    metadata: AccountBundlePortableMetadataSchema,
+  })),
+});
+
+export const AccountBundleCommitResponseSchema = z.object({
+  summary: z.object({
+    imported: z.number().int().nonnegative(),
+    replaced: z.number().int().nonnegative(),
+    skipped: z.number().int().nonnegative(),
+    failed: z.number().int().nonnegative(),
+  }),
+  results: z.array(z.object({
+    index: z.number().int().nonnegative(),
+    outcome: z.enum(["imported", "replaced", "skipped", "failed"]),
+    destinationAccountId: z.string().nullable(),
+    warning: z.string().nullable(),
+  })),
+  warnings: z.array(z.string()),
+});
+
 export type UsageTrendPoint = z.infer<typeof UsageTrendPointSchema>;
 export type AccountSummary = z.infer<typeof AccountSummarySchema>;
 export type RateLimitResetCreditItem = z.infer<typeof RateLimitResetCreditItemSchema>;
@@ -414,3 +489,5 @@ export type RuntimeConnectAddressResponse = z.infer<
 >;
 export type OAuthState = z.infer<typeof OAuthStateSchema>;
 export type ImportState = z.infer<typeof ImportStateSchema>;
+export type AccountBundlePreflightResponse = z.infer<typeof AccountBundlePreflightResponseSchema>;
+export type AccountBundleCommitResponse = z.infer<typeof AccountBundleCommitResponseSchema>;

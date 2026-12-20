@@ -4,6 +4,7 @@ import asyncio
 import logging
 import time
 import uuid
+from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import AsyncContextManager, Callable, Protocol
@@ -42,13 +43,20 @@ _MAX_CONCURRENT_WARMUP_SENDS = 4
 _ROLLING_WINDOW_SECONDS = 300 * 60
 _SHORT_WINDOW_MAX_MINUTES = 24 * 60
 _STAGGER_SLOT_GRACE_SECONDS = 60
+_SLIDING_RESET_TOLERANCE_SECONDS = 30
 _IDLE_PRIMARY_WINDOW = "primary_idle"
 # Minimum reset_at forward jump (in seconds) to confirm a real quota window reset.
-# Upstream timestamp jitter of ~1 second must not trigger a warm-up.
-_RESET_CONFIRMED_MIN_JUMP_SECONDS = 60
-# Persist the upstream value, but treat nearby values as the same reset. This
-# avoids duplicate attempts when reset_at jitters between refresh cycles.
-_RESET_AT_JITTER_TOLERANCE_SECONDS = 5
+# Upstream timestamp jitter under 60 seconds must not trigger a warm-up.
+RESET_CONFIRMED_MIN_JUMP_SECONDS = 60
+# Persist the upstream value, but treat any same-window jitter (< 60s) as the
+# same reset across recovery searches and attempt claims without blocking a 60s jump.
+RESET_AT_JITTER_TOLERANCE_SECONDS = RESET_CONFIRMED_MIN_JUMP_SECONDS - 1
+
+
+@dataclass(frozen=True, slots=True)
+class UsageResetEvidence:
+    before: UsageHistory
+    after: UsageHistory
 
 
 @dataclass(frozen=True, slots=True)
@@ -441,18 +449,20 @@ class LimitWarmupService:
         before_secondary: dict[str, UsageHistory],
         after_primary: dict[str, UsageHistory],
         after_secondary: dict[str, UsageHistory],
-        usage_limit_secondary: dict[str, UsageHistory],
-        usage_limit_monthly: dict[str, UsageHistory],
+        usage_limit_secondary: dict[str, UsageHistory] | None = None,
+        usage_limit_monthly: dict[str, UsageHistory] | None = None,
         previous_plan_types: dict[str, str | None] | None = None,
         refresh_started_at: datetime | None = None,
         usage_refresh_interval_seconds: int = _STAGGER_SLOT_GRACE_SECONDS,
+        reset_evidence: dict[tuple[str, str], UsageResetEvidence] | None = None,
+        usage_written: bool = True,
     ) -> None:
         if not settings.limit_warmup_enabled:
             return
         # C2-3 resilience toggles: bound before the warmup fan-out so the
         # upstream probes gate their breaker on the dashboard value.
         bind_resilience_toggles(settings)
-        selected_windows = _selected_windows(settings.limit_warmup_windows)
+        selected_windows = selected_warmup_windows(settings.limit_warmup_windows)
         if not selected_windows:
             return
 
@@ -467,7 +477,14 @@ class LimitWarmupService:
         staggered_accounts = [
             account
             for account in stagger_source
-            if _account_is_safe_candidate(account) and account.limit_warmup_enabled
+            if _account_is_safe_candidate(account)
+            and account.limit_warmup_enabled
+            and is_short_window_primary_sample(
+                account.id,
+                primary=after_primary,
+                secondary=after_secondary,
+            )
+            is not False
         ]
         now = utcnow()
 
@@ -479,8 +496,8 @@ class LimitWarmupService:
             limit_state = evaluate_account_usage_limit(
                 account,
                 primary=after_primary.get(account.id),
-                secondary=usage_limit_secondary.get(account.id),
-                monthly=usage_limit_monthly.get(account.id),
+                secondary=None if usage_limit_secondary is None else usage_limit_secondary.get(account.id),
+                monthly=None if usage_limit_monthly is None else usage_limit_monthly.get(account.id),
                 now=now,
                 refresh_interval_seconds=usage_refresh_interval_seconds,
             )
@@ -489,7 +506,7 @@ class LimitWarmupService:
             latest_attempt = latest_attempts.get(account.id)
 
             windows_to_evaluate = list(selected_windows)
-            if settings.limit_warmup_staggered_idle_enabled and "primary" not in windows_to_evaluate:
+            if usage_written and settings.limit_warmup_staggered_idle_enabled and "primary" not in windows_to_evaluate:
                 windows_to_evaluate.append("primary")
             for window in windows_to_evaluate:
                 candidate = None
@@ -501,26 +518,33 @@ class LimitWarmupService:
                         before_secondary=before_secondary,
                         after_primary=after_primary,
                         after_secondary=after_secondary,
+                        exhausted_threshold_percent=settings.limit_warmup_exhausted_threshold_percent,
                         min_available_percent=settings.limit_warmup_min_available_percent,
+                        reset_evidence=reset_evidence,
                     )
-                if candidate is None and window == "secondary":
+                if usage_written and candidate is None and window == "secondary":
                     candidate = _build_paid_to_free_transition_candidate(
                         account=account,
                         previous_plan_type=(previous_plan_types or {}).get(account.id),
+                        before_secondary=before_secondary,
                         after_secondary=after_secondary,
                         refresh_started_at=refresh_started_at,
+                        exhausted_threshold_percent=settings.limit_warmup_exhausted_threshold_percent,
                         min_available_percent=settings.limit_warmup_min_available_percent,
                     )
-                if candidate is None and window == "secondary":
+                if usage_written and candidate is None and window == "secondary":
                     candidate = _build_initial_free_quota_candidate(
                         account=account,
                         previous_plan_type=(previous_plan_types or {}).get(account.id),
                         latest_attempt=latest_attempt,
+                        before_secondary=before_secondary,
                         after_secondary=after_secondary,
                         refresh_started_at=refresh_started_at,
+                        exhausted_threshold_percent=settings.limit_warmup_exhausted_threshold_percent,
                     )
                 if (
-                    candidate is None
+                    usage_written
+                    and candidate is None
                     and _account_is_safe_candidate(account)
                     and settings.limit_warmup_staggered_idle_enabled
                     and window == "primary"
@@ -530,6 +554,7 @@ class LimitWarmupService:
                         accounts=staggered_accounts,
                         now=now,
                         after_primary=after_primary,
+                        latest_attempt=latest_attempt,
                         refresh_started_at=refresh_started_at,
                         usage_refresh_interval_seconds=usage_refresh_interval_seconds,
                         idle_threshold_percent=settings.limit_warmup_idle_threshold_percent,
@@ -810,7 +835,7 @@ class _WarmupCandidate:
     require_no_prior_attempt: bool = False
 
 
-def _selected_windows(value: str) -> tuple[str, ...]:
+def selected_warmup_windows(value: str) -> tuple[str, ...]:
     normalized = value.strip().lower()
     if normalized == "both":
         return ("primary", "secondary")
@@ -829,6 +854,13 @@ def _in_cooldown(attempt: AccountLimitWarmup | None, *, cooldown_seconds: int) -
     return utcnow() - attempt.attempted_at < timedelta(seconds=cooldown_seconds)
 
 
+def has_reset_warmup_availability(entry: UsageHistory, min_available_percent: float) -> bool:
+    # The default 100 disables the optional availability floor.
+    return entry.used_percent < 100.0 and (
+        min_available_percent >= 100.0 or 100.0 - entry.used_percent >= min_available_percent
+    )
+
+
 def _build_candidate(
     *,
     account: Account,
@@ -837,24 +869,33 @@ def _build_candidate(
     before_secondary: dict[str, UsageHistory],
     after_primary: dict[str, UsageHistory],
     after_secondary: dict[str, UsageHistory],
+    exhausted_threshold_percent: float,
     min_available_percent: float,
+    reset_evidence: dict[tuple[str, str], UsageResetEvidence] | None = None,
 ) -> _WarmupCandidate | None:
-    before = _effective_usage_entry(
+    before = effective_warmup_usage_entry(
         account.id,
         window=window,
         primary=before_primary,
         secondary=before_secondary,
     )
-    after = _effective_usage_entry(
+    after = effective_warmup_usage_entry(
         account.id,
         window=window,
         primary=after_primary,
         secondary=after_secondary,
     )
-    if before is None or after is None:
+    if after is None or not has_reset_warmup_availability(after, min_available_percent):
         return None
-    available_percent = 100.0 - after.used_percent
-    if min_available_percent < 100.0 and available_percent < min_available_percent:
+    evidence = (reset_evidence or {}).get((account.id, after.window or "primary"))
+    if (
+        evidence is not None
+        and after.reset_at is not None
+        and evidence.after.reset_at is not None
+        and abs(after.reset_at - evidence.after.reset_at) <= RESET_AT_JITTER_TOLERANCE_SECONDS
+    ):
+        before, after = evidence.before, evidence.after
+    if before is None or before.used_percent < exhausted_threshold_percent:
         return None
     if not usage_reset_confirmed(before=before, after=after):
         return None
@@ -874,15 +915,17 @@ def usage_reset_confirmed(*, before: UsageHistory | None, after: UsageHistory | 
     if after.used_percent >= 100.0:
         return False
     reset_at_jump = after.reset_at - before.reset_at
-    if reset_at_jump < _RESET_CONFIRMED_MIN_JUMP_SECONDS:
+    if reset_at_jump < RESET_CONFIRMED_MIN_JUMP_SECONDS:
         return False
-    before_observed_at = naive_utc_to_epoch(before.recorded_at)
-    observed_at = naive_utc_to_epoch(after.recorded_at)
+    # Either request can straddle the boundary. The first request start and
+    # last response receipt enclose both upstream observations.
+    interval_start = naive_utc_to_epoch(before.recorded_at)
+    interval_end = naive_utc_to_epoch(after.response_received_at or after.recorded_at)
     window_started_at = after.reset_at - _rolling_window_seconds(after)
     quota_recovered = after.used_percent < before.used_percent
-    crossed_previous_reset = before_observed_at <= before.reset_at <= observed_at < after.reset_at
+    crossed_previous_reset = interval_start <= before.reset_at <= interval_end < after.reset_at
     reanchored_between_samples = (
-        quota_recovered and before_observed_at <= window_started_at <= observed_at < after.reset_at
+        quota_recovered and interval_start <= window_started_at <= interval_end < after.reset_at
     )
     # Scheduled resets cross the previous boundary. Early resets can happen
     # when upstream restores quota and reanchors a complete window from the
@@ -896,8 +939,10 @@ def _build_paid_to_free_transition_candidate(
     *,
     account: Account,
     previous_plan_type: str | None,
+    before_secondary: dict[str, UsageHistory],
     after_secondary: dict[str, UsageHistory],
     refresh_started_at: datetime | None,
+    exhausted_threshold_percent: float,
     min_available_percent: float,
 ) -> _WarmupCandidate | None:
     normalized_previous_plan = normalize_account_plan_type(previous_plan_type)
@@ -912,6 +957,12 @@ def _build_paid_to_free_transition_candidate(
         return None
     if after.recorded_at < refresh_started_at:
         return None
+    before = before_secondary.get(account.id)
+    if exhausted_threshold_percent > 0.0:
+        if before is None or before.window != "monthly":
+            return None
+        if before.used_percent < exhausted_threshold_percent:
+            return None
     if after.used_percent >= 100.0:
         return None
     available_percent = 100.0 - after.used_percent
@@ -925,8 +976,10 @@ def _build_initial_free_quota_candidate(
     account: Account,
     previous_plan_type: str | None,
     latest_attempt: AccountLimitWarmup | None,
+    before_secondary: dict[str, UsageHistory],
     after_secondary: dict[str, UsageHistory],
     refresh_started_at: datetime | None,
+    exhausted_threshold_percent: float = 0.0,
 ) -> _WarmupCandidate | None:
     if latest_attempt is not None:
         return None
@@ -943,11 +996,71 @@ def _build_initial_free_quota_candidate(
         return None
     if after.used_percent != 0.0:
         return None
+    if exhausted_threshold_percent > 0.0:
+        before = before_secondary.get(account.id)
+        if (
+            before is not None
+            and before.window == "monthly"
+            and 0.0 < before.used_percent < exhausted_threshold_percent
+        ):
+            return None
     return _WarmupCandidate(
         reset_at=after.reset_at,
         window="monthly",
         require_no_prior_attempt=True,
     )
+
+
+def is_short_window_primary_sample(
+    account_id: str,
+    *,
+    primary: Mapping[str, UsageHistory],
+    secondary: Mapping[str, UsageHistory],
+) -> bool | None:
+    """Return whether observed usage proves short-window stagger eligibility, or None if unknown."""
+    primary_entry = primary.get(account_id)
+    if primary_entry is not None:
+        return primary_entry.window_minutes is None or primary_entry.window_minutes <= _SHORT_WINDOW_MAX_MINUTES
+    if account_id in secondary:
+        return False
+    return None
+
+
+def _is_sliding_reset_at(
+    entry: UsageHistory,
+    *,
+    now: datetime,
+    window_seconds: int,
+    grace_seconds: int,
+) -> bool:
+    """Detect an unstarted rolling window whose reset_at slides forward with observation time."""
+    if entry.reset_at is None:
+        return False
+    observed_at = entry.response_received_at or entry.recorded_at
+    if observed_at is None:
+        return False
+    observed_epoch = naive_utc_to_epoch(observed_at)
+    now_epoch = naive_utc_to_epoch(now)
+    if entry.reset_at_is_absolute is not False and now_epoch - observed_epoch > max(
+        _SLIDING_RESET_TOLERANCE_SECONDS, grace_seconds
+    ):
+        return False
+    return abs((entry.reset_at - observed_epoch) - window_seconds) <= _SLIDING_RESET_TOLERANCE_SECONDS
+
+
+def _sliding_cycle_already_attempted(
+    latest_attempt: AccountLimitWarmup | None,
+    *,
+    now: datetime,
+    cycle_end: int,
+    window_seconds: int,
+) -> bool:
+    if latest_attempt is None or latest_attempt.window != _IDLE_PRIMARY_WINDOW:
+        return False
+    cycle_start = cycle_end - window_seconds
+    attempted_epoch = naive_utc_to_epoch(latest_attempt.attempted_at)
+    now_epoch = naive_utc_to_epoch(now)
+    return cycle_start <= attempted_epoch < cycle_end and latest_attempt.reset_at > now_epoch
 
 
 def _build_staggered_idle_candidate(
@@ -959,6 +1072,7 @@ def _build_staggered_idle_candidate(
     refresh_started_at: datetime | None,
     usage_refresh_interval_seconds: int,
     idle_threshold_percent: float = 1.0,
+    latest_attempt: AccountLimitWarmup | None = None,
 ) -> _WarmupCandidate | None:
     after = after_primary.get(account.id)
     if after is None:
@@ -973,6 +1087,13 @@ def _build_staggered_idle_candidate(
         return None
 
     window_seconds = _rolling_window_seconds(after)
+    grace_seconds = max(_STAGGER_SLOT_GRACE_SECONDS, usage_refresh_interval_seconds)
+    sliding = _is_sliding_reset_at(
+        after,
+        now=now,
+        window_seconds=window_seconds,
+        grace_seconds=grace_seconds,
+    )
     due = _staggered_idle_due(
         account.id,
         [candidate.id for candidate in accounts],
@@ -981,12 +1102,20 @@ def _build_staggered_idle_candidate(
         interval_started_at=refresh_started_at,
         usage_refresh_interval_seconds=usage_refresh_interval_seconds,
         window_seconds=window_seconds,
+        sliding=sliding,
     )
     if due is None:
         return None
     if not _usage_entry_refreshed_for_cycle(
         after,
         refresh_started_at=refresh_started_at,
+        cycle_end=due.cycle_end,
+        window_seconds=window_seconds,
+    ):
+        return None
+    if sliding and _sliding_cycle_already_attempted(
+        latest_attempt,
+        now=now,
         cycle_end=due.cycle_end,
         window_seconds=window_seconds,
     ):
@@ -1018,6 +1147,7 @@ def _staggered_idle_due(
     interval_started_at: datetime | None = None,
     usage_refresh_interval_seconds: int = _STAGGER_SLOT_GRACE_SECONDS,
     window_seconds: int = _ROLLING_WINDOW_SECONDS,
+    sliding: bool = False,
 ) -> _StaggeredIdleDue | None:
     if not account_ids:
         return None
@@ -1028,9 +1158,14 @@ def _staggered_idle_due(
         return None
 
     now_epoch = naive_utc_to_epoch(now)
-    cycle_start = reset_at - window_seconds
-    if now_epoch < cycle_start or now_epoch >= reset_at:
-        return None
+    if sliding:
+        cycle_start = (now_epoch // window_seconds) * window_seconds
+        cycle_end = cycle_start + window_seconds
+    else:
+        cycle_start = reset_at - window_seconds
+        cycle_end = reset_at
+        if now_epoch < cycle_start or now_epoch >= reset_at:
+            return None
     elapsed = now_epoch - cycle_start
     slot_offset = int(account_index * window_seconds / len(ordered_account_ids))
     grace_seconds = max(_STAGGER_SLOT_GRACE_SECONDS, usage_refresh_interval_seconds)
@@ -1042,7 +1177,7 @@ def _staggered_idle_due(
     if slot_offset + grace_seconds <= interval_start_elapsed:
         return None
     return _StaggeredIdleDue(
-        cycle_end=cycle_start + window_seconds,
+        cycle_end=cycle_end,
         slot_offset_seconds=slot_offset,
     )
 
@@ -1067,7 +1202,7 @@ def _usage_entry_refreshed_for_cycle(
     return entry.recorded_at >= refresh_started_at
 
 
-def _effective_usage_entry(
+def effective_warmup_usage_entry(
     account_id: str,
     *,
     window: str,
@@ -1113,4 +1248,4 @@ def _truncate(value: str | None, limit: int = 1000) -> str | None:
 
 
 def _attempt_reset_at_tolerance(candidate: _WarmupCandidate) -> int:
-    return _RESET_AT_JITTER_TOLERANCE_SECONDS
+    return RESET_AT_JITTER_TOLERANCE_SECONDS

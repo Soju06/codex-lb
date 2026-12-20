@@ -15,6 +15,8 @@ from app.core.usage.models import UsagePayload
 from app.db.models import Account, AccountStatus
 from app.db.session import SessionLocal
 from app.modules.rate_limit_reset_credits.store import get_rate_limit_reset_credits_store
+from app.modules.usage.updater import ResetCreditRedemption
+from tests.snapshot_helpers import prepare_read_snapshot
 
 pytestmark = pytest.mark.integration
 
@@ -107,6 +109,7 @@ async def test_account_usage_reset_credits_fetches_selected_account(async_client
         )
 
     monkeypatch.setattr("app.modules.accounts.service.fetch_usage", stub_fetch_usage)
+    await get_rate_limit_reset_credits_store().invalidate(expected_account_id)
 
     credits = await async_client.get(f"/api/accounts/{expected_account_id}/usage-reset-credits")
 
@@ -119,6 +122,12 @@ async def test_account_usage_reset_credits_fetches_selected_account(async_client
         "access_token": "access-reset-credits",
         "account_id": raw_account_id,
     }
+
+    await prepare_read_snapshot("/api/dashboard/overview")
+    overview = await async_client.get("/api/dashboard/overview")
+    assert overview.status_code == 200
+    accounts = {item["accountId"]: item for item in overview.json()["accounts"]}
+    assert accounts[expected_account_id]["availableResetCredits"] == 3
 
 
 @pytest.mark.asyncio
@@ -227,7 +236,10 @@ async def test_account_usage_reset_consume_consumes_credit_and_refreshes(async_c
         def __init__(self, *args: object, **kwargs: object) -> None:
             pass
 
-        async def force_refresh(self, account: Account) -> bool:
+        async def wake_and_refresh(
+            self, account: Account, *, reset_credit_redemption: ResetCreditRedemption | None = None
+        ) -> bool:
+            assert reset_credit_redemption is not None
             refreshed_account_ids.append(account.id)
             return True
 
@@ -305,7 +317,10 @@ async def test_account_usage_reset_consume_refreshes_usage_with_post_401_account
         def __init__(self, *args: object, **kwargs: object) -> None:
             pass
 
-        async def force_refresh(self, account: Account) -> bool:
+        async def wake_and_refresh(
+            self, account: Account, *, reset_credit_redemption: ResetCreditRedemption | None = None
+        ) -> bool:
+            assert reset_credit_redemption is not None
             refreshed_access_tokens.append(encryptor.decrypt(account.access_token_encrypted))
             return True
 

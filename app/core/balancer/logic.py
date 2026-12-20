@@ -6,8 +6,9 @@ import math
 import random
 import socket
 import time
+from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass, replace
-from typing import Collection, Iterable, Literal
+from typing import Literal
 
 from app.core.balancer.types import FailureClass, UpstreamError
 from app.core.usage import PLAN_CAPACITY_CREDITS_SECONDARY
@@ -21,11 +22,10 @@ PERMANENT_FAILURE_CODES = {
     "refresh_token_invalidated": "Refresh token was revoked - re-login required",
     "invalid_grant": "Refresh token grant invalid - re-login required",
     "token_invalidated": "Authentication token invalidated - re-login required",
-    # ``token_expired`` from the OAuth refresh endpoint means the refresh
-    # request itself failed because the refresh token (or the session it
-    # belonged to) is no longer usable -- access-token-only expiry would have
-    # returned a fresh token pair instead. Treat it as a permanent refresh
-    # failure while ordinary requests may continue with the stored access token.
+    "token_revoked": "Authentication token revoked - re-login required",
+    # ``token_expired`` (from OAuth refresh or an upstream resource 401) means
+    # the authentication token/session is no longer usable and must stop
+    # routing immediately, even if the stored JWT ``exp`` is still in the future.
     "token_expired": "Authentication token expired - re-login required",
     "app_session_terminated": "ChatGPT session ended - re-login required",
     "account_session_expired": "ChatGPT session ended - re-login required",
@@ -47,6 +47,7 @@ REAUTH_REQUIRED_FAILURE_CODES = frozenset(
         "refresh_token_invalidated",
         "invalid_grant",
         "token_invalidated",
+        "token_revoked",
         "token_expired",
         "app_session_terminated",
         "account_session_expired",
@@ -54,6 +55,45 @@ REAUTH_REQUIRED_FAILURE_CODES = frozenset(
         "invalid_refresh_token",
     }
 )
+
+ROUTING_BLOCKED_REAUTH_REASONS = frozenset(
+    PERMANENT_FAILURE_CODES[code]
+    for code in (
+        "token_invalidated",
+        "token_revoked",
+        "token_expired",
+        "account_auth_invalidated",
+    )
+)
+
+
+def reauth_reason_blocks_routing(deactivation_reason: str | None) -> bool:
+    """Return whether a re-auth reason proves the stored access token is unusable."""
+    return deactivation_reason in ROUTING_BLOCKED_REAUTH_REASONS
+
+
+def permanent_failure_code_blocks_routing(error_code: str | None) -> bool:
+    """Return whether a permanent failure code proves the stored access token is unusable."""
+    if error_code is None:
+        return False
+    return reauth_reason_blocks_routing(PERMANENT_FAILURE_CODES.get(error_code))
+
+
+def effective_forced_refresh_permanent_code(
+    refresh_error_code: str,
+    *,
+    upstream_error_code: str | None = None,
+) -> str:
+    """Preserve an upstream access-token rejection when forced refresh fails permanently."""
+    if (
+        refresh_error_code in REAUTH_REQUIRED_FAILURE_CODES
+        and not permanent_failure_code_blocks_routing(refresh_error_code)
+        and permanent_failure_code_blocks_routing(upstream_error_code)
+    ):
+        assert upstream_error_code is not None
+        return upstream_error_code
+    return refresh_error_code
+
 
 SECONDS_PER_DAY = 60 * 60 * 24
 SECONDS_PER_HOUR = 60 * 60
@@ -70,6 +110,7 @@ RoutingStrategy = Literal[
     "usage_weighted",
     "round_robin",
     "capacity_weighted",
+    "weekly_first",
     "relative_availability",
     "fill_first",
     "sequential_drain",
@@ -161,6 +202,11 @@ class AccountState:
     # neutral. The balancer derives it from the account's recent upstream
     # error rate. Deterministic strategies ignore it.
     selection_weight_multiplier: float = 1.0
+    weekly_subscription_used: float | None = None
+
+    @property
+    def blocks_routing(self) -> bool:
+        return self.status == AccountStatus.DEACTIVATED or reauth_reason_blocks_routing(self.deactivation_reason)
 
 
 @dataclass
@@ -270,6 +316,39 @@ def _planner_cost(state: AccountState, routing_costs: RoutingCostsByAccount | No
     if cost is None:
         return 0.0
     return float(cost.total)
+
+
+def _persisted_primary_used(state: AccountState) -> float:
+    value = (
+        state.priority_used_percent
+        if state.priority_used_percent is not None
+        else state.persisted_used_percent
+        if state.persisted_used_percent is not None
+        else state.used_percent
+    )
+    return value if value is not None else 0.0
+
+
+def _persisted_secondary_used(state: AccountState, primary_used: float | None = None) -> float:
+    if state.limit_scoped_usage and state.priority_secondary_used_percent is None:
+        return primary_used if primary_used is not None else _persisted_primary_used(state)
+    value = (
+        state.priority_secondary_used_percent
+        if state.priority_secondary_used_percent is not None
+        else state.persisted_secondary_used_percent
+        if state.persisted_secondary_used_percent is not None
+        else state.secondary_used_percent
+    )
+    if value is not None:
+        return value
+    return primary_used if primary_used is not None else _persisted_primary_used(state)
+
+
+def _persisted_usage_sort_key(state: AccountState) -> tuple[float, float, float, str]:
+    primary_used = _persisted_primary_used(state)
+    secondary_used = _persisted_secondary_used(state, primary_used)
+    last_selected = state.last_selected_at or 0.0
+    return secondary_used, primary_used, last_selected, state.account_id
 
 
 def _usage_sort_key(state: AccountState) -> tuple[float, float, float, str]:
@@ -493,11 +572,10 @@ def _fallback_secondary_capacity_credits(plan_type: str | None) -> float:
 
 
 def _known_expired_reauth(state: AccountState, current: float) -> bool:
-    """Return whether a warning-state account has crossed known token expiry."""
-    return (
-        state.status == AccountStatus.REAUTH_REQUIRED
-        and state.access_token_expires_at is not None
-        and state.access_token_expires_at <= current
+    """Return whether a warning-state account is known to be unroutable."""
+    return state.status == AccountStatus.REAUTH_REQUIRED and (
+        reauth_reason_blocks_routing(state.deactivation_reason)
+        or (state.access_token_expires_at is not None and state.access_token_expires_at <= current)
     )
 
 
@@ -521,9 +599,7 @@ def _prepare_routing_candidates(
             or bypass_quota_exceeded
             or state.account_id in bypass_ids
         )
-        if state.status == AccountStatus.DEACTIVATED:
-            continue
-        if state.status == AccountStatus.PAUSED:
+        if state.blocks_routing or state.status == AccountStatus.PAUSED:
             continue
         if _known_expired_reauth(state, current):
             continue
@@ -568,6 +644,34 @@ def _prepare_routing_candidates(
         available.append(state)
 
     return available, in_error_backoff, usage_limit_blocked
+
+
+def filter_opportunistic_candidates(
+    available: list[AccountState],
+    current: float,
+) -> tuple[list[AccountState], str | None]:
+    return _filter_opportunistic_candidates(available, current)
+
+
+def partition_admissible_states(
+    states: Iterable[AccountState],
+    *,
+    now: float | None = None,
+    ignore_standard_quota: bool = False,
+    bypass_quota_exceeded: bool = False,
+    bypass_quota_exceeded_account_ids: Iterable[str] | None = None,
+) -> tuple[list[AccountState], list[AccountState]]:
+    """Split states into immediately available candidates and error-backed-off states."""
+    current = time.time() if now is None else now
+    bypass_account_ids = None if bypass_quota_exceeded_account_ids is None else set(bypass_quota_exceeded_account_ids)
+    available, in_error_backoff, _ = _prepare_routing_candidates(
+        states,
+        current=current,
+        ignore_standard_quota=ignore_standard_quota,
+        bypass_quota_exceeded=bypass_quota_exceeded,
+        bypass_account_ids=bypass_account_ids,
+    )
+    return available, in_error_backoff
 
 
 @dataclass(frozen=True, slots=True)
@@ -714,8 +818,9 @@ def select_account(
         human-readable error message when no account is eligible.
     """
     current = now or time.time()
-    bypass_account_ids = None if bypass_quota_exceeded_account_ids is None else set(bypass_quota_exceeded_account_ids)
     all_states = list(states)
+    usage_exhaustion_state_list = list(usage_exhaustion_states) if usage_exhaustion_states is not None else all_states
+    bypass_account_ids = None if bypass_quota_exceeded_account_ids is None else set(bypass_quota_exceeded_account_ids)
     available, in_error_backoff, usage_limit_blocked = _prepare_routing_candidates(
         all_states,
         current=current,
@@ -723,7 +828,6 @@ def select_account(
         bypass_quota_exceeded=bypass_quota_exceeded,
         bypass_account_ids=bypass_account_ids,
     )
-    usage_exhaustion_state_list = list(usage_exhaustion_states) if usage_exhaustion_states is not None else all_states
 
     if traffic_class == TRAFFIC_CLASS_OPPORTUNISTIC and available:
         opportunistic_available, reason = _filter_opportunistic_candidates(available, current)
@@ -735,7 +839,8 @@ def select_account(
         in_error_backoff_ids = {state.account_id for state in in_error_backoff}
         hard_blocked_exists = bool(usage_limit_blocked) or any(
             (
-                state.status
+                state.blocks_routing
+                or state.status
                 in (
                     AccountStatus.PAUSED,
                     AccountStatus.DEACTIVATED,
@@ -874,6 +979,18 @@ def select_account(
             _planner_cost(state, routing_costs),
             state.last_selected_at or 0.0,
             _decorrelated_tie_breaker(state.account_id, round_robin_salt),
+        )
+
+    if routing_strategy == "weekly_first":
+        ranked = [state for state in available if state.weekly_subscription_used is not None]
+        if not ranked:
+            return SelectionResult(None, "No confirmed weekly quota")
+        return SelectionResult(
+            min(
+                ranked,
+                key=lambda state: (state.weekly_subscription_used, state.last_selected_at or 0.0, state.account_id),
+            ),
+            None,
         )
 
     if routing_strategy == "single_account":
@@ -1180,6 +1297,26 @@ def _log_relative_availability_winner(
     )
 
 
+def _select_relative_availability_fallback(
+    available: list[AccountState],
+    *,
+    current: float,
+    selection_seed: str | None,
+) -> AccountState:
+    winner = (
+        _seeded_least_used(available, selection_seed, sort_key=_persisted_usage_sort_key)
+        if selection_seed is not None
+        else min(available, key=_persisted_usage_sort_key)
+    )
+    _log_relative_availability_winner(
+        winner,
+        current=current,
+        weight=None,
+        raw_score=_relative_availability_raw_score(winner, current),
+    )
+    return winner
+
+
 def _select_relative_availability(
     available: list[AccountState],
     *,
@@ -1197,18 +1334,11 @@ def _select_relative_availability(
         membership_seed=selection_seed,
     )
     if not weighted_candidates:
-        winner = (
-            _seeded_least_used(available, selection_seed)
-            if selection_seed is not None
-            else min(available, key=_usage_sort_key)
-        )
-        _log_relative_availability_winner(
-            winner,
+        return _select_relative_availability_fallback(
+            available,
             current=current,
-            weight=None,
-            raw_score=_relative_availability_raw_score(winner, current),
+            selection_seed=selection_seed,
         )
-        return winner
     if deterministic_probe:
         winner, weight, raw_score = weighted_candidates[0]
         _log_relative_availability_winner(winner, current=current, weight=weight, raw_score=raw_score)
@@ -1219,18 +1349,11 @@ def _select_relative_availability(
     weights = [weight * _selection_weight_multiplier(state) for state, weight, _ in weighted_candidates]
     total = sum(weights)
     if total <= 0.0:
-        winner = (
-            _seeded_least_used(available, selection_seed)
-            if selection_seed is not None
-            else min(available, key=_usage_sort_key)
-        )
-        _log_relative_availability_winner(
-            winner,
+        return _select_relative_availability_fallback(
+            available,
             current=current,
-            weight=None,
-            raw_score=_relative_availability_raw_score(winner, current),
+            selection_seed=selection_seed,
         )
-        return winner
     if selection_seed is not None:
         # Inside the top-k the draw has already been narrowed by availability,
         # and membership is stable for a seeded caller (see
@@ -1261,7 +1384,12 @@ def _seeded_account(pool: list[AccountState], seed: str) -> AccountState:
     return min(pool, key=lambda state: _decorrelated_tie_breaker(state.account_id, seed))
 
 
-def _seeded_least_used(available: list[AccountState], seed: str) -> AccountState:
+def _seeded_least_used(
+    available: list[AccountState],
+    seed: str,
+    *,
+    sort_key: Callable[[AccountState], tuple[float, float, float, str]] = _usage_sort_key,
+) -> AccountState:
     """The exhausted-pool fallback, made stable for a seeded caller.
 
     ``min(available, key=_usage_sort_key)`` ends in ``last_selected_at``, so
@@ -1270,8 +1398,8 @@ def _seeded_least_used(available: list[AccountState], seed: str) -> AccountState
     caller's thread rotates through the tied accounts. Seed the tie instead,
     keeping the usage ordering that decides which accounts are tied at all.
     """
-    least_used = min(_usage_sort_key(state)[:2] for state in available)
-    return _seeded_account([state for state in available if _usage_sort_key(state)[:2] == least_used], seed)
+    least_used = min(sort_key(state)[:2] for state in available)
+    return _seeded_account([state for state in available if sort_key(state)[:2] == least_used], seed)
 
 
 def _stable_tie_breaker(account_id: str) -> str:
@@ -1375,11 +1503,13 @@ def _reset_drain_sort_key(state: AccountState, current: float) -> tuple[int, flo
         else 0.0
     )
     reset_at = _weekly_reset_timestamp(state, current)
-    reset_bucket_days = (
-        UNKNOWN_RESET_BUCKET_DAYS if reset_at == float("inf") else max(0, int((reset_at - current) // SECONDS_PER_DAY))
+    reset_bucket_hours = (
+        UNKNOWN_RESET_BUCKET_DAYS * 24
+        if reset_at == float("inf")
+        else max(0, int((reset_at - current) // SECONDS_PER_HOUR))
     )
     return (
-        reset_bucket_days,
+        reset_bucket_hours,
         -max(0.0, primary_remaining),
         -max(0.0, secondary_remaining),
         reset_at,
@@ -1503,7 +1633,8 @@ def handle_rate_limit(state: AccountState, error: UpstreamError) -> None:
     reset_at = upstream_reset_deadline(error, now=now)
 
     message = error.get("message")
-    delay = parse_retry_after(message) if message else None
+    ignore_message_retry_after = error.get("ignore_message_retry_after")
+    delay = parse_retry_after(message) if message and not ignore_message_retry_after else None
     if delay is None:
         delay = backoff_seconds(state.error_count)
         persisted_delay = max(delay, RATE_LIMITED_MIN_COOLDOWN_SECONDS)
@@ -1513,6 +1644,9 @@ def handle_rate_limit(state: AccountState, error: UpstreamError) -> None:
 
     if reset_at is not None:
         state.reset_at = math.ceil(reset_at)
+        if ignore_message_retry_after:
+            # The marking replica must also recover by the frozen reset.
+            state.cooldown_until = min(state.cooldown_until, reset_at)
     else:
         # Persist the resolved cooldown deadline so replicas sharing the
         # database honor it instead of flipping the account back to ACTIVE

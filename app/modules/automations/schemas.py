@@ -38,7 +38,9 @@ class AutomationJobCreateRequest(DashboardModel):
     include_paused_accounts: bool = Field(default=False, alias="includePausedAccounts")
     schedule: AutomationScheduleRequest
     model: str = Field(min_length=1)
-    reasoning_effort: str | None = Field(default=None, pattern=r"(?i)^(minimal|low|medium|high|xhigh|max|ultra)$")
+    reasoning_effort: str | None = Field(
+        default=None, pattern=r"(?i)^(minimal|low|medium|high|xhigh|max|ultra|persistent)$"
+    )
     prompt: str | None = Field(default=None, max_length=1000)
     account_ids: list[str] = Field(default_factory=list, max_length=128, alias="accountIds")
 
@@ -57,7 +59,9 @@ class AutomationJobUpdateRequest(DashboardModel):
     include_paused_accounts: bool | None = Field(default=None, alias="includePausedAccounts")
     schedule: AutomationScheduleRequest | None = None
     model: str | None = Field(default=None, min_length=1)
-    reasoning_effort: str | None = Field(default=None, pattern=r"(?i)^(minimal|low|medium|high|xhigh|max|ultra)$")
+    reasoning_effort: str | None = Field(
+        default=None, pattern=r"(?i)^(minimal|low|medium|high|xhigh|max|ultra|persistent)$"
+    )
     prompt: str | None = Field(default=None, max_length=1000)
     account_ids: list[str] | None = Field(default=None, max_length=128, alias="accountIds")
 

@@ -2,12 +2,15 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Mapping
+import weakref
+from collections.abc import Awaitable, Callable, Mapping
 from datetime import timedelta
 from typing import Any
 
+import anyio
+
 from app.core.clients.proxy import ProxyResponseError
-from app.core.clock import scheduler_for
+from app.core.clock import clock_for, scheduler_for
 from app.core.config.dashboard_overrides import effective_settings
 from app.core.errors import openai_error
 from app.core.metrics.prometheus import (
@@ -16,24 +19,36 @@ from app.core.metrics.prometheus import (
     bridge_instance_mismatch_total,
     http_bridge_operation_abandonment_total,
 )
+from app.core.utils.shared_future import _await_result_deferring_cancellation
 from app.core.utils.time import utcnow
 from app.db.models import StickySessionKind
 from app.modules.proxy._service.http_bridge import helpers as _http_bridge_helpers
 from app.modules.proxy._service.http_bridge.helpers import (
+    _HTTP_BRIDGE_CLAIM_OWNER_CHECK_VAR,
+    _abort_http_bridge_inflight_creation_by_future_locked,
+    _abort_http_bridge_inflight_creation_locked,
     _await_task_deferring_cancellation,
+    _claim_durable_http_bridge_session_for_marker,
+    _fail_http_bridge_inflight_marker_for_waiters,
     _forget_http_bridge_denied_anchor_fence_owner,
+    _has_http_bridge_replacement_capacity_locked,
     _http_bridge_allow_durable_takeover,
+    _http_bridge_capacity_after_planned_closes,
+    _http_bridge_claim_allows_takeover,
     _http_bridge_durable_lease_ttl_seconds,
     _http_bridge_live_previous_response_alias_owner,
     _http_bridge_live_turn_state_alias_owner,
     _http_bridge_owner_lookup_unavailable_error_envelope,
     _http_bridge_previous_response_alias_key,
     _http_bridge_request_budget_seconds,
+    _http_bridge_startup_wait_timeout_error,
     _http_bridge_turn_state_alias_key,
     _is_missing_durable_bridge_table_error,
     _log_http_bridge_event,
     _persist_http_bridge_previous_response_alias,
+    _persist_http_bridge_replacement_account,
     _persist_http_bridge_turn_state_alias,
+    _persistent_http_bridge_affinity,
     _reconcile_durable_http_bridge_ownership,
     _record_bridge_reattach,
     _register_http_bridge_turn_state_aliases_locked,
@@ -43,10 +58,22 @@ from app.modules.proxy._service.http_bridge.helpers import (
 )
 from app.modules.proxy._service.http_bridge.protocol import _HTTPBridgeServiceProtocol
 from app.modules.proxy._service.http_bridge.service_stubs import (
+    _call_with_supported_optional_kwargs,
     _headers_with_turn_state,
     _service_get_settings,
+    _upstream_turn_state_from_socket,
 )
-from app.modules.proxy._service.support import _HTTPBridgeSession, _HTTPBridgeSessionKey
+from app.modules.proxy._service.observability import _hash_identifier
+from app.modules.proxy._service.support import (
+    _complete_http_bridge_handoff,
+    _DurableOperationLineage,
+    _ensure_http_bridge_operation_lineage,
+    _http_bridge_operation_owner_epoch,
+    _HTTPBridgeSession,
+    _HTTPBridgeSessionKey,
+    _WebSocketUpstreamControl,
+)
+from app.modules.proxy.account_eligibility import account_access_token_expires_at as _token_expiry
 from app.modules.proxy.affinity import _AffinityPolicy, _extract_model_class
 from app.modules.proxy.continuity import (
     HTTP_BRIDGE_ACCOUNT_NEUTRAL_REPLAY_REBINDABLE_KINDS,
@@ -57,10 +84,13 @@ from app.modules.proxy.durable_bridge_coordinator import DurableBridgeLookup
 from app.modules.proxy.durable_bridge_repository import (
     DurableBridgeAliasRegistration,
     DurableBridgeAliasRegistrationReceipt,
+    DurableBridgeClaimSupersededError,
 )
 from app.modules.proxy.durable_bridge_runtime import http_bridge_owner_process_epoch
+from app.modules.proxy.load_balancer import AccountLease
 
 logger = logging.getLogger("app.modules.proxy.service")
+_HTTP_BRIDGE_BACKGROUND_CLEANUP_WARN_THRESHOLD = 100
 
 
 def _recovery_can_rebind_live_alias(session: _HTTPBridgeSession) -> bool:
@@ -84,6 +114,56 @@ def _requires_durable_recovery_alias_serialization(session: _HTTPBridgeSession) 
 
 
 class _HTTPBridgeSessionRegistryMixin:
+    def _schedule_http_bridge_session_closes(
+        self: _HTTPBridgeServiceProtocol,
+        sessions: list["_HTTPBridgeSession"],
+        *,
+        reason: str,
+    ) -> None:
+        for session in sessions:
+            if len(self._background_cleanup_tasks) >= _HTTP_BRIDGE_BACKGROUND_CLEANUP_WARN_THRESHOLD:
+                logger.warning(
+                    "http_bridge_background_cleanup_backlog action=session_close count=%d threshold=%d reason=%s",
+                    len(self._background_cleanup_tasks),
+                    _HTTP_BRIDGE_BACKGROUND_CLEANUP_WARN_THRESHOLD,
+                    reason,
+                )
+            self._schedule_cancel_safe_cleanup(
+                self._close_http_bridge_session_bounded(session, reason=reason),
+                action="http_bridge_session_close",
+                request_id=_hash_identifier(session.key.affinity_key),
+            )
+
+    async def _fail_http_bridge_inflight_session_creation(
+        self: Any,
+        key: "_HTTPBridgeSessionKey",
+        inflight_future: asyncio.Future["_HTTPBridgeSession"] | None,
+        exc: BaseException,
+    ) -> bool:
+        if inflight_future is None:
+            return False
+        async with self._http_bridge_lock:
+            return _abort_http_bridge_inflight_creation_locked(self, key, inflight_future, exc)
+
+    async def _evict_http_bridge_inflight_waiter(
+        self: Any,
+        inflight_future: asyncio.Future["_HTTPBridgeSession"],
+        exc: BaseException,
+        *,
+        max_sessions: int | None = None,
+    ) -> "_HTTPBridgeSessionKey | None":
+        async with self._http_bridge_lock:
+            if max_sessions is not None and _http_bridge_capacity_after_planned_closes(self, ()) < max_sessions:
+                return None
+            stale_key = None
+            for candidate_key, candidate_future in self._http_bridge_inflight_sessions.items():
+                if candidate_future is inflight_future:
+                    stale_key = candidate_key
+                    break
+            if stale_key is None:
+                return None
+            return _abort_http_bridge_inflight_creation_by_future_locked(self, inflight_future, exc)
+
     async def prune_idle_http_bridge_sessions(self: Any) -> int:
         """Run the idle sweep off the request path (issue #1354).
 
@@ -139,27 +219,16 @@ class _HTTPBridgeSessionRegistryMixin:
         batcher = getattr(self, "_http_bridge_operation_event_batcher", None)
         pending_operation_ids = getattr(batcher, "pending_operation_ids", None)
         if callable(pending_operation_ids):
-            try:
-                protected_operation_ids.update(await pending_operation_ids())
-            except Exception:
-                logger.warning(
-                    "Failed to snapshot HTTP bridge operation spool protection",
-                    exc_info=True,
-                )
-                return 0
+            protected_operation_ids.update(await pending_operation_ids())
 
         abandon_stale_operations = getattr(self._durable_bridge, "abandon_stale_operations", None)
         if not callable(abandon_stale_operations):
             return 0
-        try:
-            abandonments = await abandon_stale_operations(
-                cutoff=cutoff,
-                lease_expired_before=lease_expired_before,
-                protected_operation_ids=protected_operation_ids,
-            )
-        except Exception:
-            logger.warning("HTTP bridge stale operation abandonment failed", exc_info=True)
-            return 0
+        abandonments = await abandon_stale_operations(
+            cutoff=cutoff,
+            lease_expired_before=lease_expired_before,
+            protected_operation_ids=protected_operation_ids,
+        )
         for abandonment in abandonments:
             source_state = str(abandonment.source_state)
             if PROMETHEUS_AVAILABLE and http_bridge_operation_abandonment_total is not None:
@@ -198,8 +267,7 @@ class _HTTPBridgeSessionRegistryMixin:
             for inflight_future in inflight_futures:
                 if inflight_future.done():
                     continue
-                inflight_future.set_exception(shutdown_error)
-                inflight_future.exception()
+                _fail_http_bridge_inflight_marker_for_waiters(inflight_future, shutdown_error)
             # The registry snapshot is no longer discoverable after the lock is
             # released. Start every close concurrently, then await every result,
             # so cancellation cannot strand the tail of a sequential close loop.
@@ -228,25 +296,44 @@ class _HTTPBridgeSessionRegistryMixin:
             raise cancellation
         return result
 
+    async def http_bridge_turn_state_alias_is_synthesized(
+        self: _HTTPBridgeServiceProtocol,
+        turn_state: str,
+        api_key_id: str | None,
+    ) -> bool:
+        async with self._http_bridge_lock:
+            return _http_bridge_helpers._http_bridge_local_turn_state_alias_is_synthesized_locked(
+                self, turn_state, api_key_id
+            )
+
     async def _register_http_bridge_turn_state(
         self: _HTTPBridgeServiceProtocol,
         session: _HTTPBridgeSession,
         turn_state: str,
+        *,
+        synthesized: bool = False,
     ) -> bool:
         if _requires_durable_recovery_alias_serialization(session):
             async with session.recovery_alias_lock:
-                return await self._register_http_bridge_turn_state_impl(session, turn_state)
-        return await self._register_http_bridge_turn_state_impl(session, turn_state)
+                return await self._register_http_bridge_turn_state_impl(
+                    session,
+                    turn_state,
+                    synthesized=synthesized,
+                )
+        return await self._register_http_bridge_turn_state_impl(session, turn_state, synthesized=synthesized)
 
     async def _register_http_bridge_turn_state_impl(
         self: _HTTPBridgeServiceProtocol,
         session: _HTTPBridgeSession,
         turn_state: str,
+        *,
+        synthesized: bool = False,
     ) -> bool:
         registered, _receipt = await self._register_http_bridge_turn_state_core(
             session,
             turn_state,
             reversible=False,
+            synthesized=synthesized,
         )
         return registered
 
@@ -254,6 +341,8 @@ class _HTTPBridgeSessionRegistryMixin:
         self: _HTTPBridgeServiceProtocol,
         session: _HTTPBridgeSession,
         turn_state: str,
+        *,
+        synthesized: bool = False,
     ) -> tuple[bool, DurableBridgeAliasRegistrationReceipt | None]:
         if not _requires_durable_recovery_alias_serialization(session):
             return False, None
@@ -261,6 +350,7 @@ class _HTTPBridgeSessionRegistryMixin:
             session,
             turn_state,
             reversible=True,
+            synthesized=synthesized,
         )
 
     async def _rollback_http_bridge_recovery_turn_state_registration(
@@ -325,6 +415,7 @@ class _HTTPBridgeSessionRegistryMixin:
         turn_state: str,
         *,
         reversible: bool,
+        synthesized: bool,
     ) -> tuple[bool, DurableBridgeAliasRegistrationReceipt | None]:
         defer_durable_publication = False
         deferred_live_alias_owner: _HTTPBridgeSession | None = None
@@ -359,6 +450,7 @@ class _HTTPBridgeSessionRegistryMixin:
                     deferred_live_alias_owner = live_alias_owner
                 else:
                     live_alias_owner.downstream_turn_state_aliases.discard(turn_state)
+                    live_alias_owner.synthesized_downstream_turn_state_aliases.discard(turn_state)
                     live_alias_owner.turn_state_alias_registration_generations.pop(turn_state, None)
                     if live_alias_owner.downstream_turn_state == turn_state:
                         live_alias_owner.downstream_turn_state = None
@@ -372,6 +464,8 @@ class _HTTPBridgeSessionRegistryMixin:
             registration_generation = _track_alias_registration(session, turn_state, turn_state=True)
             if not defer_durable_publication:
                 session.downstream_turn_state_aliases.add(turn_state)
+                if synthesized:
+                    session.synthesized_downstream_turn_state_aliases.add(turn_state)
                 if session.downstream_turn_state is None:
                     session.downstream_turn_state = turn_state
                 if live_alias_owner is not None:
@@ -402,6 +496,7 @@ class _HTTPBridgeSessionRegistryMixin:
             ):
                 if session.turn_state_alias_registration_generations.get(turn_state) == registration_generation:
                     session.turn_state_alias_registration_generations.pop(turn_state, None)
+                    session.synthesized_downstream_turn_state_aliases.discard(turn_state)
                 return False, receipt
             current_live_owner = _http_bridge_live_turn_state_alias_owner(self, session, turn_state)
             if (
@@ -413,10 +508,13 @@ class _HTTPBridgeSessionRegistryMixin:
                 return False, receipt
             if current_live_owner is not None:
                 current_live_owner.downstream_turn_state_aliases.discard(turn_state)
+                current_live_owner.synthesized_downstream_turn_state_aliases.discard(turn_state)
                 current_live_owner.turn_state_alias_registration_generations.pop(turn_state, None)
                 if current_live_owner.downstream_turn_state == turn_state:
                     current_live_owner.downstream_turn_state = None
             session.downstream_turn_state_aliases.add(turn_state)
+            if synthesized:
+                session.synthesized_downstream_turn_state_aliases.add(turn_state)
             if session.downstream_turn_state is None:
                 session.downstream_turn_state = turn_state
             alias_key = _http_bridge_turn_state_alias_key(turn_state, session.key.api_key_id)
@@ -628,6 +726,8 @@ class _HTTPBridgeSessionRegistryMixin:
         for session in self._http_bridge_sessions.values():
             self._http_bridge_detached_sessions[id(session)] = session
         self._http_bridge_sessions.clear()
+        for released_future in self._http_bridge_inflight_sessions.values():
+            _http_bridge_helpers._signal_http_bridge_inflight_marker_released(released_future)
         self._http_bridge_inflight_sessions.clear()
         self._http_bridge_previous_response_index.clear()
         return sessions, inflight_futures
@@ -648,6 +748,7 @@ class _HTTPBridgeSessionRegistryMixin:
             if self._http_bridge_turn_state_index.get(alias_key) == session.key:
                 self._http_bridge_turn_state_index.pop(alias_key, None)
         session.downstream_turn_state_aliases.clear()
+        session.synthesized_downstream_turn_state_aliases.clear()
         session.turn_state_alias_registration_generations.clear()
 
     def _unregister_http_bridge_previous_response_ids_locked(
@@ -680,6 +781,26 @@ class _HTTPBridgeSessionRegistryMixin:
         session.previous_response_ids.discard(response_id)
         session.previous_response_alias_registration_generations.pop(response_id, None)
 
+    def _schedule_http_bridge_session_closes(
+        self: _HTTPBridgeServiceProtocol,
+        sessions: list["_HTTPBridgeSession"],
+        *,
+        reason: str,
+    ) -> None:
+        for session in sessions:
+            if len(self._background_cleanup_tasks) >= _HTTP_BRIDGE_BACKGROUND_CLEANUP_WARN_THRESHOLD:
+                logger.warning(
+                    "http_bridge_background_cleanup_backlog action=session_close count=%d threshold=%d reason=%s",
+                    len(self._background_cleanup_tasks),
+                    _HTTP_BRIDGE_BACKGROUND_CLEANUP_WARN_THRESHOLD,
+                    reason,
+                )
+            self._schedule_cancel_safe_cleanup(
+                self._close_http_bridge_session_bounded(session, reason=reason),
+                action="http_bridge_session_close",
+                request_id=_hash_identifier(session.key.affinity_key),
+            )
+
     def _promote_http_bridge_session_to_codex_affinity(
         self: _HTTPBridgeServiceProtocol,
         session: _HTTPBridgeSession,
@@ -705,13 +826,61 @@ class _HTTPBridgeSessionRegistryMixin:
         claim_account_id: str | None = None,
         clear_latest_turn_state: bool = False,
         record_restart_takeover: bool = False,
+        claim_owner_still_active: Callable[[], bool] | None = None,
+    ) -> None:
+        effective_owner_check = claim_owner_still_active or _HTTP_BRIDGE_CLAIM_OWNER_CHECK_VAR.get()
+
+        # The database commit can finish before claim_live_session returns.
+        # Keep the claim owned until its release fence is on the session.
+        async def claim() -> Exception | None:
+            try:
+                await _HTTPBridgeSessionRegistryMixin._claim_and_record_durable_http_bridge_session(
+                    self,
+                    session,
+                    allow_takeover=allow_takeover,
+                    force_owner_epoch_advance=force_owner_epoch_advance,
+                    claim_account_id=claim_account_id,
+                    clear_latest_turn_state=clear_latest_turn_state,
+                    record_restart_takeover=record_restart_takeover,
+                    claim_owner_still_active=effective_owner_check,
+                )
+            except Exception as exc:
+                return exc
+            return None
+
+        error, cancellation = await _await_result_deferring_cancellation(claim(), scheduler=scheduler_for(self))
+        if cancellation is not None:
+            raise cancellation
+        if error is not None:
+            raise error
+
+    async def _claim_and_record_durable_http_bridge_session(
+        self: _HTTPBridgeServiceProtocol,
+        session: _HTTPBridgeSession,
+        *,
+        allow_takeover: bool,
+        force_owner_epoch_advance: bool = False,
+        claim_account_id: str | None = None,
+        clear_latest_turn_state: bool = False,
+        record_restart_takeover: bool = False,
+        claim_owner_still_active: Callable[[], bool] | None = None,
     ) -> None:
         current_instance = _service_get_settings().http_responses_session_bridge_instance_id
         current_process_epoch = http_bridge_owner_process_epoch()
         try:
             lookup: DurableBridgeLookup | None = None
             for claim_attempt in range(2):
-                lookup = await self._durable_bridge.claim_live_session(
+                if claim_owner_still_active is not None and not claim_owner_still_active():
+                    raise _http_bridge_startup_wait_timeout_error(
+                        "http_bridge_session_registration",
+                        code="capacity_exhausted_active_sessions",
+                    )
+                optional_kwargs = (
+                    {"should_commit": claim_owner_still_active} if claim_owner_still_active is not None else {}
+                )
+                lookup = await _call_with_supported_optional_kwargs(
+                    self._durable_bridge.claim_live_session,
+                    optional_kwargs=optional_kwargs,
                     session_key_kind=session.key.affinity_kind,
                     session_key_value=session.key.affinity_key,
                     api_key_id=session.key.api_key_id,
@@ -801,11 +970,21 @@ class _HTTPBridgeSessionRegistryMixin:
                 bridge_durable_recover_total.labels(path="restart_takeover").inc()
                 _record_bridge_reattach(path="restart_takeover", outcome="success")
             if session.key.affinity_kind == "session_header":
+                if claim_owner_still_active is not None and not claim_owner_still_active():
+                    raise _http_bridge_startup_wait_timeout_error(
+                        "http_bridge_session_registration",
+                        code="capacity_exhausted_active_sessions",
+                    )
                 await self._durable_bridge.register_session_header(
                     session_id=lookup.session_id,
                     api_key_id=session.key.api_key_id,
                     session_header=session.key.affinity_key,
                 )
+        except DurableBridgeClaimSupersededError as exc:
+            raise _http_bridge_startup_wait_timeout_error(
+                "http_bridge_session_registration",
+                code="capacity_exhausted_active_sessions",
+            ) from exc
         except Exception as exc:
             if _is_missing_durable_bridge_table_error(exc):
                 if is_http_bridge_account_neutral_replay(
@@ -832,3 +1011,240 @@ class _HTTPBridgeSessionRegistryMixin:
         """Close local sessions whose durable row is owned by another instance/epoch."""
 
         return await _reconcile_durable_http_bridge_ownership(self)
+
+
+def _maybe_retire_busy_codex_bridge_session(
+    service: _HTTPBridgeServiceProtocol,
+    key: _HTTPBridgeSessionKey,
+    existing: _HTTPBridgeSession | None,
+    reusable: bool,
+    replace_busy_codex_session: bool,
+    previous_response_id: str | None,
+    request_model: str | None,
+    *,
+    max_sessions: int | None = None,
+    model_transition_parent_key: _HTTPBridgeSessionKey | None = None,
+) -> bool:
+    if (
+        not reusable
+        or not replace_busy_codex_session
+        or existing is None
+        or not existing.codex_session
+        or existing.closed
+        or previous_response_id is not None
+        or not existing.pending_requests
+        or existing.queued_request_count > len(existing.pending_requests)
+        or existing.admission_waiter_count > 0
+        or (
+            max_sessions is not None
+            and not _has_http_bridge_replacement_capacity_locked(
+                service,
+                max_sessions=max_sessions,
+                model_transition_parent_key=model_transition_parent_key,
+            )
+        )
+    ):
+        return False
+    existing.upstream_control.reconnect_requested = True
+    existing.upstream_control.retire_after_drain = True
+    _log_http_bridge_event(
+        "replace_busy_codex_session",
+        key,
+        account_id=existing.account.id,
+        model=request_model,
+        pending_count=service._http_bridge_pending_count_nowait(
+            existing,
+            context="busy_codex_steer_log",
+        ),
+        detail="reason=unanchored_full_resend_while_pending",
+        cache_key_family=key.affinity_kind,
+        model_class=_extract_model_class(request_model) if request_model else None,
+        owner_check_applied=True,
+    )
+    return True
+
+
+async def _link_retired_busy_codex_bridge_predecessor(
+    service: Any,
+    predecessor: _HTTPBridgeSession | None,
+    successor: _HTTPBridgeSession,
+) -> None:
+    if predecessor is None:
+        return
+    successor.skip_durable_anchor_rehydration_once = True
+    if (
+        predecessor.durable_session_id is None
+        or successor.durable_session_id != predecessor.durable_session_id
+        or not isinstance(predecessor.durable_owner_epoch, int)
+        or not isinstance(successor.durable_owner_epoch, int)
+        or successor.durable_owner_epoch <= predecessor.durable_owner_epoch
+    ):
+        return
+    lineage = _ensure_http_bridge_operation_lineage(predecessor)
+    predecessor.durable_operation_successor = successor
+    successor.durable_operation_predecessor_ref = weakref.ref(predecessor)
+    promoted_epoch = _http_bridge_operation_owner_epoch(successor)
+    if isinstance(promoted_epoch, int) and (
+        predecessor.durable_operation_promoted_epoch is None
+        or promoted_epoch > predecessor.durable_operation_promoted_epoch
+    ):
+        predecessor.durable_operation_promoted_epoch = promoted_epoch
+    if lineage is not None:
+        if isinstance(promoted_epoch, int) and promoted_epoch > lineage.promoted_epoch:
+            lineage.promoted_epoch = promoted_epoch
+        successor.durable_operation_lineage = lineage
+    advance = getattr(
+        getattr(service, "_http_bridge_operation_event_batcher", None),
+        "advance_session_owner_epoch",
+        None,
+    )
+    if callable(advance):
+        await advance(
+            session_id=successor.durable_session_id,
+            instance_id=_service_get_settings().http_responses_session_bridge_instance_id,
+            previous_owner_epoch=predecessor.durable_owner_epoch,
+            new_owner_epoch=successor.durable_owner_epoch,
+        )
+
+
+async def _claim_and_link_durable_http_bridge_session_for_marker(
+    service: Any,
+    key: _HTTPBridgeSessionKey,
+    inflight_future: asyncio.Future[_HTTPBridgeSession] | None,
+    created_session: _HTTPBridgeSession,
+    *,
+    durable_lookup: DurableBridgeLookup | None,
+    drain_recovery_rebind: bool,
+    force_durable_takeover: bool,
+    same_replica_durable_predecessor: bool,
+    replaced_busy_predecessor: _HTTPBridgeSession | None,
+) -> None:
+    claim_kwargs: dict[str, Any] = {
+        "allow_takeover": not drain_recovery_rebind
+        and _http_bridge_claim_allows_takeover(
+            durable_lookup,
+            force=force_durable_takeover,
+        ),
+        "force_owner_epoch_advance": (force_durable_takeover or same_replica_durable_predecessor),
+    }
+    if durable_lookup is not None and _http_bridge_allow_durable_takeover(durable_lookup):
+        claim_kwargs["record_restart_takeover"] = True
+    handoff_event: asyncio.Event | None = None
+    lineage: _DurableOperationLineage | None = None
+    linked = False
+    if replaced_busy_predecessor is not None:
+        handoff_event = asyncio.Event()
+        lineage = _ensure_http_bridge_operation_lineage(replaced_busy_predecessor)
+        replaced_busy_predecessor.pending_replacement_handoff_events.add(handoff_event)
+        if lineage is not None:
+            lineage.pending_handoff_events.add(handoff_event)
+    try:
+        await _claim_durable_http_bridge_session_for_marker(
+            service, key, inflight_future, created_session, **claim_kwargs
+        )
+        await _link_retired_busy_codex_bridge_predecessor(service, replaced_busy_predecessor, created_session)
+        linked = True
+    finally:
+        if replaced_busy_predecessor is not None and handoff_event is not None:
+            try:
+                if (
+                    not linked
+                    and replaced_busy_predecessor.durable_session_id is not None
+                    and created_session.durable_session_id == replaced_busy_predecessor.durable_session_id
+                    and isinstance(replaced_busy_predecessor.durable_owner_epoch, int)
+                    and isinstance(created_session.durable_owner_epoch, int)
+                    and created_session.durable_owner_epoch > replaced_busy_predecessor.durable_owner_epoch
+                ):
+                    with anyio.CancelScope(shield=True):
+                        await _link_retired_busy_codex_bridge_predecessor(
+                            service, replaced_busy_predecessor, created_session
+                        )
+            finally:
+                handoff_event.set()
+                replaced_busy_predecessor.pending_replacement_handoff_events.discard(handoff_event)
+                if lineage is not None:
+                    lineage.pending_handoff_events.discard(handoff_event)
+
+
+async def _finalize_http_bridge_reconnect(
+    service: Any,
+    session: "_HTTPBridgeSession",
+    *,
+    account: Any,
+    connect_headers: dict[str, str],
+    upstream: Any,
+    old_upstream: Any,
+    selected_account_lease: AccountLease | None,
+    selection: Any,
+    owner_rebind_affinity: _AffinityPolicy | None,
+    selection_affinity: _AffinityPolicy | None,
+    restart_reader: bool,
+    release_selected_account_lease: Callable[[], Awaitable[None]],
+    abort_selected_handoff: Callable[[], Awaitable[None]],
+) -> None:
+    """Swap an HTTP bridge session onto its newly opened replacement connection."""
+    try:
+        if owner_rebind_affinity is not None:
+            await service._claim_http_bridge_replacement_before_swap(
+                session,
+                account_id=account.id,
+                upstream=upstream,
+                release_selected_account_lease=release_selected_account_lease,
+                owner_rebind_affinity=owner_rebind_affinity,
+            )
+        if owner_rebind_affinity is not None or account.id != session.account.id:
+            await service._unregister_http_bridge_turn_states(session)
+            await service._unregister_http_bridge_previous_response_ids(session)
+            session.last_completed_response_id = None
+            session.last_completed_response_account_id = None
+            session.last_completed_input_count = 0
+            session.last_completed_input_prefix_fingerprint = None
+            session.last_completed_output_items = ()
+            session.last_completed_output_response_id = None
+            session.last_pending_tool_calls.clear()
+            session.affinity = _persistent_http_bridge_affinity(selection_affinity or session.affinity)
+            session.codex_session = session.key.affinity_kind == "thread_header"
+            session.upstream_turn_state = None
+            session.downstream_turn_state = None
+            session.headers = {
+                key: value for key, value in session.headers.items() if key.lower() != "x-codex-turn-state"
+            }
+        await _persist_http_bridge_replacement_account(service, session, account.id)
+        try:
+            await old_upstream.close()
+        except Exception:
+            logger.debug("Failed to close HTTP bridge upstream websocket before reconnect", exc_info=True)
+        session.closed = True
+        if selected_account_lease is not session.account_lease:
+            old_lease = session.account_lease
+            if old_lease is not None:
+                await service._load_balancer.release_account_lease(old_lease)
+                session.account_lease = None
+        session.replace_connection(
+            account,
+            connect_headers,
+            upstream,
+            _token_expiry(account, service._encryptor),
+            connected_at=clock_for(service).monotonic(),
+        )
+        session.account_lease = selected_account_lease
+        session.catalog_omission_quota_admission = selection.catalog_omission_quota_admission
+        session.upstream_control = _WebSocketUpstreamControl()
+        session.closed = False
+        session.last_upstream_close_code = None
+        session.upstream_turn_state = _upstream_turn_state_from_socket(upstream) or session.upstream_turn_state
+        _complete_http_bridge_handoff(session, service._http_bridge_inflight_sessions)
+    except BaseException:
+        await abort_selected_handoff()
+        raise
+    if restart_reader:
+        session.upstream_reader = service._spawn_http_bridge_upstream_reader(session)
+    _log_http_bridge_event(
+        "reconnect",
+        session.key,
+        account_id=account.id,
+        model=session.request_model,
+        detail=f"selected_account_id={account.id}, durable_session_id={session.durable_session_id}",
+        cache_key_family=session.key.affinity_kind,
+        model_class=_extract_model_class(session.request_model) if session.request_model else None,
+    )

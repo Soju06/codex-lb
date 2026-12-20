@@ -50,8 +50,8 @@ import {
   createQuotaPlannerWarmupActionResponse,
   createRequestLogFilterOptions,
   createTelemetryConsent,
-  createTelemetrySnapshotEnvelope,
   createModelContextWindowOverrides,
+  createTelemetryPreview,
   createUpstreamProxyAdmin,
   createRequestLogsResponse,
   createScimToken,
@@ -235,6 +235,7 @@ const SettingsPayloadSchema = z.looseObject({
       "single_account",
     ])
     .optional(),
+  subagentAccountPreference: z.enum(["off", "parent_bound_only", "always"]).optional(),
   relativeAvailabilityPower: z.number().positive().optional(),
   relativeAvailabilityTopK: z.number().int().min(1).max(20).optional(),
   singleAccountId: z.string().nullable().optional(),
@@ -323,7 +324,7 @@ const AutomationCreatePayloadSchema = z.object({
 	includePausedAccounts: z.boolean().optional(),
 	schedule: AutomationSchedulePayloadSchema,
 	model: z.string().min(1),
-	reasoningEffort: z.enum(["minimal", "low", "medium", "high", "xhigh", "max", "ultra"]).nullable().optional(),
+	reasoningEffort: z.enum(["minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"]).nullable().optional(),
 	prompt: z.string().optional(),
 	accountIds: z.array(z.string().min(1)),
 });
@@ -335,7 +336,7 @@ const AutomationUpdatePayloadSchema = z
 		includePausedAccounts: z.boolean().optional(),
 		schedule: AutomationSchedulePayloadSchema.optional(),
 		model: z.string().min(1).optional(),
-		reasoningEffort: z.enum(["minimal", "low", "medium", "high", "xhigh", "max", "ultra"]).nullable().optional(),
+		reasoningEffort: z.enum(["minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"]).nullable().optional(),
 		prompt: z.string().min(1).optional(),
 		accountIds: z.array(z.string().min(1)).optional(),
 	})
@@ -421,7 +422,7 @@ type MockState = {
       days: Array<"mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun">;
     };
     model: string;
-    reasoningEffort: "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | null;
+    reasoningEffort: "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | "persistent" | null;
     prompt: string;
     accountIds: string[];
     nextRunAt: string | null;
@@ -429,7 +430,7 @@ type MockState = {
       id: string;
       jobId: string;
       model: string | null;
-      reasoningEffort: "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | null;
+      reasoningEffort: "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | "persistent" | null;
       trigger: "scheduled" | "manual";
       status: "running" | "success" | "failed" | "partial";
       scheduledFor: string;
@@ -455,6 +456,7 @@ type MockState = {
         | "xhigh"
         | "max"
         | "ultra"
+        | "persistent"
         | null;
       trigger: "scheduled" | "manual";
       status: "running" | "success" | "failed" | "partial";
@@ -831,7 +833,7 @@ function listAutomationRunsWithContext() {
 		(MockState["automationRuns"][string][number] & {
 			jobName: string | null;
 			model: string | null;
-			reasoningEffort: "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | null;
+			reasoningEffort: "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | "persistent" | null;
 			effectiveStatus: "running" | "success" | "failed" | "partial";
 			totalAccounts: number;
 			completedAccounts: number;
@@ -1413,12 +1415,12 @@ export const handlers = [
   }),
 
   http.get("/api/settings/telemetry", ({ request }) => {
-    // include_preview=true is the on-demand path: the envelope is attached
-    // regardless of consent state.
+    // include_preview=true is the on-demand path: both preview bodies are
+    // attached regardless of consent state.
     if (new URL(request.url).searchParams.get("include_preview") === "true") {
       return HttpResponse.json({
         ...state.telemetryConsent,
-        preview: createTelemetrySnapshotEnvelope(),
+        preview: createTelemetryPreview(),
       });
     }
     return HttpResponse.json(state.telemetryConsent);
@@ -1433,6 +1435,19 @@ export const handlers = [
       state: payload.enabled ? "enabled" : "disabled",
       source: "persisted",
       active: payload.enabled,
+      preview: null,
+    });
+    return HttpResponse.json(state.telemetryConsent);
+  }),
+
+  http.post("/api/settings/telemetry/notice-ack", async ({ request }) => {
+    const payload = await parseJsonBody(request, z.object({ notice_version: z.number().int() }));
+    if (!payload) {
+      return HttpResponse.json(state.telemetryConsent);
+    }
+    state.telemetryConsent = createTelemetryConsent({
+      ...state.telemetryConsent,
+      notice_version: Math.min(payload.notice_version, state.telemetryConsent.notice_version),
       preview: null,
     });
     return HttpResponse.json(state.telemetryConsent);

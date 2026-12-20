@@ -34,8 +34,25 @@ _IMAGE_BYTES = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
 _IMAGE_DATA_URL = f"data:image/png;base64,{base64.b64encode(_IMAGE_BYTES).decode('ascii')}"
 
 _RouteKey = tuple[str, str, str]
+_CONTEXT_HTTP_PATHS = tuple(
+    f"/backend-api/codex/alpha/{path}{suffix}"
+    for path in (
+        "history/v2/list_windows",
+        "history/v2/list_items",
+        "history/v2/read_item",
+        "history/v2/search_contents",
+        "notes/v2/thread_hint",
+        "notes/v2/list_files_by_prefix",
+        "notes/v2/read_file",
+        "notes/v2/search_contents",
+        "notes/v2/append_to_file",
+        "notes/v2/write_file",
+    )
+    for suffix in ("", "/")
+)
 _FAIL_CLOSED_HTTP_ROUTES: frozenset[_RouteKey] = frozenset(
     {
+        *(("HTTP", "POST", path) for path in _CONTEXT_HTTP_PATHS),
         ("HTTP", "POST", "/backend-api/codex/realtime/calls"),
         ("HTTP", "POST", "/backend-api/codex/thread/goal/get"),
         ("HTTP", "GET", "/backend-api/codex/thread/goal/get"),
@@ -78,6 +95,8 @@ _LOCAL_AUTHENTICATED_ROUTES: frozenset[_RouteKey] = frozenset(
     {
         ("HTTP", "GET", "/backend-api/codex/models"),
         ("HTTP", "GET", "/v1/models"),
+        ("HTTP", "GET", "/v1/models/"),
+        ("HTTP", "GET", "/v1/models/{model_id:path}"),
         ("HTTP", "GET", "/v1/usage"),
         ("HTTP", "POST", "/v1/images/variations"),
         ("HTTP", "GET", "/v1/reset-credit"),
@@ -149,6 +168,7 @@ async def _request(
 
 
 _PROVIDER_ROUTING_CASES = [
+    *(pytest.param("POST", path, {"json": {}}, id=path) for path in _CONTEXT_HTTP_PATHS),
     pytest.param("GET", "/backend-api/codex/thread/goal/get", {}, id="thread-goal-get"),
     pytest.param("POST", "/backend-api/codex/thread/goal/get", {"json": {}}, id="thread-goal-get-post"),
     pytest.param("POST", "/backend-api/codex/thread/goal/set", {"json": {}}, id="thread-goal-set"),
@@ -249,6 +269,7 @@ async def test_daybreak_capability_fails_closed_on_unsupported_routing_http_surf
 
     monkeypatch.setattr(ProxyService, "thread_goal_request", fail_before_routing)
     monkeypatch.setattr(ProxyService, "codex_control_request", fail_before_routing)
+    monkeypatch.setattr(ProxyService, "codex_context_request", fail_before_routing)
     monkeypatch.setattr(proxy_api_module, "_opportunistic_admission_denial", fail_before_routing)
     monkeypatch.setattr(proxy_api_module, "_select_chat_model_source", fail_before_routing)
     monkeypatch.setattr(proxy_api_module, "_select_endpoint_model_source", fail_before_routing)
@@ -267,24 +288,33 @@ async def test_daybreak_capability_fails_closed_on_unsupported_routing_http_surf
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("method", "path", "request_kwargs"),
+    [
+        ("GET", "/backend-api/codex/thread/goal/get", {}),
+        ("POST", "/backend-api/codex/alpha/notes/v2/thread_hint", {"content": b"{"}),
+    ],
+)
 @pytest.mark.parametrize("auth_state", ["missing", "invalid"])
 async def test_daybreak_capability_unsupported_http_authenticates_before_denial(
     async_client: AsyncClient,
     monkeypatch: pytest.MonkeyPatch,
+    method: str,
+    path: str,
+    request_kwargs: Mapping[str, Any],
     auth_state: str,
 ) -> None:
     async def fail_before_routing(*_args: Any, **_kwargs: Any) -> None:
         pytest.fail("unauthenticated capability intent must fail before routing")
 
     monkeypatch.setattr(ProxyService, "thread_goal_request", fail_before_routing)
+    monkeypatch.setattr(ProxyService, "codex_control_request", fail_before_routing)
+    monkeypatch.setattr(ProxyService, "codex_context_request", fail_before_routing)
     headers = dict(_CAPABILITY_HEADERS)
     if auth_state == "invalid":
         headers["Authorization"] = "Bearer invalid-daybreak-key"
 
-    response = await async_client.get(
-        "/backend-api/codex/thread/goal/get",
-        headers=headers,
-    )
+    response = await _request(async_client, method, path, headers=headers, request_kwargs=request_kwargs)
 
     assert response.status_code == 401
     assert response.json()["error"]["code"] == "invalid_api_key"
@@ -604,8 +634,7 @@ async def test_daybreak_capability_image_routes_authenticate_then_fail_closed(
     async def fail_before_routing(*_args: Any, **_kwargs: Any) -> None:
         pytest.fail("capability-bearing image request must fail before image routing")
 
-    monkeypatch.setattr(proxy_api_module, "_proxy_images_generation_request", fail_before_routing)
-    monkeypatch.setattr(proxy_api_module, "_proxy_images_edit_request", fail_before_routing)
+    monkeypatch.setattr(proxy_api_module, "_proxy_image_request", fail_before_routing)
     headers = dict(_CAPABILITY_HEADERS)
     if auth_state == "valid":
         key = await _create_api_key(f"Daybreak image guard {path}")
@@ -647,6 +676,8 @@ async def test_headerless_image_route_keeps_existing_validation_behavior(async_c
 _LOCAL_ROUTE_CASES = [
     pytest.param("GET", "/backend-api/codex/models", 200, id="native-models"),
     pytest.param("GET", "/v1/models", 200, id="v1-models"),
+    pytest.param("GET", "/v1/models/", 200, id="v1-models-slash"),
+    pytest.param("GET", "/v1/models/nonexistent-model", 404, id="v1-model-retrieve"),
     pytest.param("GET", "/v1/usage", 200, id="self-service-usage"),
     pytest.param("POST", "/v1/images/variations", 404, id="unsupported-image-variations"),
     pytest.param("GET", "/v1/reset-credit", 200, id="self-service-reset-credit-list"),

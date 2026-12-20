@@ -1,4 +1,4 @@
-import { render, screen } from "@testing-library/react";
+import { render, screen, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 
@@ -55,6 +55,39 @@ describe("UpstreamTimeoutSettings", () => {
     expect(budget).toHaveAttribute("placeholder", "700");
     expect(screen.getByText("Inherited from environment (700)")).toBeInTheDocument();
     expect(screen.getAllByText(/^Default \(/)).toHaveLength(8);
+    expect(screen.getByRole("button", { name: "Save timeouts" })).toBeDisabled();
+  });
+
+  it("shows the lease-adjusted inherited compact budget", () => {
+    const settings = settingsWithProvenance(
+      { compactRequestBudgetSeconds: 600, compactRequestBudgetInheritedSeconds: 600 },
+      { compact_request_budget_seconds: { source: "default", envValue: 900, default: 900 } },
+    );
+    render(<UpstreamTimeoutSettings settings={settings} busy={false} onSave={vi.fn()} />);
+    expect(screen.getByRole("spinbutton", { name: "Compact request budget" })).toHaveAttribute("placeholder", "600");
+    expect(within(screen.getByText("Compact request budget").parentElement!).getByText("Default (600)")).toBeInTheDocument();
+  });
+
+  it("validates connect timeout against the compact fallback when cleared", async () => {
+    const user = userEvent.setup();
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    const settings = settingsWithProvenance(
+      { compactRequestBudgetSeconds: 800, compactRequestBudgetInheritedSeconds: 900, proxyRequestBudgetSeconds: 900,
+        transcriptionRequestBudgetSeconds: 900 },
+      { compact_request_budget_seconds: { source: "dashboard", envValue: 600, default: 900 },
+        proxy_request_budget_seconds: { source: "env", envValue: 900, default: 600 },
+        transcription_request_budget_seconds: { source: "env", envValue: 900, default: 120 } },
+    );
+    render(<UpstreamTimeoutSettings settings={settings} busy={false} onSave={onSave} />);
+    await user.clear(screen.getByRole("spinbutton", { name: "Compact request budget" }));
+    await user.type(screen.getByRole("spinbutton", { name: "Upstream connect timeout" }), "700");
+    expect(screen.getByRole("button", { name: "Save timeouts" })).toBeEnabled();
+    await user.click(screen.getByRole("button", { name: "Save timeouts" }));
+    expect(onSave).toHaveBeenCalledWith(buildSettingsUpdateRequest(settings, {
+      compactRequestBudgetSeconds: null, upstreamConnectTimeoutSeconds: 700,
+    }));
+    await user.clear(screen.getByRole("spinbutton", { name: "Upstream connect timeout" }));
+    await user.type(screen.getByRole("spinbutton", { name: "Upstream connect timeout" }), "901");
     expect(screen.getByRole("button", { name: "Save timeouts" })).toBeDisabled();
   });
 

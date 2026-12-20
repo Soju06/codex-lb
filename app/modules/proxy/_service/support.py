@@ -1,12 +1,15 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import inspect
+import json
 import logging
 import re
 import time
+import weakref
 from collections import deque
-from collections.abc import Awaitable, Callable, Coroutine, Mapping
+from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -29,12 +32,14 @@ from app.core.errors import OpenAIErrorEnvelope, OpenAIErrorParam, openai_error
 from app.core.openai.model_registry import get_model_registry
 from app.core.openai.models import OpenAIEvent
 from app.core.openai.parsing import classify_event_type
+from app.core.openai.requests import _normalize_assistant_content
 from app.core.plan_types import account_plan_matches_allowed
 from app.core.resilience.network_recovery import PROCESS_NETWORK_UNAVAILABLE_CODE
 from app.core.resilience.overload import is_local_overload_error_code
 from app.core.types import JsonValue
 from app.core.upstream_proxy import ResolvedUpstreamRoute
 from app.core.utils.locks import fast_lock
+from app.core.utils.retry import parse_retry_after
 from app.core.utils.sse import sse_event_type_from_block
 from app.db.models import Account, StickySessionKind
 from app.modules.api_keys.service import (
@@ -42,8 +47,10 @@ from app.modules.api_keys.service import (
     ApiKeyRequestUsageBudget,
     ApiKeyUsageReservationData,
 )
+from app.modules.model_sources.selection import ResponsesModelSourceOwnership
 from app.modules.proxy.affinity import _AffinityPolicy
 from app.modules.proxy.affinity_observation import AffinityObservation
+from app.modules.proxy.context_dispatch import ContextDispatchIdentity
 from app.modules.proxy.helpers import _normalize_error_code, _parse_openai_error, classify_upstream_failure
 from app.modules.proxy.load_balancer import (
     AccountLease,
@@ -83,6 +90,16 @@ _PENDING_TOOL_CALL_OUTPUT_ITEM_TYPE_BY_CALL_TYPE = {
 }
 _PENDING_TOOL_CALL_ITEM_TYPES = frozenset(_PENDING_TOOL_CALL_OUTPUT_ITEM_TYPE_BY_CALL_TYPE)
 _PENDING_TOOL_CALL_OUTPUT_ITEM_TYPES = frozenset(_PENDING_TOOL_CALL_OUTPUT_ITEM_TYPE_BY_CALL_TYPE.values())
+_COMPLETED_PREVIOUS_RESPONSE_OUTPUT_ITEM_TYPES = frozenset(
+    {
+        "reasoning",
+        "function_call",
+        "custom_tool_call",
+        "apply_patch_call",
+        "tool_search_call",
+        "web_search_call",
+    }
+)
 _TTFT_OUTPUT_ITEM_TYPES = _PENDING_TOOL_CALL_ITEM_TYPES - {"function_call"}
 # Upstream ``response.*`` events that prove the model already ran for a turn.
 # Both relay surfaces flip ``upstream_model_output_seen`` on them; in the
@@ -697,11 +714,39 @@ def _request_log_client_fields(
 
 
 class _RetryableStreamError(Exception):
-    def __init__(self, code: str, error: UpstreamError, *, exclude_account: bool = False) -> None:
+    def __init__(
+        self,
+        code: str,
+        error: UpstreamError,
+        *,
+        exclude_account: bool = False,
+        error_type: str | None = None,
+        error_param: OpenAIErrorParam | JsonValue = None,
+        is_local: bool = False,
+    ) -> None:
         super().__init__(code)
         self.code = code
         self.error = error
         self.exclude_account = exclude_account
+        self.error_type = error_type
+        self.error_param = error_param
+        self.is_local = is_local
+
+    @classmethod
+    def retryable(
+        cls,
+        code: str,
+        error: UpstreamError,
+        raw_error_type: str | None,
+        raw_error_param: OpenAIErrorParam | JsonValue,
+    ) -> _RetryableStreamError:
+        return cls(
+            code,
+            error,
+            exclude_account=True,
+            error_type=raw_error_type,
+            error_param=raw_error_param,
+        )
 
 
 class _WebSocketConnectFailureEmitted(Exception):
@@ -722,6 +767,22 @@ class _WebSocketTransientRefreshFailover(Exception):
     def __init__(self, account_id: str) -> None:
         super().__init__(account_id)
         self.account_id = account_id
+
+
+class _WebSocketPermanentRefreshFailover(Exception):
+    """Signals the WebSocket connect loop to fail over after a permanent refresh error.
+
+    Raised when a permanent ``RefreshError`` occurs on a movable request (not
+    hard-pinned to a required account). The loop releases the failed account's
+    stream lease, excludes it from remaining attempts, and continues with other
+    routable accounts, surfacing a 401 ``invalid_api_key`` if no replacement
+    account succeeds.
+    """
+
+    def __init__(self, account_id: str, message: str | None) -> None:
+        super().__init__(account_id)
+        self.account_id = account_id
+        self.message = message
 
 
 # ---- Refresh-claim contention failover helpers -----------------------------
@@ -918,6 +979,7 @@ class _StreamSettlement:
     downstream_visible: bool = False
     downstream_text_visible: bool = False
     response_id: str | None = None
+    model_rejection_retry_allowed: bool = False
     usage_settlement_transferred: bool = False
     # Monotonic instant the upstream terminal frame (``response.completed`` /
     # ``response.failed`` / ``response.incomplete`` / ``error``) was parsed by
@@ -965,6 +1027,7 @@ class _RequestLogFailureMetadata:
 class _HTTPBridgeCompletedDeliveryScope:
     active: bool = False
     terminal_enqueued: bool = False
+    detach_requested: bool = False
 
 
 @dataclass(slots=True)
@@ -991,21 +1054,28 @@ class _DeferredKeyedStreamHealthPenalty:
 
     def error_at_settlement(self, now: float) -> UpstreamError | None:
         """Keep a quota deadline relative to the original rejection."""
-        if "resets_at" not in self.error and "resets_in_seconds" not in self.error:
-            return self.error
         failure = classify_upstream_failure(
             error_code=self.code, error=self.error, http_status=None, phase="first_event"
         )
         if failure["failure_class"] not in {"rate_limit", "quota"}:
             return self.error
-        deadline = upstream_reset_deadline(self.error, now=self.observed_at)
-        if deadline is not None and deadline <= now:
+        has_metadata = "resets_at" in self.error or "resets_in_seconds" in self.error
+        message_delay = parse_retry_after(self.error.get("message", ""))
+        metadata_deadline = upstream_reset_deadline(self.error, now=self.observed_at) if has_metadata else None
+        deadline = metadata_deadline
+        if deadline is None and failure["failure_class"] == "rate_limit" and message_delay is not None:
+            deadline = upstream_reset_deadline({"resets_in_seconds": message_delay}, now=self.observed_at)
+        if not has_metadata and (failure["failure_class"] != "rate_limit" or message_delay is None):
+            return self.error
+        if metadata_deadline is not None and metadata_deadline <= now:
             return None
         error = self.error.copy()
         error.pop("resets_in_seconds", None)
         error.pop("resets_at", None)
-        if deadline is not None:
+        if deadline is not None and deadline > now:
             error["resets_at"] = deadline
+        if message_delay is not None:
+            error["ignore_message_retry_after"] = True
         return error
 
 
@@ -1024,9 +1094,30 @@ class _HTTPBridgeResponseCreateAttempt:
 
 
 @dataclass(frozen=True, slots=True)
+class _HTTPBridgeRetryCircuitProbeClaim:
+    owner: object
+    episode: tuple[float, int, int, int]
+
+    @classmethod
+    def capture(cls, owner: object | None) -> _HTTPBridgeRetryCircuitProbeClaim | None:
+        episode = getattr(owner, "claimed_half_open_episode", None)
+        generation = getattr(owner, "claimed_half_open_generation", 0)
+        if (
+            owner is None
+            or not isinstance(episode, tuple)
+            or len(episode) != 3
+            or not isinstance(generation, int)
+            or generation <= 0
+        ):
+            return None
+        return cls(owner=owner, episode=(episode[0], episode[1], episode[2], generation))
+
+
+@dataclass(frozen=True, slots=True)
 class _HTTPBridgeRetryCircuitAttemptSelection:
     kind: Literal["absent", "eligible", "recorded", "settled", "ineligible"]
     attempts: tuple[_HTTPBridgeResponseCreateAttempt, ...] = ()
+    probe_claim: _HTTPBridgeRetryCircuitProbeClaim | None = None
 
     def __post_init__(self) -> None:
         carries_attempts = self.kind in {"eligible", "recorded", "settled"}
@@ -1040,6 +1131,14 @@ class _HTTPBridgeRetryCircuitAttemptSelection:
     @property
     def ambiguous(self) -> bool:
         return len(self.attempts) > 1
+
+
+@dataclass(frozen=True, slots=True)
+class _CompletedOutputItemSignature:
+    item_type: str
+    item_id: str | None
+    call_id: str | None
+    content_fingerprint: str | None
 
 
 @dataclass
@@ -1077,6 +1176,7 @@ class _WebSocketRequestState:
     # recovery paths re-prepare request states with a fresh started_at, so
     # budget clamps must use this instead of recomputing from started_at.
     bridge_request_deadline: float | None = None
+    downstream_turn_state_synthesized: bool = False
     prewarm_status: str | None = None
     prewarm_latency_ms: int | None = None
     session_previous_gap_ms: int | None = None
@@ -1087,6 +1187,17 @@ class _WebSocketRequestState:
     response_id: str | None = None
     awaiting_response_created: bool = False
     event_queue: asyncio.Queue[str | None] | None = None
+    event_queue_revoked: asyncio.Event = field(default_factory=asyncio.Event)
+    # Set once the HTTP stream has reached its downstream queue-consumer loop.
+    # A request can be pending and already have buffered upstream events before
+    # that point; liveness settlement revokes producers but keeps pre-consumer
+    # queues owned until terminal delivery, while an attached consumer retains
+    # ordered backpressure until it detaches.
+    event_queue_consumer_started: bool = False
+    # Set while the HTTP stream generator is alive but has not yet entered its
+    # queue-consumer loop. Liveness finalization retains this queue for that
+    # delayed generator; explicit detachment clears the ownership marker.
+    event_queue_consumer_attaching: bool = False
     transport: str = _REQUEST_TRANSPORT_WEBSOCKET
     upstream_transport: str | None = _REQUEST_TRANSPORT_WEBSOCKET
     enforce_openai_sdk_contract: bool = True
@@ -1110,24 +1221,48 @@ class _WebSocketRequestState:
     # response ownership is recorded separately after continuity lookup.
     source_route_excluded: bool = False
     request_usage_budget: ApiKeyRequestUsageBudget | None = None
+    # The budget the persisted API-key reservation was last grown to after the
+    # HTTP bridge injected its own ``previous_response_id`` (issue #2090).
+    api_key_reservation_anchor_budget: ApiKeyRequestUsageBudget | None = None
     request_text: str | None = None
+    # Whole-frame response.create budget override for admitted inline-image
+    # bridge requests (allow-bounded-inline-images-on-bridge): the 64 MiB
+    # complete-frame cap. When set, every response.create size guard this
+    # request passes through — prepare, installation-id stamping, URL
+    # inlining, and the exact final send after operation/cache-identity
+    # stamping — measures the complete serialized frame against this bound
+    # instead of the global cap, and historical slimming must not run:
+    # oversize fails with the explicit 400 ``payload_too_large`` anti-retry
+    # error before upstream dispatch. ``None`` (default) keeps the stock
+    # global budget and slimming behavior everywhere.
+    response_create_max_bytes_override: int | None = None
     replay_count: int = 0
     # Counts only the one extra replay permitted after the initial recovery
     # replay when the replacement upstream socket also closes cleanly before
     # producing any response event.
     clean_close_replay_count: int = 0
-    clean_close_retry_in_progress: bool = False
-    clean_close_retry_result: bool | None = None
-    clean_close_retry_close_generation: int | None = None
+    pending_close_replay: Literal["clean", "transport"] | None = None
+    close_replay_result: bool | None = None
+    close_replay_generation: int | None = None
+    pending_reader_terminal_settlement: bool = False
     auth_replay_count: int = 0
     auth_replay_counts_by_account: dict[str, int] = field(default_factory=dict)
+    model_rejection_replay_count: int = 0
     force_refresh_account_id: str | None = None
+    # Set only after a forced refresh completes; cleared by auth replay or an
+    # account switch so an unrelated account cannot inherit the model retry.
+    completed_forced_refresh_account_id: str | None = None
     excluded_account_ids: set[str] = field(default_factory=set)
     # A narrowly classified pre-acceptance account/model rejection may move
     # once to another account. Keep the original upstream error until that
     # replacement connection is established so an empty replacement pool does
     # not turn the upstream 400 into a proxy-generated 5xx/no-accounts error.
     precreated_replay_reason: str | None = None
+    precreated_replay_reason_attempt: int | None = None
+    # Explicit capacity rejection proves non-execution only for this send attempt.
+    capacity_rejected_response_create_attempt: int | None = None
+    # Explicit pre-created quota rejection proves non-execution only for this send attempt.
+    quota_rejected_response_create_attempt: int | None = None
     precreated_replay_account_id: str | None = None
     skip_request_log: bool = False
     previous_response_id: str | None = None
@@ -1136,6 +1271,11 @@ class _WebSocketRequestState:
     # explicit turn-state header guarantees continuity for stale recovery.
     hard_continuity_anchor: bool = False
     proxy_injected_previous_response_id: bool = False
+    # Set when submit-time completed-operation lookup advances
+    # ``previous_response_id`` from the prepared anchor A to a newer completed
+    # response B; the original untrimmed client payload lacks B's completed
+    # output and must never fall back to an anchorless replay.
+    anchor_advanced_from_completed_operation: bool = False
     # Whether this request's input restates the whole context its response
     # builds on: no anchor, a proxy-injected anchor (the original full body is
     # retained), or a client full resend proven against stored context. A
@@ -1171,6 +1311,14 @@ class _WebSocketRequestState:
     denied_proxy_injected_anchor_fence_was_already_denied: bool = False
     expose_stale_previous_response_classifier: bool = False
     fresh_upstream_request_text: str | None = None
+    # Exact JSON frame most recently dispatched upstream for this request; used
+    # by invalid_encrypted_content rejection tracking so retained full-history
+    # bodies (e.g. ``fresh_upstream_request_text``) are never blacklisted when
+    # a trimmed frame was what upstream actually rejected.
+    last_dispatched_request_text: str | None = None
+    # True while a caller-owned retry (e.g. invalid_encrypted_content recovery)
+    # retains an upstream terminal event to forward if reconnect fails.
+    preserve_upstream_terminal_on_retry_failure: bool = False
     # True only when ``fresh_upstream_request_text`` contains a *safe* pre-
     # injection form of this request that can be replayed as a fresh turn.
     # Durable-anchor injection captures the original unanchored full-resend
@@ -1180,6 +1328,11 @@ class _WebSocketRequestState:
     # on, and dropping the anchor there would silently turn a continuation into
     # a context-free fresh turn.
     fresh_upstream_request_is_retry_safe: bool = False
+    # The fresh body was captured from the client history represented by the
+    # request's input count and fingerprint, before upstream sanitization.
+    fresh_upstream_request_preserves_client_history: bool = False
+    # Verified prefix boundary before direct-WebSocket anchor injection.
+    fresh_upstream_request_stored_input_count: int | None = None
     # Memo for the account installation-id stamp applied to ``request_text`` /
     # ``fresh_upstream_request_text`` on the HTTP bridge submit path. The stamp
     # is re-applied at several submit and retry sites; these fields remember the
@@ -1202,10 +1355,18 @@ class _WebSocketRequestState:
     verified_stale_anchor_retry_circuit_key: _HTTPBridgeSessionKey | None = None
     verified_stale_anchor_retry_circuit_generation: tuple[int, float, int, float, int, float, float] | None = None
     verified_stale_anchor_quarantine_generation: int | None = None
+    verified_stale_anchor_quarantine_local_failure_fence: int | None = None
     # The exact half-open lease this request's admission claimed (0.0 when
     # it claimed none); released by the submit finalizer whenever the probe
     # was never dispatched, so no pre-dispatch exit can strand the lease.
     claimed_half_open_until: float = 0.0
+    # Process-local lease generation paired with ``claimed_half_open_until``;
+    # a reused request/session token must not return a later probe.
+    claimed_half_open_generation: int = 0
+    # Durable retry-circuit episode observed when this request claimed the
+    # process-local half-open probe. A completion uses it to avoid settling a
+    # replacement probe that reused the same hard key.
+    claimed_half_open_episode: tuple[float, int, int] | None = None
     # True while the submit owns an admission-waiter registration taken at
     # submit entry, before the retry-circuit gate, that the dispatch path has
     # not yet taken over. It keeps the turn visible to a concurrent
@@ -1229,8 +1390,14 @@ class _WebSocketRequestState:
     # stable across client reconnects with the same parent response and body.
     operation_id: str | None = None
     operation_fingerprint: str | None = None
+    # Pre-normalize-parallel_tool_calls Lite requests left ``parallel_tool_calls``
+    # untouched (omitted or ``True``). Record that original state so retries can
+    # match an unresolved pre-deploy operation row instead of creating a new one.
+    legacy_lite_parallel_tool_calls: Literal["omitted", "true"] | None = None
     operation_parent_response_id: str | None = None
     operation_registered: bool = False
+    operation_session_id: str | None = None
+    operation_owner_epoch: int | None = None
     # Account-neutral durable recovery keeps the original operation identity
     # while asking request submission to rebind it to the replacement session.
     operation_rebind_required: bool = False
@@ -1260,12 +1427,20 @@ class _WebSocketRequestState:
     fresh_upstream_request_responses_lite_model: str | None = None
     request_stage: str = "first_turn"
     preferred_account_id: str | None = None
+    context_ciphertexts: set[str] = field(default_factory=set)
+    context_dispatch: ContextDispatchIdentity | None = None
+    # Participation is recorded only after the first classified upstream event
+    # confirms the request; the pre-send dispatch call is an ownership fence
+    # only. Prewarm requests never record participation at all.
+    record_context_participation: bool = True
+    context_participation_recorded: bool = False
     # Once an account-bound body has been dispatched, retries remain pinned to
     # that owner even when stale-anchor recovery removes previous_response_id.
     replay_required_account_id: str | None = None
     require_security_work_authorized: bool = False
     durable_capability_lineage_required: bool = False
     file_required_preferred_account: bool = False
+    durable_owner_bound_full_resend: bool = False
     bridge_soft_capacity_reroute_allowed: bool = False
     error_code_override: str | None = None
     error_message_override: str | None = None
@@ -1294,6 +1469,14 @@ class _WebSocketRequestState:
     # continuity index/request-log lookup. Identifier syntax is never used as
     # an ownership signal, so ``None`` leaves configured source routing intact.
     previous_response_owner_account_id: str | None = None
+    # Registered alias evidence, separate from injected or fallback preferences.
+    # Refreshed and reconciled before either direct-WebSocket source guard.
+    turn_state_owner_account_id: str | None = None
+    # Cache the first model-source ownership lookup for this response.create.
+    # A catalog failure is a distinct result: it preserves the pre-guard
+    # subscription-selection behavior and must not be re-resolved later in the
+    # same request with a different outcome.
+    source_model_ownership: ResponsesModelSourceOwnership | None = None
     response_create_gate_acquired: bool = False
     response_create_gate: asyncio.Semaphore | None = None
     response_create_admission: AdmissionLease | None = None
@@ -1308,8 +1491,11 @@ class _WebSocketRequestState:
     pending_function_call_ids: list[str] = field(default_factory=list)
     pending_tool_call_types: dict[str, str] = field(default_factory=dict)
     added_tool_call_types: dict[str, str] = field(default_factory=dict)
+    pending_tool_call_identities: dict[str, str] = field(default_factory=dict)
+    downstream_tool_call_identities: dict[str, str] = field(default_factory=dict)
     tool_call_manifest_invalid: bool = False
     seen_tool_call_keys: dict[ToolCallDedupeKey, None] = field(default_factory=dict)
+    completed_output_items: list[_CompletedOutputItemSignature] = field(default_factory=list)
     input_item_count: int = 0
     input_full_fingerprint: str | None = None
     api_key_reservation_last_touch_at: float = field(default_factory=time.monotonic)
@@ -1369,12 +1555,43 @@ class _WebSocketRequestState:
     capacity_startup_ready_event: asyncio.Event | None = None
 
 
+def _websocket_unacknowledged_dispatch(request_state: _WebSocketRequestState, *, send_attempted: bool = False) -> bool:
+    return (
+        (send_attempted or request_state.response_create_sent_at is not None)
+        and request_state.response_id is None
+        and request_state.replay_downstream_response_id is None
+        and request_state.latency_response_created_ms is None
+        and request_state.response_event_count == 0
+        and not request_state.downstream_visible
+        and not request_state.upstream_model_output_seen
+        and request_state.last_downstream_sequence_number is None
+    )
+
+
+def _revoke_http_bridge_event_queue(request_state: _WebSocketRequestState) -> None:
+    """Stop live-event producers while retaining queued bytes for delivery.
+
+    The queue implementation lives with HTTP-bridge request preparation, but
+    terminal bookkeeping and submission cleanup both need the same revocation
+    operation.  Keep this small ownership hook in the shared request-state
+    module so those paths do not import each other and create a cycle.
+    """
+
+    event_queue = request_state.event_queue
+    revoke = getattr(event_queue, "revoke", None)
+    if callable(revoke):
+        revoke()
+    else:
+        request_state.event_queue_revoked.set()
+
+
 @dataclass(frozen=True, slots=True)
 class _HTTPBridgeSessionKey:
     affinity_kind: str
     affinity_key: str
     api_key_id: str | None
     strength: Literal["hard", "soft"] | None = None
+    synthesized_turn_state: bool = field(default=False, compare=False, hash=False)
 
     def __post_init__(self) -> None:
         strength = self.strength
@@ -1391,6 +1608,15 @@ class _HTTPBridgeOwnerForward:
 
 
 @dataclass(slots=True)
+class _DurableOperationLineage:
+    """Shared replacement lineage keeping promoted epoch and handoff waits across closed hops."""
+
+    session_id: str
+    promoted_epoch: int
+    pending_handoff_events: set[asyncio.Event] = field(default_factory=set)
+
+
+@dataclass(slots=True, weakref_slot=True)
 class _HTTPBridgeSession:
     key: _HTTPBridgeSessionKey
     headers: dict[str, str]
@@ -1405,11 +1631,17 @@ class _HTTPBridgeSession:
     queued_request_count: int
     last_used_at: float
     idle_ttl_seconds: float
+    # Monotonic timestamp when the current upstream WebSocket connected.
+    # Kept ``None`` by default so synthetic unit-test sessions without an
+    # explicit connection timestamp are not unexpectedly age-evicted.
+    connected_at: float | None = None
     # Wakes a reader that began an unbounded receive before the first request
     # was enqueued. The reader keeps one receive task alive across wakeups.
     upstream_reader_wakeup: asyncio.Event = field(default_factory=asyncio.Event)
     unanchored_reservation_id: str | None = None
     admission_waiter_count: int = 0
+    active_terminal_settlement_count: int = 0
+    pruned_idle_close: bool = False
     request_service_tier: str | None = None
     catalog_omission_quota_admission: CatalogOmissionQuotaAdmission | None = None
     lifecycle_lock: anyio.Lock = field(default_factory=fast_lock)
@@ -1422,6 +1654,7 @@ class _HTTPBridgeSession:
     upstream_turn_state: str | None = None
     downstream_turn_state: str | None = None
     downstream_turn_state_aliases: set[str] = field(default_factory=set)
+    synthesized_downstream_turn_state_aliases: set[str] = field(default_factory=set)
     previous_response_ids: set[str] = field(default_factory=set)
     # The live session keeps only its current denial tombstone.  Historical
     # ids remain in the process-local fence ledger while prepared requests pin
@@ -1445,6 +1678,8 @@ class _HTTPBridgeSession:
     # ``last_completed_response_id`` at every setter.
     last_completed_response_account_id: str | None = None
     last_completed_input_prefix_fingerprint: str | None = None
+    last_completed_output_items: tuple[_CompletedOutputItemSignature, ...] = ()
+    last_completed_output_response_id: str | None = None
     last_pending_tool_calls: dict[str, str] = field(default_factory=dict)
     durable_session_id: str | None = None
     durable_owner_epoch: int | None = None
@@ -1457,13 +1692,10 @@ class _HTTPBridgeSession:
     # through this task so invalidation and shutdown can distinguish a rejected
     # session from one whose socket and leases actually have a close owner.
     resource_close_task: asyncio.Task[None] | None = None
-    # ``closed`` rejects new admissions but is written by many unrelated
-    # retirement paths; it never proves that a sender owns pending settlement.
-    # Only the submitter may claim this, while holding ``lifecycle_lock``, when
-    # its own send reports a liveness timeout. The reader remains the default
-    # settlement owner for every other close, including an already-closed
-    # session whose still-running transport later loses heartbeat liveness.
-    liveness_settlement_owner: Literal["send"] | None = None
+    # Set beside a terminal send failure under lifecycle_lock. The reader
+    # must leave the pending deque to the sender after it publishes this claim.
+    # The event is set only after settlement; the replacement socket clears it.
+    send_settlement_claimed: asyncio.Event | None = None
     # Set when the session proved silent/wedged (reattached stream with
     # response events but no ``response.created``, or repeated eventless
     # timeouts). A quarantined session must never be selected for reuse or
@@ -1475,8 +1707,18 @@ class _HTTPBridgeSession:
     handoff_in_progress: bool = False
     handoff_future: asyncio.Future["_HTTPBridgeSession"] | None = None
     account_lease: AccountLease | None = None
+    # A replacement lease can be acquired before the new websocket is
+    # installed. If its first release attempt is interrupted, retain the
+    # handle on the detached session so the single close owner can drain it
+    # instead of losing capacity accounting.
+    pending_account_lease_releases: list[AccountLease] = field(default_factory=list)
+    pending_durable_session_release: bool = False
+    pending_durable_session_release_request_states: list[_WebSocketRequestState] = field(default_factory=list)
+    durable_session_release_in_progress: bool = False
+    durable_session_release_task: asyncio.Task[None] | None = None
     upstream_close_attempted: bool = False
     seen_tool_call_keys: dict[ToolCallDedupeKey, None] = field(default_factory=dict)
+    settled_terminal_response_ids: dict[str, None] = field(default_factory=dict)
     upstream_proxy_route_mode: str | None = None
     upstream_proxy_pool_id: str | None = None
     upstream_proxy_endpoint_id: str | None = None
@@ -1487,6 +1729,28 @@ class _HTTPBridgeSession:
     # counter a pre-response bridge timeout cannot tell "upstream said nothing"
     # apart from "upstream spoke and our matching lost the frame".
     unmatched_upstream_liveness_count: int = 0
+    # One-shot flag set when a fresh replacement session supersedes a busy
+    # in-flight Codex bridge session for an unanchored full-history steer,
+    # preventing durable rehydration from injecting the superseded anchor.
+    skip_durable_anchor_rehydration_once: bool = False
+    # Same-instance successor that claimed a newer owner_epoch on this
+    # durable_session_id when retiring an active busy session. Used only for
+    # operation terminal settlement, never for lease renewal/release.
+    durable_operation_successor: "_HTTPBridgeSession | None" = None
+    durable_operation_promoted_epoch: int | None = None
+    durable_operation_predecessor_ref: weakref.ReferenceType["_HTTPBridgeSession"] | None = None
+    durable_operation_lineage: _DurableOperationLineage | None = None
+    pending_replacement_handoff_events: set[asyncio.Event] = field(default_factory=set)
+
+    def require_send_settled(self) -> None:
+        claim = self.send_settlement_claimed
+        if claim is not None and not claim.is_set():
+            # Some reconnect callers hold lifecycle_lock, which the sender
+            # may need to finish. Never wait for settlement under that lock.
+            raise ProxyResponseError(
+                502,
+                openai_error("upstream_unavailable", "HTTP bridge upstream send settlement is still in progress"),
+            )
 
     def replace_connection(
         self,
@@ -1494,23 +1758,86 @@ class _HTTPBridgeSession:
         headers: dict[str, str],
         upstream: UpstreamWebSocket,
         access_token_expires_at: float | None,
+        *,
+        connected_at: float | None = None,
     ) -> None:
         """Replace account-bound transport state as one in-memory operation."""
+        self.require_send_settled()
         self.account = account
         self.headers = headers
         self.upstream = upstream
+        self.send_settlement_claimed = None
         self.access_token_expires_at = access_token_expires_at
+        if connected_at is not None:
+            self.connected_at = connected_at
 
-    def claim_liveness_settlement(self) -> bool:
-        """Claim whole-deque settlement for a liveness-failed submitter.
 
-        The caller must hold ``lifecycle_lock`` across the failing send and
-        this synchronous claim so the reader cannot settle the same deque.
-        """
+def _ensure_http_bridge_operation_lineage(session: Any) -> _DurableOperationLineage | None:
+    session_id = getattr(session, "durable_session_id", None)
+    owner_epoch = getattr(session, "durable_owner_epoch", None)
+    if session_id is None or not isinstance(owner_epoch, int):
+        return None
+    promoted_epoch = getattr(session, "durable_operation_promoted_epoch", None)
+    effective_epoch = max(owner_epoch, promoted_epoch) if isinstance(promoted_epoch, int) else owner_epoch
+    lineage = getattr(session, "durable_operation_lineage", None)
+    if isinstance(lineage, _DurableOperationLineage) and lineage.session_id == session_id:
+        if effective_epoch > lineage.promoted_epoch:
+            lineage.promoted_epoch = effective_epoch
+        return lineage
+    lineage = _DurableOperationLineage(session_id=session_id, promoted_epoch=effective_epoch)
+    session.durable_operation_lineage = lineage
+    return lineage
 
-        if self.liveness_settlement_owner is None:
-            self.liveness_settlement_owner = "send"
-        return self.liveness_settlement_owner == "send"
+
+def _http_bridge_operation_owner_epoch(session: Any) -> int | None:
+    """Return the owner epoch eligible to settle operations on ``session``."""
+    session_id = getattr(session, "durable_session_id", None)
+    owner_epoch = getattr(session, "durable_owner_epoch", None)
+    if session_id is None or owner_epoch is None:
+        return owner_epoch
+    promoted = getattr(session, "durable_operation_promoted_epoch", None)
+    if isinstance(promoted, int) and promoted > owner_epoch:
+        owner_epoch = promoted
+    root_lineage = getattr(session, "durable_operation_lineage", None)
+    if (
+        isinstance(root_lineage, _DurableOperationLineage)
+        and root_lineage.session_id == session_id
+        and root_lineage.promoted_epoch > owner_epoch
+    ):
+        owner_epoch = root_lineage.promoted_epoch
+    seen: set[int] = set()
+    curr: Any = session
+    while True:
+        successor = getattr(curr, "durable_operation_successor", None)
+        if successor is None or id(successor) in seen:
+            break
+        seen.add(id(successor))
+        successor_epoch = getattr(successor, "durable_owner_epoch", None)
+        if (
+            getattr(successor, "durable_session_id", None) == session_id
+            and isinstance(successor_epoch, int)
+            and successor_epoch > owner_epoch
+        ):
+            owner_epoch = successor_epoch
+        curr_promoted = getattr(curr, "durable_operation_promoted_epoch", None)
+        if isinstance(curr_promoted, int) and curr_promoted > owner_epoch:
+            owner_epoch = curr_promoted
+        succ_promoted = getattr(successor, "durable_operation_promoted_epoch", None)
+        if (
+            getattr(successor, "durable_session_id", None) == session_id
+            and isinstance(succ_promoted, int)
+            and succ_promoted > owner_epoch
+        ):
+            owner_epoch = succ_promoted
+        succ_lineage = getattr(successor, "durable_operation_lineage", None)
+        if (
+            isinstance(succ_lineage, _DurableOperationLineage)
+            and succ_lineage.session_id == session_id
+            and succ_lineage.promoted_epoch > owner_epoch
+        ):
+            owner_epoch = succ_lineage.promoted_epoch
+        curr = successor
+    return owner_epoch
 
 
 def _complete_http_bridge_handoff(
@@ -1612,6 +1939,7 @@ class _WebSocketContinuityState:
     # context only when its request input covered it (see
     # ``_WebSocketRequestState.input_covers_anchor_context``).
     last_completed_input_covers_context: bool = False
+    last_completed_output_items: tuple[_CompletedOutputItemSignature, ...] = ()
     last_pending_function_call_ids: list[str] = field(default_factory=list)
     last_pending_tool_call_types: dict[str, str] = field(default_factory=dict)
     responses_lite_model: str | None = None
@@ -1732,6 +2060,10 @@ def _pop_websocket_deferred_reasoning_downstream_texts(request_state: _WebSocket
 def _clear_websocket_deferred_reasoning_downstream_texts(request_state: _WebSocketRequestState | None) -> None:
     if request_state is not None:
         request_state.deferred_reasoning_downstream_texts = []
+        event_queue = getattr(request_state, "event_queue", None)
+        release_deferred = getattr(event_queue, "release_deferred_bytes", None)
+        if callable(release_deferred):
+            release_deferred()
 
 
 def _mark_response_create_attempt_observed(
@@ -1745,6 +2077,20 @@ def _mark_response_create_attempt_observed(
         attempt.response_observed = True
         if event_type not in {"response.failed", "response.incomplete"}:
             attempt.non_terminal_response_observed = True
+
+
+def _disarm_response_create_attempt(request_state: _WebSocketRequestState | None) -> None:
+    if request_state is None:
+        return
+    attempt = request_state.response_create_attempt
+    if attempt is not None:
+        attempt.disarmed = True
+
+
+async def _disarm_pending_response_create_attempts(session: _HTTPBridgeSession) -> None:
+    async with session.pending_lock:
+        for request_state in session.pending_requests:
+            _disarm_response_create_attempt(request_state)
 
 
 def _record_response_event(
@@ -1994,6 +2340,7 @@ def _is_account_neutral_error_code(code: str | None) -> bool:
         "proxy_unavailable",
         "responses_compact_input_too_large",
         "stream_idle_timeout",
+        "context_scope_mismatch",
     }
 
 
@@ -2180,3 +2527,203 @@ def configured_upstream_stream_transport(dashboard_settings: Any) -> str:
 def upstream_websocket_transport_recently_failed() -> bool:
     marked_at = _upstream_ws_transport_failure_at
     return marked_at is not None and time.monotonic() - marked_at < UPSTREAM_WS_TRANSPORT_FAILURE_TTL_SECONDS
+
+
+def _normalize_previous_response_output_item_type(item: Mapping[str, JsonValue]) -> str | None:
+    raw_type = item.get("type")
+    if raw_type is None:
+        return "message" if item.get("role") == "assistant" else None
+    if not isinstance(raw_type, str):
+        return None
+    if raw_type == "message":
+        return "message" if item.get("role") == "assistant" else None
+    if raw_type in _COMPLETED_PREVIOUS_RESPONSE_OUTPUT_ITEM_TYPES:
+        return raw_type
+    return None
+
+
+def _nonblank_output_item_identifier(value: JsonValue) -> str | None:
+    if isinstance(value, str) and value.strip():
+        return value
+    return None
+
+
+def _completed_output_item_content_fingerprint(
+    item: Mapping[str, JsonValue],
+    *,
+    item_type: str,
+) -> str | None:
+    content = item.get("content")
+    if content is None:
+        return None
+    role = item.get("role")
+    normalized_role = role if isinstance(role, str) else None
+    normalized_content = (
+        _normalize_assistant_content(content) if item_type == "message" and normalized_role == "assistant" else content
+    )
+    encoded = json.dumps(
+        [item_type, normalized_role, normalized_content],
+        ensure_ascii=True,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _completed_output_item_signature(item: JsonValue) -> _CompletedOutputItemSignature | None:
+    if not isinstance(item, Mapping):
+        return None
+    item_type = _normalize_previous_response_output_item_type(item)
+    if item_type is None:
+        return None
+    item_id = _nonblank_output_item_identifier(item.get("id"))
+    call_id = _nonblank_output_item_identifier(item.get("call_id"))
+    content_fingerprint = _completed_output_item_content_fingerprint(item, item_type=item_type)
+    return _CompletedOutputItemSignature(
+        item_type=item_type,
+        item_id=item_id,
+        call_id=call_id,
+        content_fingerprint=content_fingerprint,
+    )
+
+
+def _record_completed_output_item_done(
+    request_state: _WebSocketRequestState,
+    payload: Mapping[str, JsonValue] | None,
+) -> None:
+    if not isinstance(payload, Mapping):
+        return
+    signature = _completed_output_item_signature(payload.get("item"))
+    if signature is not None:
+        request_state.completed_output_items.append(signature)
+
+
+def _record_completed_output_items_from_response_payload(
+    request_state: _WebSocketRequestState,
+    payload: Mapping[str, JsonValue] | None,
+) -> None:
+    if not isinstance(payload, Mapping):
+        return
+    response = payload.get("response")
+    if not isinstance(response, Mapping):
+        return
+    output = response.get("output")
+    if not isinstance(output, list):
+        return
+    for item in output:
+        signature = _completed_output_item_signature(item)
+        if signature is not None:
+            request_state.completed_output_items.append(signature)
+
+
+def _input_item_matches_completed_output_signature(
+    item: JsonValue,
+    sig: _CompletedOutputItemSignature,
+) -> bool:
+    if not isinstance(item, dict):
+        return False
+    item_type = _normalize_previous_response_output_item_type(item)
+    if item_type != sig.item_type:
+        return False
+    item_id = _nonblank_output_item_identifier(item.get("id"))
+    call_id = _nonblank_output_item_identifier(item.get("call_id"))
+    if item_id is not None or call_id is not None:
+        if item_id is not None and sig.item_id is not None and item_id != sig.item_id:
+            return False
+        if call_id is not None and sig.call_id is not None and call_id != sig.call_id:
+            return False
+        id_matches = item_id is not None and item_id == sig.item_id
+        call_id_matches = call_id is not None and call_id == sig.call_id
+        return id_matches or call_id_matches
+    if sig.content_fingerprint is None:
+        return False
+    return _completed_output_item_content_fingerprint(item, item_type=item_type) == sig.content_fingerprint
+
+
+def _completed_output_tool_search_pairs_are_self_contained(
+    input_items: list[JsonValue],
+    prefix_end: int,
+) -> bool:
+    if not any(isinstance(item, dict) and item.get("type") == "tool_search_call" for item in input_items[:prefix_end]):
+        return True
+    suffix_call_ids = {
+        item.get("call_id")
+        for item in input_items[prefix_end:]
+        if isinstance(item, dict) and item.get("type") == "tool_search_call" and isinstance(item.get("call_id"), str)
+    }
+    first_suffix_call_output_index = len(input_items)
+    output_by_call_id: dict[str, tuple[int, dict[str, JsonValue]]] = {}
+    duplicate_output_call_ids: set[str] = set()
+    for output_index in range(prefix_end, len(input_items)):
+        output = input_items[output_index]
+        if not isinstance(output, dict) or output.get("type") != "tool_search_output":
+            continue
+        if "status" in output and not isinstance(output.get("status"), str):
+            return False
+        call_id = _nonblank_output_item_identifier(output.get("call_id"))
+        if call_id is None:
+            continue
+        if call_id in suffix_call_ids:
+            first_suffix_call_output_index = min(first_suffix_call_output_index, output_index)
+        if call_id in output_by_call_id:
+            duplicate_output_call_ids.add(call_id)
+        else:
+            output_by_call_id[call_id] = (output_index, output)
+
+    seen_call_ids: set[str] = set()
+    previous_output_index = -1
+    for call_index in range(prefix_end):
+        call = input_items[call_index]
+        if not isinstance(call, dict) or call.get("type") != "tool_search_call":
+            continue
+        if "status" in call and not isinstance(call.get("status"), str):
+            return False
+        if call.get("status") not in (None, "completed"):
+            return False
+        if call.get("execution") not in (None, "client"):
+            return False
+        call_id = _nonblank_output_item_identifier(call.get("call_id"))
+        if call_id is None or call_id in seen_call_ids or call_id in suffix_call_ids:
+            return False
+        seen_call_ids.add(call_id)
+        indexed_output = output_by_call_id.get(call_id)
+        if indexed_output is None or call_id in duplicate_output_call_ids:
+            return False
+        output_index, output = indexed_output
+        if not previous_output_index < output_index < first_suffix_call_output_index:
+            return False
+        previous_output_index = output_index
+        if output.get("status") not in (None, "completed", "failed"):
+            return False
+        if output.get("execution") not in (None, "client"):
+            return False
+    return True
+
+
+def _trim_replayed_completed_output_prefix(
+    input_items: list[JsonValue],
+    completed_output_items: Sequence[_CompletedOutputItemSignature],
+) -> list[JsonValue]:
+    """Strip replayed completed outputs from the head of an anchored input suffix."""
+    if not input_items or not completed_output_items:
+        return input_items
+    trim_end = 0
+    out_idx = 0
+    total_outputs = len(completed_output_items)
+    for item in input_items:
+        if out_idx >= total_outputs:
+            break
+        matched_idx: int | None = None
+        for candidate_idx in range(out_idx, total_outputs):
+            if _input_item_matches_completed_output_signature(item, completed_output_items[candidate_idx]):
+                matched_idx = candidate_idx
+                break
+        if matched_idx is None:
+            break
+        trim_end += 1
+        out_idx = matched_idx + 1
+    if trim_end == 0 or trim_end >= len(input_items):
+        return input_items
+    if not _completed_output_tool_search_pairs_are_self_contained(input_items, trim_end):
+        return input_items
+    return input_items[trim_end:]

@@ -11,9 +11,11 @@ from collections.abc import (
     AsyncIterator,
     Awaitable,
     Callable,
+    Collection,
     Coroutine,
     Generator,
     Iterable,
+    Iterator,
     Mapping,
 )
 from contextlib import asynccontextmanager, contextmanager
@@ -21,7 +23,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from functools import partial
 from json import JSONDecodeError
-from typing import Any, Final, Literal, Protocol, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, TypeVar, cast
 from uuid import uuid4
 
 import anyio
@@ -55,13 +57,19 @@ from app.core.auth.dependencies import (
     validate_usage_api_key,
 )
 from app.core.auth.refresh import RefreshError
-from app.core.balancer import ACCOUNT_USAGE_LIMIT_REACHED_ERROR_CODE
+from app.core.balancer import (
+    ACCOUNT_USAGE_LIMIT_REACHED_ERROR_CODE,
+    TRAFFIC_CLASS_FOREGROUND,
+    AccountState,
+    TrafficClass,
+)
 from app.core.cache.invalidation import NAMESPACE_RESET_CREDITS, bump_cache_invalidation_local
 from app.core.clients.files import FileProxyError
 from app.core.clients.proxy import (
     _SSE_SEPARATOR_OVERLAP,
     CODEX_0150_RESPONSES_WEBSOCKET_WIRE_PROFILE,
     CODEX_LB_REQUIRED_CAPABILITY_HEADER,
+    IMAGEGEN_REQUEST_ID_HEADER,
     MAX_SSE_EVENT_BYTES,
     CodexControlRequestPrivacyPolicy,
     CodexControlResponse,
@@ -70,6 +78,7 @@ from app.core.clients.proxy import (
     _find_sse_separator,
     _is_native_codex_request,
     _safe_retry_after_header,
+    imagegen_request_id,
 )
 from app.core.clients.proxy_websocket import (
     REALTIME_LIVE_CALL_ID_ROUTE_REGEX,
@@ -99,9 +108,12 @@ from app.core.crypto import TokenEncryptor
 from app.core.errors import (
     HTTP_BRIDGE_EVENTLESS_TIMEOUT_CODE,
     PREVIOUS_RESPONSE_STREAM_INCOMPLETE_MESSAGE,
+    SYNTHETIC_TRANSPORT_FAILURE_CODES,
     SYNTHETIC_TRANSPORT_FAILURE_MARKER,
+    TRANSPORT_RETRY_EXHAUSTED_MARKER,
     OpenAIErrorEnvelope,
     OpenAIErrorParam,
+    TransportRetryExhaustedSse,
     is_previous_response_not_found_public_shape,
     normalize_public_error_param,
     openai_error,
@@ -145,14 +157,20 @@ from app.core.openai.chat_responses import (
     stream_chat_chunks,
 )
 from app.core.openai.exceptions import ClientPayloadError
-from app.core.openai.host_models import resolve_default_host_model
+from app.core.openai.host_models import resolve_image_host_model, resolve_image_host_model_async
 from app.core.openai.images import (
     DEFAULT_PUBLIC_IMAGE_MODEL,
     V1ImageResponse,
     V1ImagesEditsForm,
     V1ImagesGenerationsRequest,
+    V1ImageUsage,
 )
-from app.core.openai.model_registry import UpstreamModel, get_model_registry, is_public_model
+from app.core.openai.model_registry import (
+    UpstreamModel,
+    get_model_registry,
+    is_codex_shell_command_model,
+    is_public_model,
+)
 from app.core.openai.models import (
     CompactResponsePayload,
     CompactResponseResult,
@@ -168,6 +186,8 @@ from app.core.openai.parsing import classify_event_type, parse_response_payload
 from app.core.openai.requests import (
     ResponsesCompactRequest,
     ResponsesRequest,
+    normalize_configuration_update_wire_reasoning_efforts_in_payload,
+    normalize_tool_choice,
     normalize_tool_type,
     responses_request_has_explicit_prompt_cache_controls,
     strip_replayed_tool_call_namespaces_from_payload,
@@ -227,6 +247,7 @@ from app.modules.model_sources.catalog import (
     source_model_cost_usd,
     source_model_request_overrides,
     source_model_supported_tool_types,
+    source_model_supports_compaction,
     source_model_supports_reasoning,
     source_models_to_upstream_models,
 )
@@ -238,6 +259,7 @@ from app.modules.model_sources.forwarding import (
     SourceUsage,
     SourceUsageHolder,
     forward_chat_completion,
+    forward_compact_responses,
 )
 from app.modules.model_sources.forwarding import (
     empty_stream_error as source_empty_stream_error,
@@ -273,6 +295,7 @@ from app.modules.model_sources.selection import (
 from app.modules.proxy import affinity as proxy_affinity_module
 from app.modules.proxy import images_service as images_service_module
 from app.modules.proxy import service as proxy_service_module
+from app.modules.proxy._load_balancer.image_host import has_selectable_account_for_image_host
 from app.modules.proxy._service.observability import record_http_bridge_routing
 from app.modules.proxy._service.support import (
     _bind_propagated_capacity_startup_ready,
@@ -292,18 +315,28 @@ from app.modules.proxy._service.support import (
     _strip_blank_html_comment_lines,
 )
 from app.modules.proxy.account_cache import get_account_selection_cache
+from app.modules.proxy.account_eligibility import account_access_token_expires_at
 from app.modules.proxy.api_key_usage import estimate_api_key_request_usage
 from app.modules.proxy.capability_routing import required_capability_metadata_values
+from app.modules.proxy.catalog_notes import with_astra_notes_default
 from app.modules.proxy.downstream_delivery import DeliveryTracedStreamingResponse
-from app.modules.proxy.helpers import _openai_error_param, _parse_openai_error, _rate_limit_details
+from app.modules.proxy.helpers import (
+    _apply_error_metadata,
+    _openai_error_param,
+    _parse_openai_error,
+    _rate_limit_details,
+)
 from app.modules.proxy.http_bridge_forwarding import (
+    HTTP_BRIDGE_FRAMED_SSE_MEDIA_TYPE,
     HTTP_BRIDGE_LOCAL_PRE_DISPATCH_REFUSAL_HEADER,
+    encode_owner_relay_frame,
     parse_forwarded_request,
 )
 from app.modules.proxy.images_observability import (
     IMAGE_ROUTE_MODEL_STATE,
     IMAGE_ROUTE_STARTED_AT_STATE,
     IMAGE_ROUTE_STREAM_STATE,
+    ImageRoute,
     record_images_route_observability,
 )
 from app.modules.proxy.request_policy import (
@@ -313,6 +346,7 @@ from app.modules.proxy.request_policy import (
     apply_prohibit_fast_mode,
     enforce_strict_function_tools_format,
     enforce_strict_text_format,
+    has_persistent_reasoning_control,
     model_alias_requests_fast_mode,
     normalize_responses_request_payload,
     normalize_source_reasoning_aliases,
@@ -351,7 +385,11 @@ from app.modules.proxy.schemas import (
     WarmupSkippedAccount,
     WarmupSubmittedAccount,
 )
-from app.modules.proxy.selection_errors import USAGE_LIMIT_REACHED, selection_failure_response
+from app.modules.proxy.selection_errors import (
+    USAGE_LIMIT_REACHED,
+    selection_failure_response,
+    unattempted_selector_headers,
+)
 from app.modules.proxy.source_admission import try_claim as try_claim_source_admission
 from app.modules.proxy.source_dispatch import (
     ABANDON_CLIENT_DISCONNECTED_BEFORE_BODY,
@@ -366,6 +404,7 @@ from app.modules.proxy.source_dispatch import (
     open_with_disconnect_watch,
     settlement_stream,
 )
+from app.modules.proxy.tool_call_dedupe import response_id_from_payload
 from app.modules.proxy.types import (
     CreditStatusDetailsData,
     RateLimitResetCreditsData,
@@ -376,9 +415,13 @@ from app.modules.rate_limit_reset_credits.api import serialize_reset_credit_rede
 from app.modules.rate_limit_reset_credits.redeem_coordination import RedeemClaimTimeoutError
 from app.modules.rate_limit_reset_credits.store import get_rate_limit_reset_credits_store
 from app.modules.request_logs.repository import RequestLogsRepository
+from app.modules.usage.background_repository import BackgroundUsageRepository
 from app.modules.usage.mappers import usage_history_to_window_row
 from app.modules.usage.repository import AdditionalUsageRepository, UsageRepository
-from app.modules.usage.updater import UsageUpdater
+from app.modules.usage.updater import ResetCreditRedemption, UsageUpdater, capture_reset_credit_baseline
+
+if TYPE_CHECKING:
+    from app.modules.proxy.load_balancer import LoadBalancer
 
 logger = logging.getLogger(__name__)
 _T = TypeVar("_T")
@@ -811,6 +854,36 @@ async def _capture_raw_compaction_trigger_error(request: Request) -> None:
         request.state.compaction_trigger_error = exc
 
 
+async def _capture_raw_v1_compaction_trigger_error(request: Request) -> None:
+    """Reject a V1 compact input whose trigger is not the last top-level item.
+
+    ``V1ResponsesCompactRequest`` hoists trailing system/developer messages into
+    ``instructions`` and collapses duplicate terminal triggers, so a trigger
+    hidden behind a trailing developer message would otherwise be normalized
+    into a valid terminal one. Duplicate terminal triggers stay accepted.
+    """
+    try:
+        raw_payload = await request.json()
+    except (JSONDecodeError, UnicodeDecodeError, ValueError):
+        return
+    if not is_json_mapping(raw_payload):
+        return
+    input_value = raw_payload.get("input")
+    if not is_json_list(input_value):
+        return
+    trigger_seen = any(is_json_mapping(item) and item.get("type") == "compaction_trigger" for item in input_value)
+    terminal_trigger = bool(
+        input_value and is_json_mapping(input_value[-1]) and input_value[-1].get("type") == "compaction_trigger"
+    )
+    if trigger_seen and not terminal_trigger:
+        request.state.compaction_trigger_error = ClientPayloadError(
+            "compaction_trigger must appear as the final top-level input item",
+            param="input",
+            code="invalid_request_error",
+            error_type="invalid_request_error",
+        )
+
+
 def _raw_compaction_trigger_error(request: Request) -> ClientPayloadError | None:
     error = getattr(request.state, "compaction_trigger_error", None)
     return error if isinstance(error, ClientPayloadError) else None
@@ -913,7 +986,7 @@ class _CodexControlAdapter(Protocol):
 
 
 class _PassthroughCodexControlAdapter:
-    privacy_policy: Final[CodexControlRequestPrivacyPolicy] = CodexControlRequestPrivacyPolicy.STANDARD
+    privacy_policy: Final = CodexControlRequestPrivacyPolicy.STANDARD
     success_gate: Final[None] = None
 
     async def finalize(
@@ -997,6 +1070,14 @@ class _RealtimeCallCodexControlAdapter:
 _PASSTHROUGH_CODEX_CONTROL_ADAPTER = _PassthroughCodexControlAdapter()
 
 
+def _codex_context_error_response(request: Request, status_code: int) -> JSONResponse:
+    return _logged_error_json_response(
+        request,
+        status_code,
+        openai_error("context_backend_unavailable", "Codex context backend is unavailable", error_type="server_error"),
+    )
+
+
 async def _codex_control_proxy(
     request: Request,
     path: str,
@@ -1011,10 +1092,11 @@ async def _codex_control_proxy(
         if capability_transport_denial is not None:
             return capability_transport_denial
     try:
+        payload = await request.body() if request.method.upper() not in {"GET", "HEAD"} else None
         response = await context.service.codex_control_request(
             path,
             method=request.method,
-            payload=await request.body() if request.method.upper() not in {"GET", "HEAD"} else None,
+            payload=payload,
             query_params=list(request.query_params.multi_items()),
             headers=request.headers,
             codex_session_affinity=True,
@@ -1035,6 +1117,49 @@ async def _codex_control_proxy(
         )
         return _realtime_call_error_response(request, status_code=503)
     return await adapter.finalize(request, context, response)
+
+
+@router.post("/alpha/history/v2/list_windows")
+@router.post("/alpha/history/v2/list_windows/", include_in_schema=False)
+@router.post("/alpha/history/v2/list_items")
+@router.post("/alpha/history/v2/list_items/", include_in_schema=False)
+@router.post("/alpha/history/v2/read_item")
+@router.post("/alpha/history/v2/read_item/", include_in_schema=False)
+@router.post("/alpha/history/v2/search_contents")
+@router.post("/alpha/history/v2/search_contents/", include_in_schema=False)
+@router.post("/alpha/notes/v2/thread_hint")
+@router.post("/alpha/notes/v2/thread_hint/", include_in_schema=False)
+@router.post("/alpha/notes/v2/list_files_by_prefix")
+@router.post("/alpha/notes/v2/list_files_by_prefix/", include_in_schema=False)
+@router.post("/alpha/notes/v2/read_file")
+@router.post("/alpha/notes/v2/read_file/", include_in_schema=False)
+@router.post("/alpha/notes/v2/search_contents")
+@router.post("/alpha/notes/v2/search_contents/", include_in_schema=False)
+@router.post("/alpha/notes/v2/append_to_file")
+@router.post("/alpha/notes/v2/append_to_file/", include_in_schema=False)
+@router.post("/alpha/notes/v2/write_file")
+@router.post("/alpha/notes/v2/write_file/", include_in_schema=False)
+async def codex_history_notes(
+    request: Request,
+    context: ProxyContext = Depends(get_proxy_context),
+    api_key: ApiKeyData = Security(validate_required_proxy_api_key),
+) -> Response:
+    capability_transport_denial = await _required_capability_http_transport_denial(request, api_key)
+    if capability_transport_denial is not None:
+        return capability_transport_denial
+    try:
+        response = await context.service.codex_context_request(
+            request.url.path.removeprefix("/backend-api/codex/").rstrip("/"),
+            payload=await request.body(),
+            headers=request.headers,
+            query_params=list(request.query_params.multi_items()),
+            api_key=api_key,
+        )
+    except ProxyResponseError as exc:
+        return _codex_context_error_response(request, exc.status_code)
+    except Exception:
+        return _codex_context_error_response(request, 503)
+    return _codex_control_response(response)
 
 
 @router.get("/thread/goal/get")
@@ -1200,9 +1325,44 @@ async def responses(
         # constraints. Previous-response ownership is resolved from continuity
         # evidence below, after a viable source candidate exists.
         source_route_excluded = responses_source_route_excluded(responses_payload)
+        compaction_requested = (
+            source_route_excluded
+            and strip_terminal_compaction_trigger_input(responses_payload, strip_trigger=False) is not None
+        )
     except ClientPayloadError as exc:
         error = openai_client_payload_error(exc)
         return _logged_error_json_response(request, 400, error)
+    compaction_continuity_suppressed = False
+    if (
+        compaction_requested
+        and responses_payload.previous_response_id is not None
+        and not _source_probe_is_guaranteed_miss(
+            api_key,
+            responses_payload.model,
+            raw_model=raw_source_model,
+        )
+    ):
+        try:
+            compaction_continuity_suppressed = await _has_recorded_subscription_previous_response_owner(
+                request,
+                responses_payload,
+                context,
+                api_key,
+            )
+        except ProxyResponseError as exc:
+            return _logged_error_json_response(request, exc.status_code, exc.payload)
+    if compaction_requested and not compaction_continuity_suppressed:
+        # A source-owned model has no remote compaction path at all, so refuse
+        # here, before the subscription compact flow below spends account
+        # selection, admission, and a reservation on it.
+        compaction_denial = await _model_source_compaction_denial(
+            request,
+            responses_payload.model,
+            api_key,
+            raw_model=raw_source_model,
+        )
+        if compaction_denial is not None:
+            return compaction_denial
     try:
         source_selection, continuity_suppressed = (
             (None, False)
@@ -1225,14 +1385,19 @@ async def responses(
         # The ordinary lookup itself missed (continuity suppression means an
         # enabled source claimed the model, so the disabled probe must not
         # override the recorded subscription anchor).
-        disabled_denial = await _disabled_model_source_denial(
-            request,
-            responses_payload.model,
-            api_key,
-            route="responses",
-            raw_model=raw_source_model,
-            require_streaming=not backend_non_streaming_requested,
-        )
+        try:
+            disabled_denial = await _disabled_model_source_denial(
+                request,
+                responses_payload.model,
+                api_key,
+                route="responses",
+                raw_model=raw_source_model,
+                require_streaming=not backend_non_streaming_requested,
+                context=context,
+                previous_response_id=responses_payload.previous_response_id,
+            )
+        except ProxyResponseError as exc:
+            return _logged_error_json_response(request, exc.status_code, exc.payload)
         if disabled_denial is not None:
             return disabled_denial
     if source is None:
@@ -1332,11 +1497,11 @@ async def responses_websocket(
         if transport_denial is not None:
             await websocket.send_denial_response(transport_denial)
             return
-    client_turn_state = proxy_affinity_module._sticky_key_from_turn_state_header(websocket.headers)
+    turn_state_header_present = proxy_affinity_module._turn_state_header_present(websocket.headers)
     turn_state = proxy_affinity_module.ensure_downstream_turn_state(websocket.headers)
     await websocket.accept(headers=proxy_affinity_module.build_downstream_turn_state_accept_headers(turn_state))
     forwarded_headers = dict(websocket.headers)
-    if client_turn_state is None and CODEX_0150_RESPONSES_WEBSOCKET_WIRE_PROFILE.synthesized_turn_state_header:
+    if not turn_state_header_present and CODEX_0150_RESPONSES_WEBSOCKET_WIRE_PROFILE.synthesized_turn_state_header:
         forwarded_headers["x-codex-turn-state"] = turn_state
     await context.service.proxy_responses_websocket(
         websocket,
@@ -1345,7 +1510,7 @@ async def responses_websocket(
         openai_cache_affinity=True,
         api_key=api_key,
         client_ip=resolve_request_client_host(websocket),
-        synthesized_turn_state=turn_state if client_turn_state is None else None,
+        synthesized_turn_state=turn_state if not turn_state_header_present else None,
         capability_header_values=capability_header_values,
     )
 
@@ -1434,14 +1599,19 @@ async def v1_responses(
         # The ordinary lookup itself missed (continuity suppression means an
         # enabled source claimed the model, so the disabled probe must not
         # override the recorded subscription anchor).
-        disabled_denial = await _disabled_model_source_denial(
-            request,
-            responses_payload.model,
-            api_key,
-            route="responses",
-            raw_model=raw_source_model,
-            require_streaming=responses_payload.stream is True,
-        )
+        try:
+            disabled_denial = await _disabled_model_source_denial(
+                request,
+                responses_payload.model,
+                api_key,
+                route="responses",
+                raw_model=raw_source_model,
+                require_streaming=responses_payload.stream is True,
+                context=context,
+                previous_response_id=responses_payload.previous_response_id,
+            )
+        except ProxyResponseError as exc:
+            return _logged_error_json_response(request, exc.status_code, exc.payload)
         if disabled_denial is not None:
             return disabled_denial
     if source is None:
@@ -1516,6 +1686,10 @@ async def internal_bridge_responses(
     if internal_error is not None or forwarded_request_context is None:
         assert internal_error is not None
         return _logged_error_json_response(request, internal_error.status_code, internal_error.payload)
+    if forwarded_request_context.context.hoisted_instruction_positions:
+        payload._codex_lb_hoisted_instruction_positions = (
+            forwarded_request_context.context.hoisted_instruction_positions
+        )
     api_key, auth_error = await _validate_internal_bridge_api_key(request)
     if auth_error is not None:
         return auth_error
@@ -1533,6 +1707,19 @@ async def internal_bridge_responses(
             )
         except ProxyResponseError as exc:
             return _logged_error_json_response(request, exc.status_code, exc.payload)
+    forward_context = forwarded_request_context.context
+    synthesized_turn_state = forward_context.downstream_turn_state_synthesized
+    if (
+        not synthesized_turn_state
+        and forwarded_request_context.authenticated_body
+        and forward_context.downstream_turn_state is not None
+    ):
+        # The origin may only have relayed the first turn. Resolve its echo
+        # against the receiving owner's exact API-key-scoped alias.
+        synthesized_turn_state = await context.service.http_bridge_turn_state_alias_is_synthesized(
+            forward_context.downstream_turn_state,
+            api_key.id if api_key is not None else None,
+        )
     skip_limit_enforcement = api_key is None or forwarded_request_context.context.reservation is not None
     forwarded_headers = _strip_internal_bridge_headers(request.headers)
     if forwarded_request_context.context.original_request_unanchored:
@@ -1556,6 +1743,7 @@ async def internal_bridge_responses(
         forwarded_legacy_signature=forwarded_request_context.context.signature_version is None,
         forwarded_headers=forwarded_headers,
         forwarded_downstream_turn_state=forwarded_request_context.context.downstream_turn_state,
+        forwarded_downstream_turn_state_synthesized=synthesized_turn_state,
         forwarded_affinity_kind=forwarded_request_context.context.original_affinity_kind,
         forwarded_affinity_key=forwarded_request_context.context.original_affinity_key,
         forwarded_file_owner_account_id=forwarded_request_context.context.file_owner_account_id,
@@ -1704,11 +1892,11 @@ async def v1_responses_websocket(
         if transport_denial is not None:
             await websocket.send_denial_response(transport_denial)
             return
-    client_turn_state = proxy_affinity_module._sticky_key_from_turn_state_header(websocket.headers)
+    turn_state_header_present = proxy_affinity_module._turn_state_header_present(websocket.headers)
     turn_state = proxy_affinity_module.ensure_downstream_turn_state(websocket.headers)
     await websocket.accept(headers=proxy_affinity_module.build_downstream_turn_state_accept_headers(turn_state))
     forwarded_headers = dict(websocket.headers)
-    if client_turn_state is None and CODEX_0150_RESPONSES_WEBSOCKET_WIRE_PROFILE.synthesized_turn_state_header:
+    if not turn_state_header_present and CODEX_0150_RESPONSES_WEBSOCKET_WIRE_PROFILE.synthesized_turn_state_header:
         forwarded_headers["x-codex-turn-state"] = turn_state
     await context.service.proxy_responses_websocket(
         websocket,
@@ -1717,7 +1905,7 @@ async def v1_responses_websocket(
         openai_cache_affinity=True,
         api_key=api_key,
         client_ip=resolve_request_client_host(websocket),
-        synthesized_turn_state=turn_state if client_turn_state is None else None,
+        synthesized_turn_state=turn_state if not turn_state_header_present else None,
         capability_header_values=capability_header_values,
     )
 
@@ -1730,6 +1918,7 @@ async def models(
 
 
 @v1_router.get("/models", response_model=None)
+@v1_router.get("/models/", response_model=None, include_in_schema=False)
 async def v1_models(
     request: Request,
     api_key: ApiKeyData | None = Security(validate_proxy_api_key),
@@ -1746,6 +1935,17 @@ async def v1_models(
     return await _build_models_response(api_key)
 
 
+@v1_router.get("/models/{model_id:path}", response_model=None)
+async def v1_model_retrieve(
+    request: Request,
+    model_id: str,
+    api_key: ApiKeyData | None = Security(validate_proxy_api_key),
+) -> Response:
+    # Always return the OpenAI-compatible single-model object regardless of
+    # `client_version`, matching OpenAI's GET /v1/models/{model} endpoint.
+    return await _build_model_response(request, model_id, api_key)
+
+
 @v1_router.get("/usage", response_model=V1UsageResponse)
 async def v1_usage(
     api_key: ApiKeyData = Security(validate_usage_api_key),
@@ -1754,7 +1954,11 @@ async def v1_usage(
     async with get_background_session() as session:
         service = ApiKeysService(ApiKeysRepository(session), usage_repository=UsageRepository(session))
         usage = await service.get_key_usage_summary_for_self(api_key.id)
-        aggregate_limits = await _build_aggregate_credit_limits(session) if "upstream_limits" in usage_sections else {}
+        aggregate_limits = (
+            await _build_aggregate_credit_limits(session, clock=REAL_CLOCK)
+            if "upstream_limits" in usage_sections
+            else {}
+        )
         hide_upstream_limits = await _hide_upstream_quota_for_api_key_clients(api_key)
         account_pool_usage = (
             await _build_account_pool_usage(
@@ -1962,6 +2166,7 @@ async def v1_redeem_reset_credit(
     request: Request,
     payload: V1ResetCreditRedeemRequest,
     api_key: ApiKeyData = Security(validate_usage_api_key),
+    context: ProxyContext = Depends(get_proxy_context),
 ) -> V1ResetCreditRedeemResponse | JSONResponse:
     capability_transport_denial = await _required_capability_http_transport_denial(request, api_key)
     if capability_transport_denial is not None:
@@ -2004,6 +2209,8 @@ async def v1_redeem_reset_credit(
             )
             if credit is None:
                 raise HTTPException(status_code=409, detail="Requested reset credit is unavailable")
+            redeem_started_at = clock_for(context.service).time()
+            baseline = await capture_reset_credit_baseline(BackgroundUsageRepository(), account_id)
             try:
                 result = await consume_reset_credit(
                     access_token,
@@ -2020,7 +2227,12 @@ async def v1_redeem_reset_credit(
             await get_rate_limit_reset_credits_store().invalidate(account_id)
             await bump_cache_invalidation_local(NAMESPACE_RESET_CREDITS)
             try:
-                await _refresh_usage_after_v1_reset_credit_redeem(account_id)
+                redemption = (
+                    ResetCreditRedemption(started_at=redeem_started_at, baseline_reset_at=baseline)
+                    if result.code == "reset" and result.windows_reset > 0
+                    else None
+                )
+                await _refresh_usage_after_v1_reset_credit_redeem(account_id, redemption)
             except Exception:
                 logger.warning(
                     "V1 reset credit consume succeeded but usage refresh failed account_id=%s",
@@ -2044,7 +2256,9 @@ async def _resolve_reset_credit_route(session: AsyncSession, account_id: str) ->
     )
 
 
-async def _refresh_usage_after_v1_reset_credit_redeem(account_id: str) -> None:
+async def _refresh_usage_after_v1_reset_credit_redeem(
+    account_id: str, redemption: ResetCreditRedemption | None
+) -> None:
     async with get_background_session() as session:
         account = await AccountsRepository(session).get_by_id(account_id)
         if account is None:
@@ -2058,7 +2272,7 @@ async def _refresh_usage_after_v1_reset_credit_redeem(account_id: str) -> None:
             AccountsRepository(session),
             AdditionalUsageRepository(session),
         )
-        refreshed = await usage_updater.force_refresh(account)
+        refreshed = await usage_updater.wake_and_refresh(account, reset_credit_redemption=redemption)
     if refreshed:
         get_account_selection_cache().invalidate()
         return
@@ -2206,13 +2420,12 @@ async def _build_account_pool_usage(
 
 
 def _to_v1_usage_limit_response(limit: ApiKeySelfLimitData) -> V1UsageLimitResponse:
-    current_value = max(0, min(limit.current_value, limit.max_value))
     return V1UsageLimitResponse(
         limit_type=limit.limit_type,
         limit_window=limit.limit_window,
         max_value=limit.max_value,
-        current_value=current_value,
-        remaining_value=max(0, limit.max_value - current_value),
+        current_value=limit.current_value,
+        remaining_value=limit.remaining_value,
         model_filter=limit.model_filter,
         reset_at=limit.reset_at.isoformat() + "Z",
         source=limit.source,
@@ -2490,35 +2703,38 @@ def _attach_codex_usage_reset_credits(
     return replace(payload, rate_limit_reset_credits=reset_credits)
 
 
-async def _build_aggregate_credit_limits(session: AsyncSession) -> dict[str, V1UsageLimitResponse]:
+async def _build_aggregate_credit_limits(session: AsyncSession, *, clock: Clock) -> dict[str, V1UsageLimitResponse]:
     usage_repository = UsageRepository(session)
     primary_latest = await usage_repository.latest_by_account(window="primary")
     secondary_latest = await usage_repository.latest_by_account(window="secondary")
     monthly_latest = await usage_repository.latest_by_account(window="monthly")
 
-    primary_rows = [usage_history_to_window_row(entry) for entry in primary_latest.values()]
-    secondary_rows = [usage_history_to_window_row(entry) for entry in secondary_latest.values()]
-    monthly_rows = [usage_history_to_window_row(entry) for entry in monthly_latest.values()]
-    primary_rows, secondary_rows = usage_core.normalize_weekly_only_rows(primary_rows, secondary_rows)
-
-    account_ids = (
-        {row.account_id for row in primary_rows}
-        | {row.account_id for row in secondary_rows}
-        | {row.account_id for row in monthly_rows}
-    )
+    account_ids = primary_latest.keys() | secondary_latest.keys() | monthly_latest.keys()
     if not account_ids:
         return {}
 
-    account_map = {account.id: account for account in await _load_accounts_by_id(session, account_ids)}
-    if not account_map:
-        return {}
+    accounts = await _load_accounts_by_id(session, account_ids)
+    account_map = {account.id: account for account in accounts}
+    primary_rows = []
+    secondary_rows = []
+    monthly_rows = []
+    for account in accounts:
+        primary = primary_latest.get(account.id)
+        secondary = secondary_latest.get(account.id)
+        monthly = monthly_latest.get(account.id)
+        if monthly is not None and usage_core.monthly_usage_is_current(account.plan_type, primary, secondary, monthly):
+            monthly_rows.append(usage_history_to_window_row(monthly))
+            primary = usage_core.current_usage_with_long_window(primary, monthly)
+            secondary = usage_core.current_usage_with_long_window(secondary, monthly)
+        if primary is not None:
+            primary_rows.append(usage_history_to_window_row(primary))
+        if secondary is not None:
+            secondary_rows.append(usage_history_to_window_row(secondary))
 
-    active_account_ids = set(account_map)
-    primary_rows = [row for row in primary_rows if row.account_id in active_account_ids]
-    secondary_rows = [row for row in secondary_rows if row.account_id in active_account_ids]
-    monthly_rows = [row for row in monthly_rows if row.account_id in active_account_ids]
+    primary_rows, secondary_rows = usage_core.normalize_weekly_only_rows(primary_rows, secondary_rows)
     limits: dict[str, V1UsageLimitResponse] = {}
 
+    now_epoch = int(clock.time())
     for window_key, rows, label in (
         ("primary", primary_rows, "5h"),
         ("secondary", secondary_rows, "7d"),
@@ -2526,7 +2742,8 @@ async def _build_aggregate_credit_limits(session: AsyncSession) -> dict[str, V1U
     ):
         if not rows:
             continue
-        summary = usage_core.summarize_usage_window(rows, account_map, window_key)
+        current_rows = usage_core.expire_elapsed_window_rows(rows, now_epoch=now_epoch)
+        summary = usage_core.summarize_usage_window(current_rows, account_map, window_key)
         max_value = max(0, int(round(summary.capacity_credits or 0.0)))
         if max_value <= 0:
             continue
@@ -2607,6 +2824,7 @@ async def backend_files_create(
         api_key,
         request_model=_FILES_CREATE_LIMIT_MODEL,
         request_service_tier=None,
+        request_is_metadata=True,
     )
     try:
         result = await context.service.create_file(
@@ -2654,6 +2872,7 @@ async def backend_files_finalize(
         api_key,
         request_model=_FILES_FINALIZE_LIMIT_MODEL,
         request_service_tier=None,
+        request_is_metadata=True,
     )
     try:
         result = await context.service.finalize_file(
@@ -2890,7 +3109,8 @@ async def v1_images_generations(
             stream=bool(payload.stream),
         )
         return capability_transport_denial
-    return await _proxy_images_generation_request(
+    return await _proxy_image_request(
+        started_at=time.perf_counter(),
         request=request,
         payload=payload,
         context=context,
@@ -3124,10 +3344,10 @@ async def v1_images_edits(
         )
         return _logged_error_json_response(request, 400, openai_validation_error(exc))
 
-    return await _proxy_images_edit_request(
+    return await _proxy_image_request(
         request=request,
         payload=form_payload,
-        images=images_payload,
+        uploads=images_payload,
         mask=mask_payload,
         context=context,
         api_key=api_key,
@@ -3194,23 +3414,8 @@ async def codex_images_edits(
     observability_model = raw_model if isinstance(raw_model, str) else None
     raw_stream = raw_payload.get("stream", False)
     observability_stream = raw_stream if isinstance(raw_stream, bool) else False
-    raw_form: dict[str, object] = {
-        "model": raw_model,
-        "prompt": raw_payload.get("prompt"),
-        "n": raw_payload.get("n", 1),
-        "size": raw_payload.get("size", "auto"),
-        "quality": raw_payload.get("quality", "auto"),
-        "background": raw_payload.get("background", "auto"),
-        "output_format": raw_payload.get("output_format", "png"),
-        "output_compression": raw_payload.get("output_compression", 100),
-        "moderation": raw_payload.get("moderation", "auto"),
-        "partial_images": raw_payload.get("partial_images"),
-        "stream": raw_payload.get("stream", False),
-        "input_fidelity": raw_payload.get("input_fidelity"),
-        "user": raw_payload.get("user"),
-    }
     try:
-        form_payload = V1ImagesEditsForm.model_validate(raw_form)
+        form_payload = V1ImagesEditsForm.model_validate(raw_payload)
     except ValidationError as exc:
         _record_images_edit_early_rejection(
             model=observability_model,
@@ -3235,7 +3440,7 @@ async def codex_images_edits(
             ),
         )
 
-    images: list[tuple[bytes, str | None]] = []
+    images: list[str] = []
     for index, raw_image in enumerate(raw_images):
         if not is_json_mapping(raw_image) or not isinstance(image_url := raw_image.get("image_url"), str):
             _record_images_edit_early_rejection(
@@ -3252,7 +3457,8 @@ async def codex_images_edits(
                 ),
             )
         try:
-            images.append(images_service_module.decode_data_url(image_url))
+            images_service_module.decode_data_url(image_url)
+            images.append(image_url.strip())
         except ValueError as exc:
             _record_images_edit_early_rejection(
                 model=form_payload.model,
@@ -3265,11 +3471,10 @@ async def codex_images_edits(
                 images_service_module.make_invalid_request_error(str(exc), param="images"),
             )
 
-    return await _proxy_images_edit_request(
+    return await _proxy_image_request(
         request=request,
         payload=form_payload,
         images=images,
-        mask=None,
         context=context,
         api_key=api_key,
         started_at=started_at,
@@ -3355,345 +3560,197 @@ async def _prime_upstream_stream(
     return _replay(), None
 
 
-async def _proxy_images_generation_request(
-    *,
-    request: Request,
-    payload: V1ImagesGenerationsRequest,
-    context: ProxyContext,
+async def _resolve_image_host_model_for_api_key(
     api_key: ApiKeyData | None,
-) -> Response:
-    started_at = time.perf_counter()
-    route: Literal["generations"] = "generations"
-    stream_requested = bool(payload.stream)
-    # Apply the API key's enforced model BEFORE running the cross-field
-    # validation matrix. Otherwise a request that passes validation
-    # under the client-supplied ``model`` (e.g. gpt-image-2 with a 16-
-    # multiple custom size) could silently be swapped to a different
-    # ``gpt-image-*`` variant whose validation matrix it does not
-    # satisfy, leading to a non-canonical upstream failure instead of
-    # a deterministic 400 at the API boundary.
-    requested_model = payload.model  # may be None; resolved below.
-    effective_model = _effective_model_for_api_key(
-        api_key,
-        requested_model or DEFAULT_PUBLIC_IMAGE_MODEL,
+    *,
+    load_balancer: LoadBalancer | None = None,
+    ignore_standard_quota: bool = False,
+    bypass_quota_exceeded: bool = False,
+    bypass_quota_exceeded_account_ids: Collection[str] | None = None,
+) -> str:
+    if api_key is None or not api_key.account_assignment_scope_enabled:
+        return resolve_image_host_model()
+    assigned_ids = list(dict.fromkeys(account_id for account_id in api_key.assigned_account_ids if account_id))
+    if not assigned_ids:
+        return resolve_image_host_model(scoped_account_plans={})
+    traffic_class: TrafficClass = (
+        TRAFFIC_CLASS_OPPORTUNISTIC
+        if api_key.traffic_class == TRAFFIC_CLASS_OPPORTUNISTIC
+        else TRAFFIC_CLASS_FOREGROUND
     )
-    if not images_service_module.is_supported_image_model(effective_model):
-        record_images_route_observability(
-            route=route,
-            model=effective_model,
-            stream=stream_requested,
-            status=400,
-            outcome="invalid_request",
-            started_at=started_at,
+    if load_balancer is not None:
+        return await resolve_image_host_model_async(
+            is_eligible=lambda slug: has_selectable_account_for_image_host(
+                load_balancer,
+                model=slug,
+                account_ids=assigned_ids,
+                traffic_class=traffic_class,
+                ignore_standard_quota=ignore_standard_quota,
+                bypass_quota_exceeded=bypass_quota_exceeded,
+                bypass_quota_exceeded_account_ids=bypass_quota_exceeded_account_ids,
+            )
         )
-        return _logged_error_json_response(
-            request,
-            400,
-            images_service_module.make_invalid_request_error(
-                f"Effective model '{effective_model}' is not a 'gpt-image-*' model. "
-                f"This API key is pinned to '{effective_model}' which cannot be used on "
-                f"/v1/images/* routes; use a key that allows gpt-image models.",
-                param="model",
+    async with get_background_session() as session:
+        accounts = await ApiKeysRepository(session).list_accounts_by_ids(assigned_ids)
+        detach_session_objects(session)
+    encryptor = TokenEncryptor()
+    scoped_account_states = [
+        AccountState(
+            account_id=account.id,
+            status=account.status,
+            reset_at=float(account.reset_at) if account.reset_at is not None else None,
+            blocked_at=float(account.blocked_at) if account.blocked_at is not None else None,
+            deactivation_reason=account.deactivation_reason,
+            plan_type=account.plan_type,
+            access_token_expires_at=(
+                account_access_token_expires_at(account, encryptor)
+                if account.status == AccountStatus.REAUTH_REQUIRED
+                else None
             ),
         )
-    if effective_model != requested_model:
-        # Rebind ``payload.model`` so the validation matrix below, the
-        # downstream translation, request logging, and tool config all
-        # see the enforced (or default-resolved) value.
-        payload = payload.model_copy(update={"model": effective_model})
-
-    try:
-        payload = images_service_module.validate_generations_payload(payload)
-    except ClientPayloadError as exc:
-        record_images_route_observability(
-            route=route,
-            model=effective_model,
-            stream=stream_requested,
-            status=400,
-            outcome="invalid_request",
-            started_at=started_at,
-        )
-        return _logged_error_json_response(request, 400, openai_client_payload_error(exc))
-
-    public_model = payload.model
-    assert public_model is not None
-    host_model = resolve_default_host_model()
-
-    try:
-        validate_model_access(api_key, effective_model)
-    except ProxyModelNotAllowed:
-        record_images_route_observability(
-            route=route,
-            model=public_model,
-            stream=stream_requested,
-            status=403,
-            outcome="model_not_allowed",
-            started_at=started_at,
-        )
-        raise
-
-    rate_limit_headers = await _rate_limit_headers_for_request(context, api_key)
-    try:
-        reservation = await _enforce_request_limits(
-            api_key,
-            request_model=effective_model,
-            request_service_tier=None,
-        )
-    except ProxyRateLimitError:
-        record_images_route_observability(
-            route=route,
-            model=public_model,
-            stream=stream_requested,
-            status=429,
-            outcome="rate_limited",
-            started_at=started_at,
-        )
-        raise
-
-    try:
-        responses_payload = images_service_module.images_generation_to_responses_request(payload, host_model=host_model)
-    except ValidationError as exc:
-        await _release_reservation(reservation)
-        record_images_route_observability(
-            route=route,
-            model=public_model,
-            stream=stream_requested,
-            status=400,
-            outcome="invalid_request",
-            started_at=started_at,
-        )
-        return _logged_error_json_response(
-            request,
-            400,
-            openai_validation_error(exc),
-            headers=rate_limit_headers,
-        )
-
-    # We always need an upstream stream because tool_usage.image_gen only
-    # appears on response.completed. For non-streaming clients we drain the
-    # stream and translate to a JSON envelope.
-    # Pass ``api_key_reservation=None`` so the standard stream settlement
-    # in ``_settle_stream_api_key_usage`` does NOT release/finalize the
-    # reservation from ``response.usage`` (which is typically empty for
-    # the image_generation tool path). The image route owns the
-    # reservation lifecycle and finalizes it from the captured
-    # ``tool_usage.image_gen`` tokens via ``_finalize_image_reservation``,
-    # which avoids the double-billing scenario where standard settlement
-    # would charge ``response.usage`` and we would also charge the image
-    # tokens.
-    upstream = context.service.stream_responses(
-        responses_payload,
-        request.headers,
-        codex_session_affinity=False,
-        propagate_http_errors=True,
-        openai_cache_affinity=True,
-        api_key=api_key,
-        api_key_reservation=None,
-        client_ip=resolve_request_client_host(request),
+        for account in accounts
+    ]
+    return resolve_image_host_model(
+        scoped_account_states=scoped_account_states,
+        traffic_class=traffic_class,
+        ignore_standard_quota=ignore_standard_quota,
+        bypass_quota_exceeded=bypass_quota_exceeded,
+        bypass_quota_exceeded_account_ids=bypass_quota_exceeded_account_ids,
     )
 
-    # ``images_service`` populates ``response_id`` once the upstream stream
-    # surfaces the Responses id, so we can rewrite the request log's model
-    # column from the internal host model to the public ``gpt-image-*``
-    # value the client actually requested.
-    captured: dict[str, object] = {}
 
-    # Prime the upstream stream so that errors raised before the first
-    # chunk (e.g. exhausted retries propagating a ProxyResponseError) are
-    # surfaced as structured OpenAI error envelopes instead of broken /
-    # truncated SSE streams. ``_prime_upstream_stream`` returns either
-    # ``(primed_iterator, None)`` on success or ``(None, error_response)``
-    # when the upstream raised before yielding anything.
-    primed_upstream, prime_error = await _prime_upstream_stream(
-        request,
-        upstream,
-        rate_limit_headers,
-        on_error=lambda: _release_reservation(reservation),
-    )
-    if prime_error is not None:
-        record_images_route_observability(
-            route=route,
-            model=public_model,
-            stream=stream_requested,
-            status=prime_error.status_code,
-            outcome="upstream_error",
-            started_at=started_at,
-        )
-        return prime_error
-    assert primed_upstream is not None
+async def _native_image_request(
+    request: Request,
+    context: ProxyContext,
+    api_key: ApiKeyData | None,
+    route: ImageRoute,
+    payload: V1ImagesGenerationsRequest | V1ImagesEditsForm,
+    image_urls: list[str],
+    reservation: ApiKeyUsageReservationData | None,
+    rate_limit_headers: Mapping[str, str],
+    started_at: float,
+) -> Response:
+    model = payload.model
+    assert model is not None
+    usage = V1ImageUsage()
+    response_headers = dict(rate_limit_headers)
 
-    if payload.stream:
-        translated = images_service_module.translate_responses_stream_to_images_stream(
-            primed_upstream, captured=captured
-        )
+    async def validate_result(_account_id: str, response: CodexControlResponse) -> bool:
+        nonlocal reservation
+        error = None
+        if request_id := imagegen_request_id(response.headers):
+            response_headers[IMAGEGEN_REQUEST_ID_HEADER] = request_id
+        try:
+            raw = json.loads(response.body)
+            # Capture usage before validating the image: even malformed output can cost tokens.
+            if response.status_code == 200 and isinstance(raw, dict) and raw.get("usage") is not None:
+                reported = V1ImageUsage.model_validate(raw.pop("usage"))
+                usage.input_tokens = reported.input_tokens
+                usage.output_tokens = reported.output_tokens
+                usage.input_tokens_details = reported.input_tokens_details
+            result = V1ImageResponse.model_validate(raw)
+        except (ValueError, RecursionError):
+            error = "Invalid native Images response"
+        else:
+            if response.status_code != 200 or len(result.data) != 1 or not result.data[0].b64_json:
+                error = "Expected one native image"
 
-        async def _stream_with_log_rewrite() -> AsyncIterator[bytes]:
-            try:
-                async for chunk in translated:
-                    yield chunk.encode("utf-8") if isinstance(chunk, str) else chunk
-            except ProxyResponseError:
-                captured["image_stream_outcome"] = "upstream_error"
-                raise
-            finally:
-                # Run the request-log model rewrite even when the stream
-                # is cancelled mid-flight (e.g. client disconnect). Without
-                # this, an interrupted SSE response would leave the
-                # request_logs row pinned to the internal host model.
-                response_id = captured.get("response_id")
-                if response_id and isinstance(response_id, str):
-                    await context.service.rewrite_request_log_model(response_id, public_model)
-                # Finalize the reservation from the captured
-                # ``tool_usage.image_gen`` tokens (or release if
-                # upstream never produced a usable image). This is the
-                # single point where the image API charges API-key
-                # limits; standard stream settlement is bypassed via
-                # ``api_key_reservation=None`` above.
-                _input = captured.get("image_input_tokens")
-                _output = captured.get("image_output_tokens")
-                _cached = captured.get("image_cached_input_tokens")
-                await _finalize_image_reservation(
-                    context.service,
-                    api_key,
-                    reservation,
-                    model=public_model,
-                    input_tokens=_input if isinstance(_input, int) else None,
-                    output_tokens=_output if isinstance(_output, int) else None,
-                    cached_input_tokens=_cached if isinstance(_cached, int) else None,
-                )
-                stream_outcome = captured.get("image_stream_outcome")
-                if not isinstance(stream_outcome, str):
-                    stream_outcome = "stream_closed"
-                record_images_route_observability(
-                    route=route,
-                    model=public_model,
-                    stream=True,
-                    status=200,
-                    outcome=stream_outcome,
-                    started_at=started_at,
-                )
-
-        return StreamingResponse(
-            _stream_with_log_rewrite(),
-            media_type="text/event-stream",
-            headers={"Cache-Control": "no-cache", **rate_limit_headers},
-        )
+        if reservation is not None and (usage.input_tokens is not None or usage.output_tokens is not None):
+            # Commit rejected results before the control service updates account health.
+            settlement = _finalize_image_reservation(
+                context.service,
+                api_key,
+                reservation,
+                model=model,
+                input_tokens=usage.input_tokens,
+                output_tokens=usage.output_tokens,
+                cached_input_tokens=usage.cached_tokens,
+                wait_for_settlement=error is not None,
+            )
+            _, cancelled = await _shared_await_result_deferring_cancellation(
+                settlement, scheduler=scheduler_for(context.service)
+            )
+            reservation = None  # The tracked settlement now owns any fallback release.
+            if cancelled is not None:
+                raise cancelled
+        if error is not None:
+            raise ProxyResponseError(502, openai_error("invalid_response", error))
+        return True
 
     try:
-        response_payload, error_envelope = await images_service_module.collect_responses_stream_for_images(
-            primed_upstream,
-            captured=captured,
+        body = payload.model_dump(mode="json", exclude={"user"}, exclude_unset=True, exclude_none=True)
+        if image_urls:
+            body["images"] = [{"image_url": url} for url in image_urls]
+        headers = {
+            k: v
+            for k, v in request.headers.items()
+            if k in {"originator", "user-agent", "x-codex-turn-id", "x-codex-turn-metadata", "session_id"}
+        }
+        headers.update({"content-type": "application/json", "accept": "application/json"})
+
+        response = await context.service.codex_control_request(
+            f"images/{route}",
+            method="POST",
+            payload=json.dumps(body).encode(),
+            query_params=(),
+            headers=headers,
+            api_key=api_key,
+            success_gate=validate_result,
+            image_model=model,
+            image_usage=usage,
         )
     except ProxyResponseError as exc:
-        await _release_reservation(reservation)
         record_images_route_observability(
             route=route,
-            model=public_model,
+            model=model,
             stream=False,
             status=exc.status_code,
             outcome="upstream_error",
             started_at=started_at,
         )
-        return _logged_error_json_response(
-            request,
-            exc.status_code,
-            exc.payload,
-            headers=rate_limit_headers,
-        )
-
-    response_id = captured.get("response_id")
-    if response_id and isinstance(response_id, str):
-        await context.service.rewrite_request_log_model(response_id, public_model)
-    _input = captured.get("image_input_tokens")
-    _output = captured.get("image_output_tokens")
-    _cached = captured.get("image_cached_input_tokens")
-    await _finalize_image_reservation(
-        context.service,
-        api_key,
-        reservation,
-        model=public_model,
-        input_tokens=_input if isinstance(_input, int) else None,
-        output_tokens=_output if isinstance(_output, int) else None,
-        cached_input_tokens=_cached if isinstance(_cached, int) else None,
-    )
-
-    if error_envelope is not None:
-        error_status = _status_for_image_error_envelope(error_envelope)
-        record_images_route_observability(
-            route=route,
-            model=public_model,
-            stream=False,
-            status=error_status,
-            outcome="image_error",
-            started_at=started_at,
-        )
-        return _logged_error_json_response(
-            request,
-            error_status,
-            error_envelope,
-            headers=rate_limit_headers,
-        )
-    assert response_payload is not None
-    images_result = images_service_module.images_response_from_responses(response_payload)
-    if not isinstance(images_result, V1ImageResponse):
-        image_status = _status_for_image_error_envelope(images_result)
-        record_images_route_observability(
-            route=route,
-            model=public_model,
-            stream=False,
-            status=image_status,
-            outcome="image_error",
-            started_at=started_at,
-        )
-        return _logged_error_json_response(
-            request,
-            image_status,
-            images_result,
-            headers=rate_limit_headers,
-        )
+        if exc.imagegen_request_id:
+            response_headers[IMAGEGEN_REQUEST_ID_HEADER] = exc.imagegen_request_id
+        return _logged_error_json_response(request, exc.status_code, exc.payload, headers=response_headers)
+    finally:
+        if reservation is not None:
+            await _release_reservation_deferring_cancellation(reservation)
     record_images_route_observability(
-        route=route,
-        model=public_model,
-        stream=False,
-        status=200,
-        outcome="success",
-        started_at=started_at,
+        route=route, model=model, stream=False, status=200, outcome="success", started_at=started_at
     )
-    return JSONResponse(
-        content=images_result.model_dump(mode="json", exclude_none=True),
-        headers=rate_limit_headers,
-    )
+    return Response(content=response.body, media_type="application/json", headers=response_headers)
 
 
-async def _proxy_images_edit_request(
+async def _proxy_image_request(
     *,
     request: Request,
-    payload: V1ImagesEditsForm,
-    images: list[tuple[bytes, str | None]],
-    mask: tuple[bytes, str | None] | None,
+    payload: V1ImagesGenerationsRequest | V1ImagesEditsForm,
     context: ProxyContext,
     api_key: ApiKeyData | None,
     started_at: float,
+    images: list[str] | None = None,
+    uploads: list[tuple[bytes, str | None]] | None = None,
+    mask: tuple[bytes, str | None] | None = None,
 ) -> Response:
-    route: Literal["edits"] = "edits"
-    stream_requested = bool(payload.stream)
-    # Apply the API key's enforced model BEFORE validating the
-    # cross-field matrix, so the matrix is checked against the model we
-    # will actually send upstream. See the matching comment in
-    # ``_proxy_images_generation_request``.
+    route: ImageRoute = "edits" if isinstance(payload, V1ImagesEditsForm) else "generations"
+
+    def record(status: int, outcome: str) -> None:
+        record_images_route_observability(
+            route=route,
+            model=effective_model,
+            stream=payload.stream,
+            status=status,
+            outcome=outcome,
+            started_at=started_at,
+        )
+
+    # Enforce the key's model before validating model-specific parameters.
     requested_model = payload.model
     effective_model = _effective_model_for_api_key(
         api_key,
         requested_model or DEFAULT_PUBLIC_IMAGE_MODEL,
     )
     if not images_service_module.is_supported_image_model(effective_model):
-        record_images_route_observability(
-            route=route,
-            model=effective_model,
-            stream=stream_requested,
-            status=400,
-            outcome="invalid_request",
-            started_at=started_at,
-        )
+        record(400, "invalid_request")
         return _logged_error_json_response(
             request,
             400,
@@ -3708,34 +3765,27 @@ async def _proxy_images_edit_request(
         payload = payload.model_copy(update={"model": effective_model})
 
     try:
-        payload = images_service_module.validate_edits_payload(payload)
+        images_service_module.validate_image_payload(payload)
     except ClientPayloadError as exc:
-        record_images_route_observability(
-            route=route,
-            model=effective_model,
-            stream=stream_requested,
-            status=400,
-            outcome="invalid_request",
-            started_at=started_at,
-        )
+        record(400, "invalid_request")
         return _logged_error_json_response(request, 400, openai_client_payload_error(exc))
-
-    public_model = payload.model
-    assert public_model is not None
-    host_model = resolve_default_host_model()
 
     try:
         validate_model_access(api_key, effective_model)
     except ProxyModelNotAllowed:
-        record_images_route_observability(
-            route=route,
-            model=public_model,
-            stream=stream_requested,
-            status=403,
-            outcome="model_not_allowed",
-            started_at=started_at,
-        )
+        record(403, "model_not_allowed")
         raise
+
+    native = (
+        request.url.path.endswith(f"{router.prefix}/images/{route}")
+        and effective_model == "gpt-image-2"
+        and not payload.stream
+    )
+    host_model = None
+    if not native:
+        host_model = await _resolve_image_host_model_for_api_key(
+            api_key, load_balancer=getattr(context.service, "_load_balancer", None)
+        )
 
     rate_limit_headers = await _rate_limit_headers_for_request(context, api_key)
     try:
@@ -3745,50 +3795,37 @@ async def _proxy_images_edit_request(
             request_service_tier=None,
         )
     except ProxyRateLimitError:
-        record_images_route_observability(
-            route=route,
-            model=public_model,
-            stream=stream_requested,
-            status=429,
-            outcome="rate_limited",
-            started_at=started_at,
-        )
+        record(429, "rate_limited")
         raise
 
-    try:
-        responses_payload = images_service_module.images_edit_to_responses_request(
-            payload,
-            host_model=host_model,
-            images=images,
-            mask=mask,
-        )
-    except (ValidationError, ValueError) as exc:
-        await _release_reservation(reservation)
-        record_images_route_observability(
-            route=route,
-            model=public_model,
-            stream=stream_requested,
-            status=400,
-            outcome="invalid_request",
-            started_at=started_at,
-        )
-        if isinstance(exc, ValidationError):
-            return _logged_error_json_response(
-                request,
-                400,
-                openai_validation_error(exc),
-                headers=rate_limit_headers,
-            )
-        return _logged_error_json_response(
-            request,
-            400,
-            images_service_module.make_invalid_request_error(str(exc)),
-            headers=rate_limit_headers,
+    if host_model is None:
+        return await _native_image_request(
+            request, context, api_key, route, payload, images or [], reservation, rate_limit_headers, started_at
         )
 
-    # See ``_proxy_images_generation_request`` for why we pass
-    # ``api_key_reservation=None`` and finalize via
-    # ``_finalize_image_reservation`` instead.
+    try:
+        if isinstance(payload, V1ImagesEditsForm):
+            responses_payload = images_service_module.images_edit_to_responses_request(
+                payload,
+                host_model=host_model,
+                images=images or [images_service_module.image_data_url(*part) for part in uploads or ()],
+                mask=images_service_module.image_data_url(*mask) if mask else None,
+            )
+        else:
+            responses_payload = images_service_module.images_generation_to_responses_request(
+                payload, host_model=host_model
+            )
+    except (ValidationError, ValueError) as exc:
+        await _release_reservation(reservation)
+        record(400, "invalid_request")
+        error = (
+            openai_validation_error(exc)
+            if isinstance(exc, ValidationError)
+            else images_service_module.make_invalid_request_error(str(exc))
+        )
+        return _logged_error_json_response(request, 400, error, headers=rate_limit_headers)
+
+    # Only the image route settles the reservation, using tool_usage.image_gen.
     upstream = context.service.stream_responses(
         responses_payload,
         request.headers,
@@ -3809,20 +3846,30 @@ async def _proxy_images_edit_request(
         on_error=lambda: _release_reservation(reservation),
     )
     if prime_error is not None:
-        record_images_route_observability(
-            route=route,
-            model=public_model,
-            stream=stream_requested,
-            status=prime_error.status_code,
-            outcome="upstream_error",
-            started_at=started_at,
-        )
+        record(prime_error.status_code, "upstream_error")
         return prime_error
     assert primed_upstream is not None
 
+    async def settle() -> None:
+        response_id = captured.get("response_id")
+        if response_id and isinstance(response_id, str):
+            await context.service.rewrite_request_log_model(response_id, effective_model)
+        _input = captured.get("image_input_tokens")
+        _output = captured.get("image_output_tokens")
+        _cached = captured.get("image_cached_input_tokens")
+        await _finalize_image_reservation(
+            context.service,
+            api_key,
+            reservation,
+            model=effective_model,
+            input_tokens=_input if isinstance(_input, int) else None,
+            output_tokens=_output if isinstance(_output, int) else None,
+            cached_input_tokens=_cached if isinstance(_cached, int) else None,
+        )
+
     if payload.stream:
         translated = images_service_module.translate_responses_stream_to_images_stream(
-            primed_upstream, captured=captured, is_edit=True
+            primed_upstream, captured=captured, is_edit=route == "edits"
         )
 
         async def _stream_with_log_rewrite() -> AsyncIterator[bytes]:
@@ -3833,42 +3880,11 @@ async def _proxy_images_edit_request(
                 captured["image_stream_outcome"] = "upstream_error"
                 raise
             finally:
-                # Run the request-log model rewrite even when the stream
-                # is cancelled mid-flight (e.g. client disconnect). Without
-                # this, an interrupted SSE response would leave the
-                # request_logs row pinned to the internal host model.
-                response_id = captured.get("response_id")
-                if response_id and isinstance(response_id, str):
-                    await context.service.rewrite_request_log_model(response_id, public_model)
-                # Finalize the reservation from the captured
-                # ``tool_usage.image_gen`` tokens (or release if
-                # upstream never produced a usable image). This is the
-                # single point where the image API charges API-key
-                # limits; standard stream settlement is bypassed via
-                # ``api_key_reservation=None`` above.
-                _input = captured.get("image_input_tokens")
-                _output = captured.get("image_output_tokens")
-                _cached = captured.get("image_cached_input_tokens")
-                await _finalize_image_reservation(
-                    context.service,
-                    api_key,
-                    reservation,
-                    model=public_model,
-                    input_tokens=_input if isinstance(_input, int) else None,
-                    output_tokens=_output if isinstance(_output, int) else None,
-                    cached_input_tokens=_cached if isinstance(_cached, int) else None,
-                )
+                await settle()
                 stream_outcome = captured.get("image_stream_outcome")
                 if not isinstance(stream_outcome, str):
                     stream_outcome = "stream_closed"
-                record_images_route_observability(
-                    route=route,
-                    model=public_model,
-                    stream=True,
-                    status=200,
-                    outcome=stream_outcome,
-                    started_at=started_at,
-                )
+                record(200, stream_outcome)
 
         return StreamingResponse(
             _stream_with_log_rewrite(),
@@ -3883,14 +3899,7 @@ async def _proxy_images_edit_request(
         )
     except ProxyResponseError as exc:
         await _release_reservation(reservation)
-        record_images_route_observability(
-            route=route,
-            model=public_model,
-            stream=False,
-            status=exc.status_code,
-            outcome="upstream_error",
-            started_at=started_at,
-        )
+        record(exc.status_code, "upstream_error")
         return _logged_error_json_response(
             request,
             exc.status_code,
@@ -3898,66 +3907,20 @@ async def _proxy_images_edit_request(
             headers=rate_limit_headers,
         )
 
-    response_id = captured.get("response_id")
-    if response_id and isinstance(response_id, str):
-        await context.service.rewrite_request_log_model(response_id, public_model)
-    _input = captured.get("image_input_tokens")
-    _output = captured.get("image_output_tokens")
-    _cached = captured.get("image_cached_input_tokens")
-    await _finalize_image_reservation(
-        context.service,
-        api_key,
-        reservation,
-        model=public_model,
-        input_tokens=_input if isinstance(_input, int) else None,
-        output_tokens=_output if isinstance(_output, int) else None,
-        cached_input_tokens=_cached if isinstance(_cached, int) else None,
-    )
+    await settle()
 
-    if error_envelope is not None:
-        error_status = _status_for_image_error_envelope(error_envelope)
-        record_images_route_observability(
-            route=route,
-            model=public_model,
-            stream=False,
-            status=error_status,
-            outcome="image_error",
-            started_at=started_at,
-        )
-        return _logged_error_json_response(
-            request,
-            error_status,
-            error_envelope,
-            headers=rate_limit_headers,
-        )
-    assert response_payload is not None
-    images_result = images_service_module.images_response_from_responses(response_payload)
-    if not isinstance(images_result, V1ImageResponse):
-        image_status = _status_for_image_error_envelope(images_result)
-        record_images_route_observability(
-            route=route,
-            model=public_model,
-            stream=False,
-            status=image_status,
-            outcome="image_error",
-            started_at=started_at,
-        )
-        return _logged_error_json_response(
-            request,
-            image_status,
-            images_result,
-            headers=rate_limit_headers,
-        )
-    record_images_route_observability(
-        route=route,
-        model=public_model,
-        stream=False,
-        status=200,
-        outcome="success",
-        started_at=started_at,
-    )
+    if error_envelope is None:
+        assert response_payload is not None
+        result = images_service_module.images_response_from_responses(response_payload)
+    else:
+        result = error_envelope
+    if not isinstance(result, V1ImageResponse):
+        status = _status_for_image_error_envelope(result)
+        record(status, "image_error")
+        return _logged_error_json_response(request, status, result, headers=rate_limit_headers)
+    record(200, "success")
     return JSONResponse(
-        content=images_result.model_dump(mode="json", exclude_none=True),
+        content=result.model_dump(mode="json", exclude_none=True),
         headers=rate_limit_headers,
     )
 
@@ -3969,7 +3932,10 @@ async def _build_codex_models_response(api_key: ApiKeyData | None) -> Response:
         request_service_tier=None,
     )
     try:
-        return await _build_codex_models_response_body(api_key)
+        response = await _build_codex_models_response_body(api_key)
+        response.headers["Cache-Control"] = "private, no-cache"
+        response.headers["Vary"] = "Authorization"
+        return response
     finally:
         if reservation is not None:
             await _release_reservation_deferring_cancellation(reservation)
@@ -3982,6 +3948,7 @@ async def _build_codex_models_response_body(
     allowed_models = _allowed_models_for_api_key(api_key)
     exact_source_allowed_models = _exact_source_allowed_models_for_api_key(api_key)
     visibility_allowed_models = _codex_model_visibility_allowed_models(api_key)
+    auto_enable_astra_notes = api_key is not None and api_key.auto_enable_astra_notes
     context_window_overrides = await _effective_context_window_overrides()
 
     registry = get_model_registry()
@@ -4034,10 +4001,14 @@ async def _build_codex_models_response_body(
         if visibility_allowed_models is None:
             if allowed_models is not None and slug not in allowed_models:
                 continue
-            entry = _to_codex_model_entry(model, context_window_overrides=context_window_overrides)
+            entry = _to_codex_model_entry(
+                model,
+                context_window_overrides=context_window_overrides,
+                auto_enable_astra_notes=auto_enable_astra_notes,
+            )
             entries.append(entry)
             seen_slugs.add(slug)
-            if model.supported_in_api and entry.visibility == "list":
+            if is_public_model(model, allowed_models) and entry.visibility == "list":
                 data.append(
                     _to_model_list_item(
                         slug,
@@ -4051,10 +4022,11 @@ async def _build_codex_models_response_body(
             model,
             context_window_overrides=context_window_overrides,
             visibility="list" if slug in visibility_allowed_models else "hide",
+            auto_enable_astra_notes=auto_enable_astra_notes,
         )
         entries.append(entry)
         seen_slugs.add(slug)
-        if model.supported_in_api and entry.visibility == "list":
+        if is_public_model(model, allowed_models) and entry.visibility == "list":
             data.append(
                 _to_model_list_item(
                     slug,
@@ -4125,13 +4097,28 @@ async def _build_models_response(api_key: ApiKeyData | None) -> Response:
             await _release_reservation_deferring_cancellation(reservation)
 
 
-async def _build_models_response_body(
+async def _build_model_response(
+    request: Request,
+    model_id: str,
     api_key: ApiKeyData | None,
 ) -> Response:
+    reservation = await _enforce_request_limits(
+        api_key,
+        request_model=None,
+        request_service_tier=None,
+    )
+    try:
+        return await _build_model_response_body(request, model_id, api_key)
+    finally:
+        if reservation is not None:
+            await _release_reservation_deferring_cancellation(reservation)
 
+
+async def _build_v1_model_items(
+    api_key: ApiKeyData | None,
+) -> list[ModelListItem]:
     allowed_models = _allowed_models_for_api_key(api_key)
     exact_source_allowed_models = _exact_source_allowed_models_for_api_key(api_key)
-    created = int(time.time())
     context_window_overrides = await _effective_context_window_overrides()
 
     registry = get_model_registry()
@@ -4139,7 +4126,7 @@ async def _build_models_response_body(
     source_models = await _list_enabled_source_catalog_models(api_key)
 
     if not models and not source_models:
-        return JSONResponse(content=_dump_v1_models_response(ModelListResponse(data=[])))
+        return []
 
     items: list[ModelListItem] = []
     seen_slugs: set[str] = set()
@@ -4147,7 +4134,12 @@ async def _build_models_response_body(
         if not is_public_model(model, allowed_models):
             continue
         items.append(
-            _to_model_list_item(slug, model, created=created, context_window_overrides=context_window_overrides)
+            _to_model_list_item(
+                slug,
+                model,
+                created=_model_list_created_at(model),
+                context_window_overrides=context_window_overrides,
+            )
         )
         seen_slugs.add(slug)
     for model in source_models:
@@ -4159,10 +4151,42 @@ async def _build_models_response_body(
         elif not is_public_model(model, allowed_models):
             continue
         items.append(
-            _to_model_list_item(model.slug, model, created=created, context_window_overrides=context_window_overrides)
+            _to_model_list_item(
+                model.slug,
+                model,
+                created=_model_list_created_at(model),
+                context_window_overrides=context_window_overrides,
+            )
         )
         seen_slugs.add(model.slug)
+    return items
+
+
+async def _build_models_response_body(
+    api_key: ApiKeyData | None,
+) -> Response:
+    items = await _build_v1_model_items(api_key)
     return JSONResponse(content=_dump_v1_models_response(ModelListResponse(data=items)))
+
+
+async def _build_model_response_body(
+    request: Request,
+    model_id: str,
+    api_key: ApiKeyData | None,
+) -> Response:
+    items = await _build_v1_model_items(api_key)
+    item = next((candidate for candidate in items if candidate.id == model_id), None)
+    if item is None:
+        return _logged_error_json_response(
+            request,
+            status_code=404,
+            content=openai_error(
+                "model_not_found",
+                f"The model '{model_id}' does not exist",
+                error_type="invalid_request_error",
+            ),
+        )
+    return JSONResponse(content=_dump_v1_model_item(item))
 
 
 async def _list_enabled_source_catalog_models(
@@ -4184,15 +4208,24 @@ async def _list_enabled_source_catalog_models(
     return source_models_to_upstream_models(sources)
 
 
-def _dump_v1_models_response(response: ModelListResponse) -> dict[str, JsonValue]:
-    payload = response.model_dump(mode="json")
-    for item in payload["data"]:
-        metadata = item.get("metadata")
-        if not isinstance(metadata, dict):
-            continue
+def _strip_null_model_metadata_fields(payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
+    metadata = payload.get("metadata")
+    if isinstance(metadata, dict):
         for key in ("additional_speed_tiers", "service_tiers", "default_service_tier"):
             if metadata.get(key) is None:
                 metadata.pop(key, None)
+    return payload
+
+
+def _dump_v1_model_item(item: ModelListItem) -> dict[str, JsonValue]:
+    return _strip_null_model_metadata_fields(item.model_dump(mode="json"))
+
+
+def _dump_v1_models_response(response: ModelListResponse) -> dict[str, JsonValue]:
+    payload = response.model_dump(mode="json")
+    for item in payload["data"]:
+        if isinstance(item, dict):
+            _strip_null_model_metadata_fields(item)
     return payload
 
 
@@ -4251,9 +4284,9 @@ def _to_model_list_item(
 def _model_list_created_at(model: UpstreamModel) -> int:
     for key in ("created", "created_at", "createdAt"):
         raw_value = model.raw.get(key)
-        if isinstance(raw_value, int):
+        if isinstance(raw_value, int) and not isinstance(raw_value, bool):
             return raw_value
-        if isinstance(raw_value, float):
+        if isinstance(raw_value, float) and math.isfinite(raw_value):
             return int(raw_value)
     return 0
 
@@ -4265,12 +4298,12 @@ def _codex_model_visibility_allowed_models(api_key: ApiKeyData | None) -> set[st
 
 
 def _is_codex_backend_catalog_model(model: UpstreamModel) -> bool:
-    if model.supported_in_api:
-        return True
-    return model.raw.get("shell_type") == "shell_command"
+    return model.supported_in_api or is_codex_shell_command_model(model)
 
 
-_CODEX_WIRE_REASONING_EFFORTS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"})
+_CODEX_WIRE_REASONING_EFFORTS = frozenset(
+    {"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"}
+)
 
 
 def _codex_model_truncation_policy(model: UpstreamModel) -> CodexTruncationPolicy:
@@ -4306,7 +4339,11 @@ def _codex_wire_default_reasoning_level(model: UpstreamModel) -> str | None:
 
 
 def _to_codex_model_entry(
-    model: UpstreamModel, *, context_window_overrides: Mapping[str, int], visibility: str | None = None
+    model: UpstreamModel,
+    *,
+    context_window_overrides: Mapping[str, int],
+    visibility: str | None = None,
+    auto_enable_astra_notes: bool = False,
 ) -> CodexModelEntry:
     raw = model.raw
     reasoning_levels = _codex_wire_reasoning_levels(model)
@@ -4343,7 +4380,7 @@ def _to_codex_model_entry(
     if effective_cw != model.context_window and "max_context_window" in extra:
         extra["max_context_window"] = effective_cw
 
-    return CodexModelEntry(
+    entry = CodexModelEntry(
         slug=model.slug,
         display_name=model.display_name,
         description=model.description,
@@ -4369,6 +4406,7 @@ def _to_codex_model_entry(
         experimental_supported_tools=_codex_model_experimental_supported_tools(model),
         **extra,
     )
+    return with_astra_notes_default(entry) if auto_enable_astra_notes else entry
 
 
 async def _effective_context_window_overrides() -> Mapping[str, int]:
@@ -4835,6 +4873,24 @@ async def _select_responses_model_source(
     )
 
 
+async def _has_recorded_subscription_previous_response_owner(
+    request: Request,
+    payload: ResponsesRequest,
+    context: ProxyContext,
+    api_key: ApiKeyData | None,
+) -> bool:
+    """Return whether ``payload.previous_response_id`` has a recorded subscription owner."""
+    if payload.previous_response_id is None:
+        return False
+    owner_account_id = await context.service._resolve_websocket_previous_response_owner(
+        previous_response_id=payload.previous_response_id,
+        api_key=api_key,
+        session_id=proxy_affinity_module._owner_lookup_session_id_from_headers(request.headers),
+        surface="http_source_route",
+    )
+    return owner_account_id is not None
+
+
 async def _select_responses_model_source_with_continuity(
     request: Request,
     payload: ResponsesRequest,
@@ -4844,33 +4900,214 @@ async def _select_responses_model_source_with_continuity(
     raw_model: str | None = None,
     require_streaming: bool = False,
 ) -> tuple[tuple[ModelSource, str] | None, bool]:
-    """Select a source unless recorded subscription continuity owns the anchor.
+    """Select a source when the request has no subscription continuity constraint.
 
     Returns ``(selection, continuity_suppressed)``. ``continuity_suppressed``
-    is ``True`` only when an enabled source claimed the model but a recorded
-    subscription owner for ``previous_response_id`` pinned the turn to a
-    subscription account instead. Callers use it to tell that case apart from
-    a genuine lookup miss: only a genuine miss may consult the disabled-source
-    denial, because a continuity-suppressed turn already has a subscription
-    anchor that must keep being served.
+    is ``True`` when a recorded subscription owner, retired/unresolved
+    turn-state anchor, or ``previous_response_id`` pins the turn to the
+    subscription transport instead of an enabled model source. Callers use it
+    to tell that case apart from a genuine lookup miss: only a genuine miss may
+    consult the disabled-source denial, because a continuity-suppressed turn
+    is owned by the subscription transport, which resolves its continuity.
     """
+    turn_state = proxy_affinity_module._sticky_key_from_turn_state_header(request.headers)
     source_selection = await _select_responses_model_source(
         payload.model,
         api_key,
         raw_model=raw_model,
         require_streaming=require_streaming,
     )
+    requires_opaque_anchored_turn_state_check = (
+        payload.previous_response_id is not None
+        and turn_state is not None
+        and not proxy_affinity_module._is_synthesized_turn_state(turn_state)
+    )
+    if source_selection is None and not requires_opaque_anchored_turn_state_check:
+        if _source_probe_is_guaranteed_miss(api_key, payload.model, raw_model=raw_model):
+            return None, False
+        disabled = await _select_responses_model_source(
+            payload.model,
+            api_key,
+            raw_model=raw_model,
+            require_streaming=require_streaming,
+            only_disabled=True,
+        )
+        if disabled is None:
+            return None, False
+
+    if turn_state is not None:
+        owner, durable_lookup = await context.service._lookup_turn_state_owner(
+            turn_state=turn_state,
+            api_key=api_key,
+            include_latest=True,
+        )
+        continuity_abandoned = (
+            durable_lookup is not None and getattr(durable_lookup, "continuity_abandoned", False) is True
+        )
+        if owner is not None and not continuity_abandoned:
+            payload._codex_lb_turn_state_owner_account_id = owner
+            payload._codex_lb_turn_state_owner_lookup_completed = True
+            return None, True
+        if continuity_abandoned:
+            payload._codex_lb_turn_state_owner_lookup_completed = True
+            return None, True
+        if durable_lookup is not None or not proxy_affinity_module._is_synthesized_turn_state(turn_state):
+            # The bridge applies the full continuity policy, including retired
+            # owners, request aliases and fresh reattaches. An opaque unresolved
+            # token or an unretired ownerless durable record must not enter
+            # source routing or bypass the direct-path guard.
+            if durable_lookup is not None and not continuity_abandoned:
+                payload._codex_lb_turn_state_owner_required = True
+            elif requires_opaque_anchored_turn_state_check:
+                turn_state_owner_account_id = await context.service._resolve_compact_turn_state_owner(
+                    turn_state=turn_state,
+                    api_key=api_key,
+                    fail_on_missing=True,
+                )
+                payload._codex_lb_turn_state_owner_account_id = turn_state_owner_account_id
+                payload._codex_lb_turn_state_owner_lookup_completed = True
+            return None, True
+        # Preserve the _resolve_compact_turn_state_owner hook for callers/tests
+        # that resolve a synthesized turn-state owner via that seam.
+        turn_state_owner_account_id = await context.service._resolve_compact_turn_state_owner(
+            turn_state=turn_state,
+            api_key=api_key,
+            fail_on_missing=False,
+        )
+        payload._codex_lb_turn_state_owner_account_id = turn_state_owner_account_id
+        payload._codex_lb_turn_state_owner_lookup_completed = True
+        if turn_state_owner_account_id is not None:
+            return None, True
     if source_selection is None or payload.previous_response_id is None:
         return source_selection, False
-    owner_account_id = await context.service._resolve_websocket_previous_response_owner(
-        previous_response_id=payload.previous_response_id,
-        api_key=api_key,
-        session_id=proxy_affinity_module._owner_lookup_session_id_from_headers(request.headers),
-        surface="http_source_route",
-    )
-    if owner_account_id is not None:
+    if await _has_recorded_subscription_previous_response_owner(request, payload, context, api_key):
         return None, True
     return source_selection, False
+
+
+async def _select_compact_model_source_with_continuity(
+    request: Request,
+    payload: ResponsesCompactRequest,
+    context: ProxyContext,
+    api_key: ApiKeyData | None,
+    *,
+    raw_model: str | None,
+) -> tuple[tuple[ModelSource, str] | None, bool]:
+    if _source_probe_is_guaranteed_miss(api_key, payload.model, raw_model=raw_model):
+        return None, False
+    selection = await _select_responses_model_source(payload.model, api_key, raw_model=raw_model)
+    if selection is None:
+        disabled = await _select_responses_model_source(payload.model, api_key, raw_model=raw_model, only_disabled=True)
+        if disabled is None:
+            return None, False
+    # A disabled source cannot veto an existing native owner. Returning to the
+    # compact service keeps complete owner-conflict reconciliation in one place.
+    # Probe the untrimmed input sent to external sources rather than native
+    # ``to_payload()`` so native compact trimming neither drops pinned native
+    # file references before dispatch nor applies native compact size limits
+    # during source selection.
+    file_owner_account_id = await context.service._resolve_file_account_for_responses(
+        payload,
+        request.headers,
+        trim_compact_input=False,
+    )
+    if file_owner_account_id is not None:
+        return None, True
+    previous_response_id = getattr(payload, "previous_response_id", None)
+    if isinstance(previous_response_id, str) and previous_response_id.strip():
+        owner = await context.service._resolve_websocket_previous_response_owner(
+            previous_response_id=previous_response_id,
+            api_key=api_key,
+            session_id=proxy_affinity_module._owner_lookup_session_id_from_headers(request.headers),
+            surface="compact_source_route",
+        )
+        if owner is not None:
+            return None, True
+    turn_state = proxy_affinity_module._sticky_key_from_turn_state_header(request.headers)
+    if turn_state is not None:
+        owner = await context.service._resolve_compact_turn_state_owner(
+            turn_state=turn_state,
+            api_key=api_key,
+            fail_on_missing=not proxy_affinity_module._is_synthesized_turn_state(turn_state),
+        )
+        if owner is not None:
+            return None, True
+    return selection, False
+
+
+def _source_probe_is_guaranteed_miss(
+    api_key: ApiKeyData | None,
+    model: str,
+    *,
+    raw_model: str | None = None,
+) -> bool:
+    """True when every source-lookup candidate is a subscription-registry slug.
+
+    Mirrors the subscription-registry precedence rule inside the lookups: an
+    unscoped key never source-routes a registry slug, so every candidate would
+    be skipped and the probe is a guaranteed miss. Answering without a query
+    keeps the extra background session off the ordinary subscription hot path,
+    where the denial helpers run on every request whose model no source
+    claims.
+    """
+    if _allowed_source_ids_for_api_key(api_key) is not None:
+        return False
+    registry_models = get_model_registry().get_models_with_fallback()
+    candidates = [candidate for candidate in (raw_model, model) if candidate]
+    return bool(candidates) and all(candidate in registry_models for candidate in candidates)
+
+
+async def _model_source_compaction_denial(
+    request: Request,
+    model: str,
+    api_key: ApiKeyData | None,
+    *,
+    raw_model: str | None = None,
+) -> JSONResponse | None:
+    """Refuse remote compaction for a model an enabled model source serves.
+
+    A model source cannot serve Codex remote compaction: it cannot emit a
+    ``compaction`` output item, so the request can never succeed there, and
+    the compact flow this proxy runs instead is subscription-only. Letting a
+    source-owned model into that flow spends account selection, admission, and
+    a usage reservation on a model that never touches a ChatGPT account, and
+    answers with whatever the account pool says (``usage_limit_reached`` when
+    every account is saturated) -- a retryable verdict for a request that has
+    no path to success. The 400 ``invalid_request_error`` is deliberate: the
+    refusal stops this unsupported dispatch without promising client fallback.
+
+    Ownership is decided by the ordinary enabled-source lookup, so the same
+    candidate order, API key model allowlist, source assignment scope, and
+    subscription-registry precedence apply: a registry slug on an unscoped key
+    keeps reaching the compact flow, and a model only a disabled source serves
+    is answered with the ``model_source_disabled`` refusal at this same
+    boundary, before the subscription compact flow. Streaming support is not
+    required, because the refusal is about the model's owner, not about how
+    this request would have been forwarded.
+
+    Returns ``None`` when no source, enabled or disabled, claims the model.
+    """
+    if _source_probe_is_guaranteed_miss(api_key, model, raw_model=raw_model):
+        return None
+    selection = await _select_responses_model_source(model, api_key, raw_model=raw_model)
+    if selection is None:
+        # The ordinary lookup missed: either nobody owns the model or a
+        # disabled source does. Only the first may reach the compact flow.
+        return await _disabled_model_source_denial(
+            request,
+            model,
+            api_key,
+            route="responses",
+            raw_model=raw_model,
+        )
+    _source, matched_model = selection
+    error = openai_error(
+        "compaction_unsupported",
+        f"The '{matched_model}' model is served by an OpenAI-compatible model source, "
+        "which does not support remote compaction. Compact locally or select a subscription model.",
+        error_type="invalid_request_error",
+    )
+    return _logged_error_json_response(request, 400, error)
 
 
 async def _disabled_model_source_denial(
@@ -4882,6 +5119,8 @@ async def _disabled_model_source_denial(
     raw_model: str | None = None,
     require_streaming: bool = False,
     headers: Mapping[str, str] | None = None,
+    context: ProxyContext | None = None,
+    previous_response_id: str | None = None,
 ) -> JSONResponse | None:
     """Refuse a request whose model source exists but is switched off.
 
@@ -4897,17 +5136,8 @@ async def _disabled_model_source_denial(
     Returns ``None`` when no disabled source claims the model, leaving every
     other request on its existing path.
     """
-    if _allowed_source_ids_for_api_key(api_key) is None:
-        registry_models = get_model_registry().get_models_with_fallback()
-        candidates = [candidate for candidate in (raw_model, model) if candidate]
-        if candidates and all(candidate in registry_models for candidate in candidates):
-            # Mirrors the subscription-registry precedence rule inside the
-            # lookups: an unscoped key never source-routes a registry slug, so
-            # every candidate would be skipped and the probe is a guaranteed
-            # miss. Returning early keeps the extra background session off the
-            # ordinary subscription hot path, where this helper runs on every
-            # request whose model no source claims.
-            return None
+    if _source_probe_is_guaranteed_miss(api_key, model, raw_model=raw_model):
+        return None
     selection = (
         await _select_responses_model_source(
             model,
@@ -4927,6 +5157,26 @@ async def _disabled_model_source_denial(
     )
     if selection is None:
         return None
+    if route == "responses" and context is not None:
+        turn_state = proxy_affinity_module._sticky_key_from_turn_state_header(request.headers)
+        if turn_state is not None:
+            turn_state_owner_account_id = await context.service._resolve_compact_turn_state_owner(
+                turn_state=turn_state,
+                api_key=api_key,
+                fail_on_missing=not proxy_affinity_module._is_synthesized_turn_state(turn_state),
+                allow_retired_owner_recovery=True,
+            )
+            if turn_state_owner_account_id is not None:
+                return None
+        if previous_response_id is not None:
+            owner_account_id = await context.service._resolve_websocket_previous_response_owner(
+                previous_response_id=previous_response_id,
+                api_key=api_key,
+                session_id=proxy_affinity_module._owner_lookup_session_id_from_headers(request.headers),
+                surface="http_source_route",
+            )
+            if owner_account_id is not None:
+                return None
     source, matched_model = selection
     # The source name is operator-facing configuration, not a client-visible
     # identifier, so the envelope names the model and the condition only.
@@ -5241,7 +5491,7 @@ async def _source_audio_transcription_response(
 
 async def _source_responses_response(
     request: Request,
-    payload: ResponsesRequest,
+    payload: ResponsesRequest | ResponsesCompactRequest,
     *,
     source: ModelSource,
     api_key: ApiKeyData | None,
@@ -5278,11 +5528,33 @@ async def _source_responses_response(
             _model_source_busy_error(),
             headers={**rate_limit_headers, "Retry-After": "1"},
         )
+    compact_source_payload: dict[str, JsonValue] | None = None
     try:
         # Inside the route-helper latch: the budget serializer can raise
         # (a lone surrogate in the body) and a claimed slot must never outlive
         # the request that claimed it.
-        admission_budget = estimate_api_key_request_usage(payload)
+        if isinstance(payload, ResponsesCompactRequest):
+            compact_source_payload = strip_source_telemetry(payload.model_dump(mode="json", exclude_none=True))
+            normalize_configuration_update_wire_reasoning_efforts_in_payload(compact_source_payload)
+            compact_source_payload.pop("store", None)
+            compact_source_payload.pop("stream", None)
+            has_persistent_alias = has_persistent_reasoning_control(compact_source_payload)
+            if (
+                api_key is not None
+                and (
+                    api_key.enforced_reasoning_effort is not None
+                    or (
+                        api_key.allowed_reasoning_efforts is not None
+                        and payload._codex_lb_client_reasoning_effort is not None
+                    )
+                )
+            ) or has_persistent_alias:
+                normalize_source_reasoning_aliases(compact_source_payload)
+            reasoning = compact_source_payload.get("reasoning")
+            if isinstance(reasoning, dict) and isinstance(effort := reasoning.get("effort"), str):
+                _set_source_wire_reasoning_effort(compact_source_payload, effort)
+            _apply_source_response_projection(compact_source_payload, source, payload.model)
+        admission_budget = estimate_api_key_request_usage(payload, upstream_payload=compact_source_payload)
         reservation = await _enforce_request_limits(
             api_key,
             request_model=payload.model,
@@ -5309,6 +5581,40 @@ async def _source_responses_response(
         claims.release_if_unowned()
         raise
     try:
+        if isinstance(payload, ResponsesCompactRequest):
+            assert compact_source_payload is not None
+            result = await open_with_disconnect_watch(
+                request, owner, forward_compact_responses(source, compact_source_payload)
+            )
+            try:
+                compact_result = CompactResponsePayload.model_validate(result.payload)
+            except ValidationError:
+                await owner.finish(
+                    status="error",
+                    error_code="invalid_upstream_response",
+                    error_message="model source returned an invalid compact response",
+                    usage=result.usage,
+                    timings=result.timings,
+                    upstream_status_code=result.upstream_status_code,
+                )
+                return _logged_error_json_response(
+                    request,
+                    502,
+                    openai_error(
+                        "invalid_upstream_response",
+                        "OpenAI-compatible model source returned an invalid compact response",
+                        error_type="server_error",
+                    ),
+                    headers=rate_limit_headers,
+                )
+            if not enforce_openai_sdk_contract:
+                result = replace(
+                    result,
+                    payload=_normalize_codex_remote_compaction_v2_result(compact_result, result.payload),
+                )
+            return await _finish_non_stream_source_dispatch(
+                request, owner, result, rate_limit_headers=rate_limit_headers
+            )
         source_payload = _shape_source_responses_payload(payload, source, api_key=api_key)
         if payload.stream:
             await open_with_disconnect_watch(request, owner, _open_owned_source_stream(owner, source_payload))
@@ -5337,10 +5643,23 @@ async def _source_responses_response(
         return await _finish_non_stream_source_dispatch(request, owner, result, rate_limit_headers=rate_limit_headers)
     except ModelSourceForwardingError as exc:
         await owner.finish_with_forwarding_error(exc)
+        if isinstance(payload, ResponsesCompactRequest) and exc.upstream_status_code in (404, 405):
+            return _logged_error_json_response(
+                request, 400, _source_compaction_unsupported_error(payload.model), headers=rate_limit_headers
+            )
+        status_code = exc.status_code
+        error_payload: JsonValue | dict[str, JsonValue] = exc.payload
+        if isinstance(payload, ResponsesCompactRequest):
+            parsed_error = _parse_error_envelope(exc.payload)
+            if _is_previous_response_not_found_public_error(parsed_error.error):
+                status_code, masked_error = _mask_previous_response_not_found_error(
+                    parsed_error, default_status=exc.status_code
+                )
+                error_payload = masked_error.model_dump(mode="json", exclude_none=True)
         return _logged_error_json_response(
             request,
-            exc.status_code,
-            exc.payload,
+            status_code,
+            error_payload,
             headers=_source_error_response_headers(rate_limit_headers, exc),
         )
     except ClientDisconnectedDuringOpen as exc:
@@ -5372,8 +5691,14 @@ def _shape_source_responses_payload(
     """Project the client body onto what the source may see (telemetry stripped, reasoning aliases resolved)."""
 
     source_payload = strip_source_telemetry(payload.model_dump_for_forwarding())
-    preserve_materialized_provider_alias = payload._codex_lb_provider_reasoning_effort_materialized and (
-        api_key is None or (api_key.enforced_reasoning_effort is None and api_key.allowed_reasoning_efforts is None)
+    normalize_configuration_update_wire_reasoning_efforts_in_payload(source_payload)
+    has_persistent_alias = has_persistent_reasoning_control(source_payload)
+    preserve_materialized_provider_alias = (
+        payload._codex_lb_provider_reasoning_effort_materialized
+        and not has_persistent_alias
+        and (
+            api_key is None or (api_key.enforced_reasoning_effort is None and api_key.allowed_reasoning_efforts is None)
+        )
     )
     if preserve_materialized_provider_alias:
         reasoning = source_payload.get("reasoning")
@@ -5383,10 +5708,13 @@ def _shape_source_responses_payload(
                 source_payload["reasoning"] = reasoning
             else:
                 source_payload.pop("reasoning")
-    if api_key is not None and (
-        api_key.enforced_reasoning_effort is not None
-        or (api_key.allowed_reasoning_efforts is not None and payload._codex_lb_client_reasoning_effort is not None)
-    ):
+    if (
+        api_key is not None
+        and (
+            api_key.enforced_reasoning_effort is not None
+            or (api_key.allowed_reasoning_efforts is not None and payload._codex_lb_client_reasoning_effort is not None)
+        )
+    ) or has_persistent_alias:
         normalize_source_reasoning_aliases(source_payload)
     request_reasoning_effort = (
         payload._codex_lb_request_reasoning_effort
@@ -5399,23 +5727,25 @@ def _shape_source_responses_payload(
         else request_reasoning_effort
     )
     if source_reasoning_effort is not None and not preserve_materialized_provider_alias:
-        source_reasoning_effort = resolve_wire_reasoning_effort(source_reasoning_effort)
-        reasoning = source_payload.get("reasoning")
-        if isinstance(reasoning, dict):
-            source_payload["reasoning"] = {
-                **reasoning,
-                "effort": source_reasoning_effort,
-            }
-        else:
-            source_payload["reasoning"] = {"effort": source_reasoning_effort}
+        _set_source_wire_reasoning_effort(source_payload, source_reasoning_effort)
     strip_replayed_tool_call_namespaces_from_payload(source_payload)
     source_payload["stream"] = bool(payload.stream)
-    _apply_source_response_request_overrides(source_payload, source_model_request_overrides(source, payload.model))
+    _apply_source_response_projection(source_payload, source, payload.model)
+    return source_payload
+
+
+def _set_source_wire_reasoning_effort(source_payload: dict[str, JsonValue], effort: str) -> None:
+    reasoning = source_payload.get("reasoning")
+    fields = reasoning if isinstance(reasoning, dict) else {}
+    source_payload["reasoning"] = {**fields, "effort": resolve_wire_reasoning_effort(effort)}
+
+
+def _apply_source_response_projection(source_payload: dict[str, JsonValue], source: ModelSource, model: str) -> None:
+    _apply_source_response_request_overrides(source_payload, source_model_request_overrides(source, model))
     _drop_unsupported_source_response_tools(
         source_payload,
-        supported_tool_types=source_model_supported_tool_types(source, payload.model),
+        supported_tool_types=source_model_supported_tool_types(source, model),
     )
-    return source_payload
 
 
 async def _finish_non_stream_source_dispatch(
@@ -5590,6 +5920,12 @@ def _drop_unsupported_source_response_tools(
     *,
     supported_tool_types: frozenset[str],
 ) -> None:
+    normalized_supported_types = frozenset(normalize_tool_type(declared_type) for declared_type in supported_tool_types)
+    tool_choice = payload.get("tool_choice")
+    if tool_choice is not None:
+        normalized_choice = normalize_tool_choice(tool_choice)
+        if normalized_choice is not tool_choice and normalized_choice is not None:
+            payload["tool_choice"] = normalized_choice
     _normalize_source_allowed_tool_choice_aliases(payload)
     tools = payload.get("tools")
     if not is_json_list(tools):
@@ -5597,18 +5933,27 @@ def _drop_unsupported_source_response_tools(
     kept_tools: list[JsonValue] = []
     kept_types: set[str] = set()
     dropped_types: set[str] = set()
+    normalized_any = False
     for tool in tools:
         if not is_json_mapping(tool):
             continue
         tool_type = tool.get("type")
-        if not _source_tool_type_supported(tool_type, supported_tool_types):
+        if isinstance(tool_type, str):
+            normalized_type = normalize_tool_type(tool_type)
+            if normalized_type != tool_type:
+                tool = {**tool, "type": normalized_type}
+                tool_type = normalized_type
+                normalized_any = True
+        if not _source_tool_type_supported(tool_type, normalized_supported_types):
             if isinstance(tool_type, str):
-                dropped_types.add(normalize_tool_type(tool_type))
+                dropped_types.add(tool_type)
             continue
         kept_tools.append(tool)
         if isinstance(tool_type, str):
             kept_types.add(tool_type)
     if len(kept_tools) == len(tools):
+        if normalized_any:
+            payload["tools"] = kept_tools
         return
     _prune_source_tool_specific_includes(payload, frozenset(dropped_types))
     if not kept_tools:
@@ -6439,6 +6784,7 @@ async def _stream_responses(
     forwarded_legacy_signature: bool = False,
     forwarded_headers: Mapping[str, str] | None = None,
     forwarded_downstream_turn_state: str | None = None,
+    forwarded_downstream_turn_state_synthesized: bool = False,
     forwarded_affinity_kind: str | None = None,
     forwarded_affinity_key: str | None = None,
     forwarded_file_owner_account_id: str | None = None,
@@ -6564,6 +6910,12 @@ async def _stream_responses(
         if bridge_active
         else None
     )
+    # Forwarded requests carry signed provenance; origin requests leave the
+    # flag unset so the bridge classifies a client-echoed turn-state from the
+    # recorded alias instead of from header presence alone.
+    downstream_turn_state_synthesized: bool | None = (
+        forwarded_downstream_turn_state_synthesized if forwarded_request and downstream_turn_state is not None else None
+    )
     turn_state_headers = (
         proxy_affinity_module.build_downstream_turn_state_response_headers(downstream_turn_state)
         if downstream_turn_state is not None
@@ -6669,6 +7021,8 @@ async def _stream_responses(
     capacity_wait_event = asyncio.Event()
     capacity_ready_event = _CapacityStartupReadyEvent(clock=turn_clock)
     payload.stream = True
+    selector_refusal_headers: dict[str, str] = {}
+    selector_proof_allowed = not bridge_active and not forwarded_request
 
     def build_response_stream() -> AsyncIterator[str]:
         if prefer_http_bridge:
@@ -6682,6 +7036,7 @@ async def _stream_responses(
                 api_key_reservation=reservation,
                 suppress_text_done_events=suppress_text_done_events,
                 downstream_turn_state=downstream_turn_state,
+                downstream_turn_state_synthesized=downstream_turn_state_synthesized,
                 forwarded_request=forwarded_request,
                 forwarded_original_request_unanchored=forwarded_original_request_unanchored,
                 forwarded_legacy_signature=forwarded_legacy_signature,
@@ -6725,6 +7080,7 @@ async def _stream_responses(
             stream, startup_error = await _probe_stream_startup_error(
                 probed_source,
                 convert_event_errors=bridge_active and enforce_openai_sdk_contract,
+                selector_refusal_headers=selector_refusal_headers if selector_proof_allowed else None,
                 timeout_seconds=(
                     _HTTP_BRIDGE_STARTUP_ERROR_PROBE_SECONDS
                     if prefer_http_bridge
@@ -6753,6 +7109,8 @@ async def _stream_responses(
         ):
             await reservation_cleanup.release(action="responses startup")
         raise
+    if selector_proof_allowed and isinstance(startup_error, ProxyResponseError):
+        selector_refusal_headers.update(unattempted_selector_headers(startup_error))
     if startup_error is not None:
         startup_error_code = (
             _startup_error_details(startup_error)[0] if isinstance(startup_error, ProxyResponseError) else None
@@ -6792,8 +7150,14 @@ async def _stream_responses(
                 headers={
                     **rate_limit_headers,
                     **_owner_forward_local_refusal_headers(startup_error, forwarded_request=forwarded_request),
+                    **selector_refusal_headers,
                 },
             )
+    framed_owner_relay = (
+        forwarded_request
+        and preserve_native_failure_lifecycle
+        and request.headers.get("accept") == HTTP_BRIDGE_FRAMED_SSE_MEDIA_TYPE
+    )
     stream = _normalize_public_responses_stream(
         _stream_response_error_events(
             stream,
@@ -6807,6 +7171,7 @@ async def _stream_responses(
         ),
         enforce_openai_sdk_contract=enforce_openai_sdk_contract,
         preserve_native_failure_lifecycle=preserve_native_failure_lifecycle,
+        allow_confirmed_transport_give_up=not forwarded_request or framed_owner_relay,
     )
     service_stream = stream
     use_codex_keepalive = native_codex_heartbeat or not enforce_openai_sdk_contract
@@ -6825,26 +7190,32 @@ async def _stream_responses(
             keepalive_frame=keepalive_frame,
             on_keepalive=lambda: _record_stream_keepalive("responses"),
         )
+    media_type = "text/event-stream"
+    body = stream
+    if framed_owner_relay:
+        media_type = HTTP_BRIDGE_FRAMED_SSE_MEDIA_TYPE
+        body = (encode_owner_relay_frame(block) async for block in stream)
     # Close the body wrappers before the source so any keepalive pull settles
     # first. The probe can start the source before the normalizer ever runs.
     startup_handoff = _guard_responses_startup_handoff(
         startup_task=startup_handoff_tasks[0] if startup_handoff_tasks else None,
-        streams_to_close=(probed_source, service_stream, stream),
+        streams_to_close=(probed_source, service_stream, stream, body),
         reservation_cleanup=reservation_cleanup,
         responses_service_cleanup_ready_event=responses_service_cleanup_ready_event,
         responses_owner_forward_dispatched_event=responses_owner_forward_dispatched_event,
         responses_owner_forward_rejected_event=responses_owner_forward_rejected_event,
     )
     return DeliveryTracedStreamingResponse(
-        stream,
+        body,
         surface="responses",
         body_context=startup_handoff,
-        media_type="text/event-stream",
+        media_type=media_type,
         headers={
             "Cache-Control": "no-cache, no-transform",
             "X-Accel-Buffering": "no",
             **turn_state_headers,
             **rate_limit_headers,
+            **selector_refusal_headers,
         },
     )
 
@@ -7000,6 +7371,7 @@ async def _collect_responses(
             client_ip=client_ip,
         )
     captured_turn_state_headers: dict[str, str] = {}
+    selector_refusal_headers: dict[str, str] = {}
     responses_owner_forward_dispatched_token = _bind_propagated_responses_owner_forward_dispatched(
         responses_owner_forward_dispatched_event
     )
@@ -7013,6 +7385,7 @@ async def _collect_responses(
         response_payload = await _collect_responses_payload(
             stream,
             captured_turn_state_headers=captured_turn_state_headers,
+            captured_selector_refusal_headers=selector_refusal_headers if not bridge_active else None,
             upstream_stream_false=upstream_stream_false,
         )
     except asyncio.CancelledError:
@@ -7024,6 +7397,8 @@ async def _collect_responses(
             await reservation_cleanup.release(action="responses collection cancellation")
         raise
     except ProxyResponseError as exc:
+        if not bridge_active:
+            selector_refusal_headers.update(unattempted_selector_headers(exc))
         if _responses_origin_may_release_reservation(
             service_cleanup_ready_event=responses_service_cleanup_ready_event,
             owner_forward_dispatched_event=responses_owner_forward_dispatched_event,
@@ -7039,7 +7414,7 @@ async def _collect_responses(
             request,
             status_code,
             error.model_dump(mode="json", exclude_none=True),
-            headers={**captured_turn_state_headers, **rate_limit_headers},
+            headers={**captured_turn_state_headers, **rate_limit_headers, **selector_refusal_headers},
         )
     except BaseException:
         if _responses_origin_may_release_reservation(
@@ -7061,18 +7436,28 @@ async def _collect_responses(
                 request,
                 status_code,
                 error_payload.model_dump(mode="json", exclude_none=True),
-                headers={**turn_state_headers, **captured_turn_state_headers, **rate_limit_headers},
+                headers={
+                    **turn_state_headers,
+                    **captured_turn_state_headers,
+                    **rate_limit_headers,
+                    **selector_refusal_headers,
+                },
             )
         return JSONResponse(
             content=response_payload.model_dump(mode="json", exclude_none=True),
-            headers={**turn_state_headers, **captured_turn_state_headers, **rate_limit_headers},
+            headers={
+                **turn_state_headers,
+                **captured_turn_state_headers,
+                **rate_limit_headers,
+                **selector_refusal_headers,
+            },
         )
     status_code, response_payload = _mask_previous_response_not_found_error(response_payload)
     return _logged_error_json_response(
         request,
         status_code,
         response_payload.model_dump(mode="json", exclude_none=True),
-        headers={**turn_state_headers, **captured_turn_state_headers, **rate_limit_headers},
+        headers={**turn_state_headers, **captured_turn_state_headers, **rate_limit_headers, **selector_refusal_headers},
     )
 
 
@@ -7086,7 +7471,7 @@ async def responses_compact(
     _raw_trigger_validation: None = Depends(_capture_raw_compaction_trigger_error),
     context: ProxyContext = Depends(get_proxy_context),
     api_key: ApiKeyData | None = Security(validate_proxy_api_key),
-) -> JSONResponse:
+) -> Response:
     capability_transport_denial = await _required_capability_http_transport_denial(request, api_key, payload=payload)
     if capability_transport_denial is not None:
         return capability_transport_denial
@@ -7111,12 +7496,16 @@ async def responses_compact(
 async def v1_responses_compact(
     request: Request,
     payload: V1ResponsesCompactRequest = Body(...),
+    _raw_trigger_validation: None = Depends(_capture_raw_v1_compaction_trigger_error),
     context: ProxyContext = Depends(get_proxy_context),
     api_key: ApiKeyData | None = Security(validate_proxy_api_key),
-) -> JSONResponse:
+) -> Response:
     capability_transport_denial = await _required_capability_http_transport_denial(request, api_key, payload=payload)
     if capability_transport_denial is not None:
         return capability_transport_denial
+    raw_trigger_error = _raw_compaction_trigger_error(request)
+    if raw_trigger_error is not None:
+        return _logged_error_json_response(request, 400, openai_client_payload_error(raw_trigger_error))
     try:
         compact_payload = payload.to_compact_request()
     except ClientPayloadError as exc:
@@ -7144,19 +7533,50 @@ async def _compact_responses(
     codex_session_affinity: bool = False,
     openai_cache_affinity: bool = False,
     prohibit_fast_mode: bool = False,
-) -> JSONResponse:
-    # The replaced effort is discarded: this path is subscription-only, so the
-    # rewrite that works around the backend hang must stick.
-    service_tier_was_enforced = apply_api_key_enforcement(
+) -> Response:
+    raw_source_model = _effective_optional_model_for_api_key(api_key, payload.model)
+    enforcement = apply_api_key_enforcement(
         payload,
         api_key,
         prohibit_fast_mode=prohibit_fast_mode,
-    ).service_tier_was_enforced
+    )
+    if prohibit_fast_mode and _is_fast_mode_model_alias(raw_source_model):
+        raw_source_model = payload.model
+    validate_model_access(api_key, payload.model)
+    try:
+        source_selection, continuity_suppressed = await _select_compact_model_source_with_continuity(
+            request, payload, context, api_key, raw_model=raw_source_model
+        )
+    except ProxyResponseError as exc:
+        return _logged_error_json_response(request, exc.status_code, exc.payload)
+    if source_selection is not None:
+        source, payload.model = source_selection
+        if not source_model_supports_compaction(source, payload.model):
+            return _logged_error_json_response(
+                request,
+                400,
+                _source_compaction_unsupported_error(payload.model),
+            )
+        return await _source_responses_response(
+            request,
+            payload,
+            source=source,
+            api_key=api_key,
+            rate_limit_headers=await _rate_limit_headers_for_request(context, api_key),
+            pre_normalization_effort=enforcement.pre_normalization_reasoning_effort,
+            enforce_openai_sdk_contract=not codex_session_affinity,
+            context=context,
+        )
+    if not continuity_suppressed:
+        disabled_denial = await _disabled_model_source_denial(
+            request, payload.model, api_key, route="responses", raw_model=raw_source_model
+        )
+        if disabled_denial is not None:
+            return disabled_denial
     apply_enforced_service_tier_model_fallback(
         payload,
-        service_tier_was_enforced=service_tier_was_enforced,
+        service_tier_was_enforced=enforcement.service_tier_was_enforced,
     )
-    validate_model_access(api_key, payload.model)
     try:
         request_usage_budget = estimate_api_key_request_usage(payload)
     except ClientPayloadError as exc:
@@ -7488,6 +7908,7 @@ async def codex_consume_rate_limit_reset_credit(
     request: Request,
     payload: ConsumeRateLimitResetCreditRequest = Body(...),
     api_key: ApiKeyData | None = Depends(validate_codex_provider_usage_identity),
+    context: ProxyContext = Depends(get_proxy_context),
 ) -> ConsumeRateLimitResetCreditResponse | JSONResponse:
     capability_transport_denial = await _required_capability_http_transport_denial(request, api_key)
     if capability_transport_denial is not None:
@@ -7506,15 +7927,25 @@ async def codex_consume_rate_limit_reset_credit(
             ),
         )
 
+    account_id = _request_state_str(request, "codex_usage_identity_account_id")
+    baseline = await capture_reset_credit_baseline(BackgroundUsageRepository(), account_id) if account_id else ()
+    started_at = clock_for(context.service).time()
     upstream_response = await _consume_rate_limit_reset_credit_for_request(
         request,
         redeem_request_id=redeem_request_id,
     )
-    account_id = _request_state_str(request, "codex_usage_identity_account_id")
     if account_id is not None:
         await get_rate_limit_reset_credits_store().invalidate(account_id)
     if upstream_response.code in {"reset", "already_redeemed"}:
-        await _force_refresh_codex_usage_identity_account(request)
+        redemption = (
+            ResetCreditRedemption(started_at=started_at, baseline_reset_at=baseline)
+            if upstream_response.code == "reset" and upstream_response.windows_reset > 0
+            else None
+        )
+        try:
+            await _force_refresh_codex_usage_identity_account(request, redemption)
+        except Exception:
+            logger.warning("Codex credit redemption succeeded but usage refresh failed account_id=%s", account_id)
     return ConsumeRateLimitResetCreditResponse.model_validate(upstream_response.model_dump())
 
 
@@ -7544,7 +7975,9 @@ async def _consume_rate_limit_reset_credit_for_request(
         raise ProxyUpstreamError("Unable to consume ChatGPT usage reset at this time") from exc
 
 
-async def _force_refresh_codex_usage_identity_account(request: Request) -> None:
+async def _force_refresh_codex_usage_identity_account(
+    request: Request, redemption: ResetCreditRedemption | None
+) -> None:
     account_id = _request_state_str(request, "codex_usage_identity_account_id")
     if account_id is None:
         return
@@ -7559,7 +7992,9 @@ async def _force_refresh_codex_usage_identity_account(request: Request) -> None:
             accounts_repo,
             AdditionalUsageRepository(session),
         )
-        usage_written = await updater.force_refresh(account, access_token_override=access_token)
+        usage_written = await updater.wake_and_refresh(
+            account, access_token_override=access_token, reset_credit_redemption=redemption
+        )
         if usage_written:
             get_account_selection_cache().invalidate()
 
@@ -7749,6 +8184,7 @@ async def _probe_stream_startup_error(
     stream: AsyncIterator[str],
     *,
     convert_event_errors: bool = False,
+    selector_refusal_headers: dict[str, str] | None = None,
     timeout_seconds: float | None = None,
     capacity_wait_event: asyncio.Event | None = None,
     capacity_ready_event: asyncio.Event | None = None,
@@ -7759,18 +8195,20 @@ async def _probe_stream_startup_error(
 ) -> tuple[AsyncIterator[str], ProxyResponseError | OpenAIErrorEnvelopeModel | None]:
     if timeout_seconds is None:
         timeout_seconds = _STREAM_STARTUP_ERROR_PROBE_SECONDS
+    deadline = clock.monotonic() + timeout_seconds
+    leading_comments: list[str] = []
     first_task = _create_first_stream_probe_task(stream, scheduler=scheduler)
-    probe_done = await _wait_for_first_stream_probe(
-        first_task,
-        timeout_seconds=timeout_seconds,
-        capacity_wait_event=capacity_wait_event,
-        capacity_ready_event=capacity_ready_event,
-        scheduler=scheduler,
-        clock=clock,
-    )
     if service_cleanup_ready_event is not None:
+        probe_done = await _wait_for_first_stream_probe(
+            first_task,
+            timeout_seconds=timeout_seconds,
+            capacity_wait_event=capacity_wait_event,
+            capacity_ready_event=capacity_ready_event,
+            scheduler=scheduler,
+            clock=clock,
+        )
         buffered_before_cleanup_ready: list[str] = []
-        handoff_deadline = clock.monotonic() + timeout_seconds
+        handoff_deadline = deadline
         while not service_cleanup_ready_event.is_set():
             remaining = handoff_deadline - clock.monotonic()
             if remaining <= 0:
@@ -7829,6 +8267,8 @@ async def _probe_stream_startup_error(
                 )
             except ProxyResponseError as exc:
                 return _prepend_first(None, stream), exc
+            if selector_refusal_headers is not None:
+                selector_refusal_headers.update(unattempted_selector_headers(first))
             if convert_event_errors:
                 first_error = _stream_event_error_envelope(first)
                 if first_error is not None:
@@ -7848,29 +8288,48 @@ async def _probe_stream_startup_error(
             ),
             None,
         )
-    if not probe_done:
-        # Probe window elapsed before the first item arrived. Hand the still-
-        # running task off to be consumed by the streamed response. asyncio.wait
-        # (rather than wait_for + shield) never cancels the task on timeout,
-        # avoiding the Python 3.14 "exception in shielded future" log when the
-        # upstream later returns an error such as a 429 from the admission gate.
-        if handoff_task_sink is not None:
-            handoff_task_sink.append(first_task)
-        return _prepend_first_task(first_task, stream), None
-    try:
-        first = first_task.result()
-    except StopAsyncIteration:
-        return _prepend_first(None, stream), None
-    except ProxyResponseError as exc:
-        return _prepend_first(None, stream), exc
-    if convert_event_errors:
-        first_error = _stream_event_error_envelope(first)
-        if first_error is not None:
-            aclose = getattr(stream, "aclose", None)
-            if callable(aclose):
-                await aclose()
-            return _prepend_first(None, stream), first_error
-    return _prepend_first(first, stream), None
+    while True:
+        remaining = max(0.0, deadline - clock.monotonic())
+        probe_done = await _wait_for_first_stream_probe(
+            first_task,
+            timeout_seconds=remaining,
+            capacity_wait_event=capacity_wait_event,
+            capacity_ready_event=capacity_ready_event,
+            scheduler=scheduler,
+            clock=clock,
+        )
+        if not probe_done:
+            # Probe window elapsed before the first item arrived. Hand the still-
+            # running task off to be consumed by the streamed response. asyncio.wait
+            # (rather than wait_for + shield) never cancels the task on timeout,
+            # avoiding the Python 3.14 "exception in shielded future" log when the
+            # upstream later returns an error such as a 429 from the admission gate.
+            if handoff_task_sink is not None:
+                handoff_task_sink.append(first_task)
+            body_stream = _prepend_first_task(first_task, stream)
+            return (_prepend_items(leading_comments, body_stream) if leading_comments else body_stream), None
+        try:
+            first = first_task.result()
+        except StopAsyncIteration:
+            empty_stream = _prepend_first(None, stream)
+            return (_prepend_items(leading_comments, empty_stream) if leading_comments else empty_stream), None
+        except ProxyResponseError as exc:
+            return _prepend_first(None, stream), exc
+        if _looks_like_sse_comment_block(first):
+            leading_comments.append(first)
+            first_task = _create_first_stream_probe_task(stream, scheduler=scheduler)
+            continue
+        if selector_refusal_headers is not None:
+            selector_refusal_headers.update(unattempted_selector_headers(first))
+        if convert_event_errors:
+            first_error = _stream_event_error_envelope(first)
+            if first_error is not None:
+                aclose = getattr(stream, "aclose", None)
+                if callable(aclose):
+                    await aclose()
+                return _prepend_first(None, stream), first_error
+        body_stream = _prepend_first(first, stream)
+        return (_prepend_items(leading_comments, body_stream) if leading_comments else body_stream), None
 
 
 _CHAT_COMPLETIONS_STARTUP_EVENT_TYPES: Final[set[str]] = {
@@ -8366,31 +8825,22 @@ async def _stream_response_error_events(
         async for line in stream:
             yield line
     except ProxyResponseError as exc:
-        error_code = exc.payload.get("error", {}).get("code") if isinstance(exc.payload, dict) else None
-        # A refusal the proxy raised before any upstream frame was sent shares
-        # its public code with the upstream transport failures below, but it is
-        # not one: it keeps the terminal event so a native Codex client is not
-        # left with a committed body that ends without one (issue #2364).
-        local_refusal = exc.local_pre_dispatch_refusal
         await release_owned_reservation()
-        if (
-            preserve_native_failure_lifecycle
-            and not local_refusal
-            and error_code
-            in {
-                "stream_incomplete",
-                "stream_idle_timeout",
-                "upstream_request_timeout",
-                "upstream_unavailable",
-            }
-        ):
+        envelope = _parse_error_envelope(exc.payload)
+        error_code = envelope.error.code if envelope.error is not None else None
+        transport_failure = (
+            not exc.local_pre_dispatch_refusal
+            and isinstance(error_code, str)
+            and error_code in SYNTHETIC_TRANSPORT_FAILURE_CODES
+        )
+        if preserve_native_failure_lifecycle and transport_failure:
+            # Only the retry layer can publish a confirmed give-up terminal.
             raise
         response_id = None
         if isinstance(exc.payload, dict):
             response_id = _response_id_from_event_payload(cast(dict[str, JsonValue], exc.payload))
         if response_id is None:
             response_id = f"resp_{uuid4().hex}"
-        envelope = _parse_error_envelope(exc.payload)
         _, envelope = _mask_previous_response_not_found_error(
             envelope,
             default_status=exc.status_code,
@@ -8411,15 +8861,7 @@ async def _stream_response_error_events(
             response_id=response_id,
             error_param=error.param_state if error else None,
         )
-        if not local_refusal and error_code in {
-            "stream_incomplete",
-            "stream_idle_timeout",
-            "upstream_request_timeout",
-            "upstream_unavailable",
-        }:
-            # Marking a local refusal as a synthetic transport failure would
-            # only move the abort one layer out: the native normalizer converts
-            # a marked terminal straight back into a terminated stream.
+        if transport_failure:
             failed_event = synthetic_transport_failure_event(failed_event)
         yield retry_hint + format_sse_event(failed_event)
     finally:
@@ -8727,6 +9169,7 @@ async def _enforce_request_limits(
     request_model: str | None,
     request_service_tier: str | None,
     request_usage_budget: ApiKeyRequestUsageBudget | None = None,
+    request_is_metadata: bool = False,
 ) -> ApiKeyUsageReservationData | None:
     if api_key is None:
         return None
@@ -8739,6 +9182,7 @@ async def _enforce_request_limits(
                 request_model=request_model,
                 request_service_tier=request_service_tier,
                 request_usage_budget=request_usage_budget,
+                request_is_metadata=request_is_metadata,
             )
         except ApiKeyRateLimitExceededError as exc:
             message = f"{exc}. Usage resets at {exc.reset_at.isoformat()}Z."
@@ -8821,6 +9265,7 @@ async def _finalize_image_reservation(
     input_tokens: int | None,
     output_tokens: int | None,
     cached_input_tokens: int | None = None,
+    wait_for_settlement: bool = False,
 ) -> None:
     """Transfer image-token settlement to tracked persistence ownership."""
     if reservation is None:
@@ -8833,6 +9278,7 @@ async def _finalize_image_reservation(
         output_tokens=output_tokens,
         cached_input_tokens=cached_input_tokens,
         request_id=get_request_id() or reservation.reservation_id,
+        wait_for_settlement=wait_for_settlement,
     )
 
 
@@ -8921,6 +9367,7 @@ async def _log_source_chat_completion(
                 input_tokens=usage.input_tokens if usage is not None else None,
                 output_tokens=usage.output_tokens if usage is not None else None,
                 cached_input_tokens=usage.cached_input_tokens if usage is not None else None,
+                reasoning_tokens=usage.reasoning_tokens if usage is not None else None,
                 cost_usd=(
                     cost_usd_override if cost_usd_override is not None else _source_usage_cost_usd(source, model, usage)
                 ),
@@ -8955,6 +9402,14 @@ async def _aclose_stream(stream: object) -> None:
 
 def _reservation_requires_usage(reservation: ApiKeyUsageReservationData | None) -> bool:
     return bool(reservation and reservation.has_applicable_limits)
+
+
+def _source_compaction_unsupported_error(model: str) -> OpenAIErrorEnvelope:
+    return openai_error(
+        "compaction_unsupported",
+        f"The '{model}' model source does not support remote compaction.",
+        error_type="invalid_request_error",
+    )
 
 
 def _source_usage_settlement_failed_error() -> OpenAIErrorEnvelope:
@@ -9022,6 +9477,7 @@ async def _collect_responses_payload(
     stream: AsyncIterator[str],
     *,
     captured_turn_state_headers: dict[str, str] | None = None,
+    captured_selector_refusal_headers: dict[str, str] | None = None,
     upstream_stream_false: bool = False,
 ) -> OpenAIResponseResult:
     output_items: dict[int, dict[str, JsonValue]] = {}
@@ -9029,6 +9485,8 @@ async def _collect_responses_payload(
     nonterminal_result: OpenAIResponsePayload | None = None
     contract_violation_kind: str | None = None
     async for line in stream:
+        if captured_selector_refusal_headers is not None:
+            captured_selector_refusal_headers.update(unattempted_selector_headers(line))
         payload = _parse_sse_payload(line)
         if not payload:
             if _looks_like_sse_data_block(line):
@@ -9137,6 +9595,7 @@ async def _normalize_public_responses_stream(
     enforce_openai_sdk_contract: bool = True,
     forward_unparseable_data: bool = False,
     preserve_native_failure_lifecycle: bool = False,
+    allow_confirmed_transport_give_up: bool = True,
 ) -> AsyncGenerator[str, None]:
     """Normalize upstream SSE for public-contract and native Codex clients.
 
@@ -9181,6 +9640,7 @@ async def _normalize_public_responses_stream(
         # we synthesize a ``response.created`` snapshot from the terminal event's
         # ``response`` envelope so the SDK parser can complete the stream.
         created_emitted = False
+        native_response_id: str | None = None
         # Anonymous pre-created events cannot be made SDK-safe until a response
         # envelope arrives: the public OpenAI SDK requires response.created first.
         # Buffer them temporarily. Once an envelope arrives, replay only lightweight
@@ -9202,11 +9662,11 @@ async def _normalize_public_responses_stream(
                 return [raw_block]
             return [*synthetic_blocks, format_sse_event(payload)]
 
-        def buffered_pre_created_payloads_to_replay(response_id: str | None) -> list[str]:
+        def take_buffered_output(response_id: str | None) -> list[dict[str, JsonValue]]:
             try:
                 if _pre_created_buffer_has_indexed_lifecycle(pre_created_buffer):
                     return []
-                return _format_legacy_pre_created_payloads(
+                return _legacy_pre_created_replay_payloads(
                     pre_created_buffer,
                     response_id=response_id,
                     seen_text_delta_keys=seen_text_delta_keys,
@@ -9214,32 +9674,48 @@ async def _normalize_public_responses_stream(
             finally:
                 pre_created_buffer.clear()
 
-        def normalize_public_failure_sequence(
-            payload: dict[str, JsonValue],
-            *,
-            reserve_created_sequence: bool,
-        ) -> tuple[dict[str, JsonValue], int | None]:
+        def format_replay(payloads: list[dict[str, JsonValue]], terminal_sequence: int | None = None) -> Iterator[str]:
             nonlocal next_sequence_number
-            sequence_number = payload.get("sequence_number")
-            if isinstance(sequence_number, int) and not isinstance(sequence_number, bool):
-                next_sequence_number = max(next_sequence_number, sequence_number + 1)
-                if (
-                    enforce_openai_sdk_contract
-                    and reserve_created_sequence
-                    and payload.get("type") == "response.failed"
-                ):
-                    return payload, sequence_number - 1
-                return payload, None
-            if enforce_openai_sdk_contract and payload.get("type") == "response.failed":
-                created_sequence_number: int | None = None
-                if reserve_created_sequence:
-                    created_sequence_number = next_sequence_number
-                    next_sequence_number += 1
-                normalized_payload = dict(payload)
-                normalized_payload["sequence_number"] = next_sequence_number
-                next_sequence_number += 1
-                return normalized_payload, created_sequence_number
-            return payload, None
+
+            def _plan_preserving_upstream() -> tuple[list[tuple[dict[str, JsonValue], int]], int, bool]:
+                # Fit synthetic events before the first upstream sequence, even when that sequence is zero.
+                cursor = next_sequence_number if terminal_sequence is None else terminal_sequence - len(payloads)
+                for index, payload in enumerate(payloads):
+                    if (sequence := _public_event_sequence(payload)) is not None:
+                        cursor = sequence - index
+                        break
+                planned: list[tuple[dict[str, JsonValue], int]] = []
+                prev_sequence: int | None = None
+                for payload in payloads:
+                    sequence = _public_event_sequence(payload)
+                    if sequence is None:
+                        # If the failure immediately follows the last delta, there is no slot for a synthetic item.done.
+                        if payload.get("type") == "response.output_item.done" and cursor == terminal_sequence:
+                            continue
+                        sequence = cursor
+                        item = {**payload, "sequence_number": sequence}
+                    else:
+                        item = payload
+                    if prev_sequence is not None and sequence <= prev_sequence:
+                        return [], 0, False
+                    if terminal_sequence is not None and sequence >= terminal_sequence:
+                        return [], 0, False
+                    planned.append((item, sequence))
+                    prev_sequence = sequence
+                    cursor = sequence + 1
+                return planned, cursor, True
+
+            planned, cursor, fits = _plan_preserving_upstream()
+            if not fits:
+                cursor = next_sequence_number
+                planned = []
+                for payload in payloads:
+                    sequence = cursor
+                    planned.append(({**payload, "sequence_number": sequence}, sequence))
+                    cursor = sequence + 1
+            next_sequence_number = max(next_sequence_number, cursor)
+            for payload, _sequence in planned:
+                yield format_sse_event(payload)
 
         async for event_block in stream:
             if event_block.strip() == "data: [DONE]":
@@ -9268,16 +9744,36 @@ async def _normalize_public_responses_stream(
                     yield event_block
                 continue
             parsed_payload = payload
-            if payload.get(SYNTHETIC_TRANSPORT_FAILURE_MARKER) is True:
+            transport_failure = payload.get(SYNTHETIC_TRANSPORT_FAILURE_MARKER) is True
+            if SYNTHETIC_TRANSPORT_FAILURE_MARKER in payload or TRANSPORT_RETRY_EXHAUSTED_MARKER in payload:
                 payload = dict(payload)
                 payload.pop(SYNTHETIC_TRANSPORT_FAILURE_MARKER, None)
-                if preserve_native_failure_lifecycle:
-                    await _close_responses_stream_best_effort(stream, action="native transport failure")
-                    raise ProxyResponseError(
-                        502,
-                        openai_error("stream_incomplete", "Native upstream transport ended before a terminal event"),
-                        failure_phase="upstream",
-                    )
+                payload.pop(TRANSPORT_RETRY_EXHAUSTED_MARKER, None)
+            confirmed_give_up = isinstance(event_block, TransportRetryExhaustedSse)
+            if preserve_native_failure_lifecycle and confirmed_give_up and allow_confirmed_transport_give_up:
+                await _close_responses_stream_best_effort(stream, action="native transport retry exhaustion")
+                response = payload.get("response")
+                nested_error = response.get("error") if is_json_mapping(response) else None
+                error = _parse_error_envelope({"error": nested_error}).error
+                event = response_failed_event(
+                    error.code if error and error.code else "stream_incomplete",
+                    error.message
+                    if error and error.message
+                    else "Native upstream transport ended before a terminal event",
+                    error.type if error and error.type else "server_error",
+                    response_id=native_response_id or _response_id_from_event_payload(payload),
+                    error_param=error.param_state if error else None,
+                )
+                _apply_error_metadata(event["response"]["error"], error)
+                yield TransportRetryExhaustedSse(format_sse_event(event))
+                return
+            if preserve_native_failure_lifecycle and (transport_failure or confirmed_give_up):
+                await _close_responses_stream_best_effort(stream, action="native transport failure")
+                raise ProxyResponseError(
+                    502,
+                    openai_error("stream_incomplete", "Native upstream transport ended before a terminal event"),
+                    failure_phase="upstream",
+                )
             raw_event_type = payload.get("type")
             if (
                 enforce_openai_sdk_contract
@@ -9305,20 +9801,49 @@ async def _normalize_public_responses_stream(
             if normalized_payload is None:
                 continue
             event_type = classify_event_type(normalized_payload)
+            if enforce_openai_sdk_contract and event_type == "codex_lb.warning":
+                yield format_sse_event(normalized_payload)
+                continue
+            converted_error = enforce_openai_sdk_contract and event_type == "error"
+            if converted_error:
+                if response_id_from_payload(normalized_payload) is None:
+                    pre_created_buffer.clear()
+                normalized_payload = _public_response_failed_payload_from_error(normalized_payload)
+                event_type = "response.failed"
             synthetic_created = None
             if (
                 enforce_openai_sdk_contract
                 and not created_emitted
                 and isinstance(event_type, str)
-                and event_type != "response.created"
+                and event_type not in {"response.created", "error"}
             ):
                 synthetic_created = _synthetic_response_created_envelope(normalized_payload)
-            normalized_payload, synthetic_created_sequence = normalize_public_failure_sequence(
-                normalized_payload,
-                reserve_created_sequence=synthetic_created is not None,
-            )
-            if synthetic_created is not None and synthetic_created_sequence is not None:
-                synthetic_created["sequence_number"] = synthetic_created_sequence
+            sequence = _public_event_sequence(parsed_payload)
+            if synthetic_created is not None:
+                response_id = _response_id_from_event_payload(synthetic_created)
+                buffered_output = take_buffered_output(response_id)
+                if event_type == "response.failed" or buffered_output:
+                    synthetic_created.pop("sequence_number", None)
+                    for block in format_replay([synthetic_created, *buffered_output], sequence):
+                        yield block
+                else:
+                    yield format_sse_event(synthetic_created)
+                created_emitted = True
+            if preserve_native_failure_lifecycle and native_response_id is None:
+                if event_type == "response.created":
+                    native_response_id = _response_id_from_event_payload(normalized_payload)
+                elif synthetic_created is not None:
+                    native_response_id = _response_id_from_event_payload(synthetic_created)
+            if enforce_openai_sdk_contract and event_type == "response.failed":
+                if sequence is not None and sequence < next_sequence_number:
+                    sequence = next_sequence_number
+                if sequence is not None and _public_event_sequence(normalized_payload) != sequence:
+                    normalized_payload = {**normalized_payload, "sequence_number": sequence}
+                if sequence is None:
+                    sequence = next_sequence_number
+                    normalized_payload = {**normalized_payload, "sequence_number": sequence}
+            if sequence is not None:
+                next_sequence_number = max(next_sequence_number, sequence + 1)
             if not enforce_openai_sdk_contract and event_type in {"error", "response.failed"}:
                 terminal_seen = True
                 if normalized_payload is parsed_payload:
@@ -9332,17 +9857,11 @@ async def _normalize_public_responses_stream(
                     created_emitted = True
                     yield format_sse_event(normalized_payload)
                     response_id = _response_id_from_event_payload(normalized_payload)
-                    for formatted_payload in buffered_pre_created_payloads_to_replay(response_id):
-                        yield formatted_payload
+                    for block in format_replay(take_buffered_output(response_id)):
+                        yield block
                     continue
 
-                if synthetic_created is not None:
-                    yield format_sse_event(synthetic_created)
-                    created_emitted = True
-                    response_id = _response_id_from_event_payload(synthetic_created)
-                    for formatted_payload in buffered_pre_created_payloads_to_replay(response_id):
-                        yield formatted_payload
-                elif _should_buffer_public_pre_created_event(event_type):
+                if _should_buffer_public_pre_created_event(event_type):
                     if len(pre_created_buffer) >= _PUBLIC_RESPONSES_PRE_CREATED_BUFFER_LIMIT:
                         error_kind = contract_violation_kind or "upstream_stream_truncated"
                         for formatted_payload in _public_response_failed_event_blocks(
@@ -9355,14 +9874,6 @@ async def _normalize_public_responses_stream(
                     pre_created_buffer.append(normalized_payload)
                     continue
                 elif event_type in _PUBLIC_RESPONSE_STREAM_TERMINAL_TYPES:
-                    if event_type == "error":
-                        for formatted_payload in _public_response_failed_event_blocks_from_error(
-                            normalized_payload,
-                            include_created=True,
-                            sequence_number=next_sequence_number,
-                        ):
-                            yield formatted_payload
-                        return
                     error_kind = contract_violation_kind or "upstream_stream_truncated"
                     for formatted_payload in _public_response_failed_event_blocks(
                         error_kind,
@@ -9371,15 +9882,6 @@ async def _normalize_public_responses_stream(
                     ):
                         yield formatted_payload
                     return
-
-            if enforce_openai_sdk_contract and event_type == "error":
-                for formatted_payload in _public_response_failed_event_blocks_from_error(
-                    normalized_payload,
-                    include_created=not created_emitted,
-                    sequence_number=next_sequence_number,
-                ):
-                    yield formatted_payload
-                return
 
             _collect_output_item_event(normalized_payload, output_items)
             if event_type == "response.output_text.delta":
@@ -9400,6 +9902,8 @@ async def _normalize_public_responses_stream(
                 yield formatted_payload
             if isinstance(event_type, str) and event_type in _PUBLIC_RESPONSE_STREAM_TERMINAL_TYPES:
                 terminal_seen = True
+                if converted_error:
+                    return
         if terminal_seen:
             if not done_seen and not enforce_openai_sdk_contract:
                 yield "data: [DONE]\n\n"
@@ -9471,12 +9975,7 @@ def _public_response_failed_event_blocks(
     return blocks
 
 
-def _public_response_failed_event_blocks_from_error(
-    payload: dict[str, JsonValue],
-    *,
-    include_created: bool,
-    sequence_number: int,
-) -> list[str]:
+def _public_response_failed_payload_from_error(payload: dict[str, JsonValue]) -> dict[str, JsonValue]:
     envelope = _parse_event_error_envelope(payload)
     error = envelope.error
     if error is None:
@@ -9492,25 +9991,16 @@ def _public_response_failed_event_blocks_from_error(
         raw_error_type = payload.get("error_type")
         if isinstance(raw_error_type, str) and raw_error_type.strip():
             error_type = raw_error_type.strip()
-    failed_payload = cast(
+    return cast(
         dict[str, JsonValue],
         response_failed_event(
             error.code or "upstream_error",
             message or "Upstream error",
             error_type or "server_error",
-            response_id=f"resp_{error.code or 'upstream_error'}",
+            response_id=response_id_from_payload(payload) or f"resp_{error.code or 'upstream_error'}",
             error_param=error.param_state,
         ),
     )
-    failed_payload["sequence_number"] = sequence_number + int(include_created)
-    blocks: list[str] = []
-    if include_created:
-        synthetic_created = _synthetic_response_created_envelope(failed_payload)
-        if synthetic_created is not None:
-            synthetic_created["sequence_number"] = sequence_number
-            blocks.append(format_sse_event(synthetic_created))
-    blocks.append(format_sse_event(failed_payload))
-    return blocks
 
 
 _REPLAYABLE_PUBLIC_PRE_CREATED_EVENT_TYPES = frozenset(
@@ -9543,15 +10033,15 @@ def _pre_created_buffer_has_indexed_lifecycle(payloads: list[dict[str, JsonValue
     return False
 
 
-def _format_legacy_pre_created_payloads(
+def _legacy_pre_created_replay_payloads(
     payloads: list[dict[str, JsonValue]],
     *,
     response_id: str | None,
     seen_text_delta_keys: set[tuple[str | None, int | None]],
-) -> list[str]:
-    formatted: list[str] = []
+) -> list[dict[str, JsonValue]]:
+    replay_payloads: list[dict[str, JsonValue]] = []
     if not payloads:
-        return formatted
+        return replay_payloads
 
     item_id = _synthetic_pre_created_item_id(response_id)
     output_index = 0
@@ -9560,7 +10050,7 @@ def _format_legacy_pre_created_payloads(
     text_parts: list[str] = []
     final_text: str | None = None
 
-    def open_text_item(sequence_number: int) -> None:
+    def open_text_item() -> None:
         nonlocal text_item_opened
         if text_item_opened:
             return
@@ -9568,7 +10058,6 @@ def _format_legacy_pre_created_payloads(
             dict[str, JsonValue],
             {
                 "type": "response.output_item.added",
-                "sequence_number": sequence_number,
                 "output_index": output_index,
                 "item": {
                     "id": item_id,
@@ -9579,72 +10068,66 @@ def _format_legacy_pre_created_payloads(
                 },
             },
         )
-        formatted.append(format_sse_event(output_item_added))
+        replay_payloads.append(output_item_added)
         content_part_added = cast(
             dict[str, JsonValue],
             {
                 "type": "response.content_part.added",
-                "sequence_number": sequence_number,
                 "output_index": output_index,
                 "content_index": content_index,
                 "item_id": item_id,
                 "part": {"type": "output_text", "text": ""},
             },
         )
-        formatted.append(format_sse_event(content_part_added))
+        replay_payloads.append(content_part_added)
         text_item_opened = True
 
-    sequence_number = 0
     for payload in payloads:
         event_type = payload.get("type")
         if not isinstance(event_type, str) or event_type not in _REPLAYABLE_PUBLIC_PRE_CREATED_EVENT_TYPES:
             continue
-        sequence_number = _payload_sequence_number(payload, sequence_number + 1)
         if event_type in {"response.output_text.delta", "response.refusal.delta"}:
             delta = payload.get("delta")
             if not isinstance(delta, str):
                 continue
-            open_text_item(sequence_number)
+            open_text_item()
             text_parts.append(delta)
             normalized = dict(payload)
-            normalized["sequence_number"] = sequence_number
             normalized["output_index"] = output_index
             normalized["content_index"] = content_index
             normalized["item_id"] = item_id
             normalized.setdefault("logprobs", [])
-            formatted.append(format_sse_event(normalized))
+            replay_payloads.append(normalized)
             seen_text_delta_keys.add((item_id, output_index))
             continue
         if event_type in {"response.output_text.done", "response.refusal.done"}:
             text = payload.get("text")
             if not isinstance(text, str):
                 text = "".join(text_parts)
-            open_text_item(sequence_number)
+            open_text_item()
             final_text = text
             normalized = dict(payload)
-            normalized["sequence_number"] = sequence_number
             normalized["output_index"] = output_index
             normalized["content_index"] = content_index
             normalized["item_id"] = item_id
             normalized.setdefault("logprobs", [])
-            formatted.append(format_sse_event(normalized))
+            replay_payloads.append(normalized)
             continue
         part = payload.get("part")
         if is_json_mapping(part) and part.get("type") in _PUBLIC_RESPONSE_TEXT_PART_TYPES:
             text = part.get("text")
             if isinstance(text, str):
                 final_text = text
-            open_text_item(sequence_number)
+            open_text_item()
             normalized = dict(payload)
-            normalized["sequence_number"] = sequence_number
             normalized["output_index"] = output_index
             normalized["content_index"] = content_index
             normalized["item_id"] = item_id
-            formatted.append(format_sse_event(normalized))
+            replay_payloads.append(normalized)
         else:
             # Preserve legacy unindexed non-text content_part.done events for
             # raw SSE clients. They are not used to assemble SDK output.
-            formatted.append(format_sse_event(payload))
+            replay_payloads.append(payload)
 
     if text_item_opened:
         seen_text_delta_keys.add((None, output_index))
@@ -9653,7 +10136,6 @@ def _format_legacy_pre_created_payloads(
             dict[str, JsonValue],
             {
                 "type": "response.output_item.done",
-                "sequence_number": sequence_number + 1,
                 "output_index": output_index,
                 "item": {
                     "id": item_id,
@@ -9664,13 +10146,13 @@ def _format_legacy_pre_created_payloads(
                 },
             },
         )
-        formatted.append(format_sse_event(output_item_done))
-    return formatted
+        replay_payloads.append(output_item_done)
+    return replay_payloads
 
 
-def _payload_sequence_number(payload: Mapping[str, JsonValue], fallback: int) -> int:
-    sequence_number = payload.get("sequence_number")
-    return sequence_number if isinstance(sequence_number, int) else fallback
+def _public_event_sequence(payload: Mapping[str, JsonValue]) -> int | None:
+    sequence = payload.get("sequence_number")
+    return sequence if isinstance(sequence, int) and not isinstance(sequence, bool) else None
 
 
 def _response_id_from_event_payload(payload: Mapping[str, JsonValue]) -> str | None:
@@ -9728,6 +10210,7 @@ def _normalize_public_stream_payload(
         enforce_openai_sdk_contract
         and isinstance(event_type, str)
         and event_type != "error"
+        and event_type != "codex_lb.warning"
         and not event_type.startswith("response.")
     ):
         return None, None

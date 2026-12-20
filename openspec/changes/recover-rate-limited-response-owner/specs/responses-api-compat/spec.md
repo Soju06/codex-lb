@@ -20,7 +20,7 @@ For verified HTTP bridge full resends after owner loss, the projection MUST remo
 
 ### Requirement: Nonportable owner recovery explains how to continue
 
-After rejecting a verified-prefix full resend for account-scoped input, the HTTP bridge MUST use its pre-visible `502 previous_response_owner_unavailable` message to explain that the turn cannot move and advise waiting for the owner or starting a new thread from a conversation fork. The message MUST omit account identity, reset time, and rejected input. Status, code, retry metadata, and dispatch rules MUST be preserved.
+After rejecting a verified-prefix full resend for account-scoped input, the HTTP bridge MUST use its pre-visible `502 previous_response_owner_unavailable` message to explain that the turn cannot move and advise waiting for the owner or starting a new thread from a conversation fork. The message MUST omit account identity, reset time, and rejected input. Status, code, retry metadata, and dispatch rules MUST be preserved. This refusal MUST preserve the client anchor.
 
 #### Scenario: An unavailable owner has nonportable retained history
 

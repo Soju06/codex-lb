@@ -24,3 +24,9 @@
 - [x] Keep recovery guidance after an owner-preserving model transition without changing routing.
 - [x] Restore the original always-WebSocket regression and verify smart routing separately. All 16 targeted cases and all 84 selected bridge regressions passed.
 - [x] Verify the relative routing documentation link and its requirement anchor.
+
+## 5. PR review follow-up
+
+- [x] Reproduce the replacement of the guided 502 by 404 on both local and owner-forward recovery paths, and the strict MkDocs link failure.
+- [x] Keep the owner anchor for a verified nonportable full resend and confirm guided 502 on repeats while explicit delta retirement still returns 404.
+- [x] Use the public source link for the routing guide and verify strict MkDocs, focused regressions, Ruff and OpenSpec. All 20 focused tests passed.

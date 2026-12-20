@@ -11669,6 +11669,47 @@ async def test_http_bridge_rate_limited_owner_preserves_reset_and_recovers_full_
                 assert "forking the conversation" not in error["message"]
             assert replacement_upstream.sent_text == [], case
 
+        anchored_owner_bound_resend = {
+            **resend_body,
+            "previous_response_id": "resp_reset_owner_1",
+            "input": protected_histories["owner-bound-agent-message"],
+        }
+        owner_dispatches = len(owner_upstream.sent_text)
+        with monkeypatch.context() as forward_patch:
+            if path == "/backend-api/codex/responses":
+                service = get_proxy_service_for_app(app_instance)
+                create_session = service._get_or_create_http_bridge_session
+
+                async def forward_then_select(key, **kwargs):
+                    if kwargs["allow_forward_to_owner"]:
+                        return proxy_module._HTTPBridgeOwnerForward("remote-owner", "http://unused", key)
+                    return await create_session(key, **kwargs)
+
+                async def unreachable_owner(**kwargs):
+                    raise http_bridge_owner_forwarding_module._OwnerForwardRequestError(
+                        proxy_module.ProxyResponseError(
+                            502, proxy_module.openai_error("bridge_owner_unreachable", "Owner unreachable")
+                        ),
+                        outcome=http_bridge_owner_forwarding_module._OwnerForwardOutcome.NOT_DISPATCHED,
+                    )
+                    yield ""  # pragma: no cover
+
+                forward_patch.setattr(service, "_get_or_create_http_bridge_session", forward_then_select)
+                forward_patch.setattr(service, "_forward_http_bridge_request_to_owner", unreachable_owner)
+
+            for _ in range(2):
+                refused = await async_client.post(path, headers=headers, json=anchored_owner_bound_resend)
+                assert refused.status_code == 502, refused.text
+                error = refused.json()["error"]
+                assert error["code"] == "previous_response_owner_unavailable"
+                assert "Wait for the owner to become available" in error["message"]
+                assert "forking the conversation" in error["message"]
+                assert len(owner_upstream.sent_text) == owner_dispatches
+                assert replacement_upstream.sent_text == []
+            if path == "/backend-api/codex/responses":
+                assert "event=previous_response_recover_local" in caplog.text
+        assert "dead_anchor_owner_retired" not in caplog.text
+
         changed_model = await async_client.post(
             path,
             headers={key: value for key, value in headers.items() if key != "x-codex-turn-state"},

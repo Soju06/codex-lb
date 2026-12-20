@@ -11447,8 +11447,9 @@ async def test_v1_responses_http_bridge_keeps_policy_conflict_for_an_available_o
 @pytest.mark.parametrize("path", ["/v1/responses", "/backend-api/codex/responses"])
 @pytest.mark.parametrize("reset_field", ["resets_at", "resets_in_seconds"])
 @pytest.mark.parametrize("client_anchor", [False, True], ids=["proxy-injected", "client-supplied"])
-async def test_http_bridge_usage_limit_preserves_reset_and_retires_unavailable_owner(
-    async_client, app_instance, monkeypatch, caplog, path, reset_field, client_anchor
+@pytest.mark.parametrize("transport_policy", ["always_websocket", "smart"])
+async def test_http_bridge_rate_limited_owner_preserves_reset_and_recovers_full_resend(
+    async_client, app_instance, monkeypatch, caplog, path, reset_field, client_anchor, transport_policy
 ):
     """Persist a long quota reset and recover on a verified full resend.
 
@@ -11457,7 +11458,10 @@ async def test_http_bridge_usage_limit_preserves_reset_and_retires_unavailable_o
     follow-up fails closed while preserving the upstream reset horizon.
     In both cases a verified full resend reaches a healthy replacement.
     """
-    _install_bridge_settings(monkeypatch, enabled=True)
+    dashboard = _make_dashboard_settings()
+    dashboard.http_downstream_transport_policy = transport_policy
+    encrypted_calls = transport_policy == "smart"
+    _install_proxy_settings(monkeypatch, app_settings=_make_app_settings(enabled=True), dashboard_settings=dashboard)
     now = 2_000_000_000.0
     reset_at = 2_000_432_000
     monkeypatch.setattr("time.time", lambda: now)
@@ -11505,25 +11509,56 @@ async def test_http_bridge_usage_limit_preserves_reset_and_retires_unavailable_o
     monkeypatch.setattr(proxy_module, "connect_responses_websocket", connect)
     headers = {"session_id": "reset-session", "thread-id": "reset-thread"}
     first_input = [{"role": "user", "content": [{"type": "input_text", "text": "hello"}]}]
+    guard_case = encrypted_calls and not client_anchor and reset_field == "resets_at"
+    key_scope_case = guard_case and path == "/v1/responses"
+    if key_scope_case:
+        settings = await async_client.put("/api/settings", json={"apiKeyAuthEnabled": True})
+        assert settings.status_code == 200
+        key_response = await async_client.post(
+            "/api/api-keys/",
+            json={
+                "name": "owner-replay",
+                "assignedAccountIds": [owner_id],
+                "limits": [{"limitType": "total_tokens", "limitWindow": "daily", "maxValue": 1_000_000}],
+            },
+        )
+        assert key_response.status_code == 200
+        api_key = key_response.json()
+        headers["Authorization"] = f"Bearer {api_key['key']}"
+
+    caplog.set_level(logging.INFO, logger="app.modules.proxy.service")
     body = {"model": "gpt-5.1", "instructions": "Return exactly OK.", "input": first_input, "stream": True}
     first, first_headers = await _collect_sse_events_with_headers(async_client, path, json_body=body, headers=headers)
     assert first[-1]["response"]["id"] == "resp_reset_owner_1"
+    expected_admission = "smart_session" if encrypted_calls else "always_websocket"
+    assert f"stage=admission reason={expected_admission}" in caplog.text
     headers["x-codex-turn-state"] = first_headers["x-codex-turn-state"]
 
     replacement_id = await _import_account(async_client, "acc_reset_replacement", "reset-replacement@example.com")
     replacement = await _get_account(replacement_id)
+    if key_scope_case:
+        key_path = f"/api/api-keys/{api_key['id']}"
+        scope = await async_client.patch(key_path, json={"assignedAccountIds": [owner_id, replacement_id]})
+        assert scope.status_code == 200
     # A delta-only continuation fails closed under the full-resend proof gate,
     # while preserving the owner's upstream reset horizon; a verified full
     # resend then retires that unavailable owner within the same request.
     failed = await async_client.post(path, json={**body, "input": "continue"}, headers=headers)
-    assert failed.status_code == 502
-    assert failed.json()["error"]["code"] == "stream_incomplete"
-    limited = await _get_account(owner_id)
+    if key_scope_case:
+        assert failed.status_code == 429
+        assert failed.json()["error"]["code"] == "usage_limit_reached"
+    else:
+        assert failed.status_code == 502
+        assert failed.json()["error"]["code"] == "stream_incomplete"
+    async with asyncio.timeout(_TEST_SYNC_TIMEOUT_SECONDS):
+        limited = await _get_account(owner_id)
+        while limited.status != AccountStatus.RATE_LIMITED:
+            await asyncio.sleep(0.01)
+            limited = await _get_account(owner_id)
     assert limited.status == AccountStatus.RATE_LIMITED
     assert limited.reset_at == reset_at
 
-    caplog.set_level(logging.INFO, logger="app.modules.proxy.service")
-    if client_anchor:
+    if client_anchor and not encrypted_calls:
         explicit = await async_client.post(
             path,
             json={**body, "input": "continue", "previous_response_id": "resp_reset_owner_1"},
@@ -11534,9 +11569,21 @@ async def test_http_bridge_usage_limit_preserves_reset_and_retires_unavailable_o
         assert replacement_upstream.sent_text == []
         assert any("dead_anchor_owner_retired" in record.getMessage() for record in caplog.records)
     else:
+        if key_scope_case:
+            # Close the first socket after the keyed quota failure so the next
+            # HTTP request exercises selection instead of racing its reader.
+            service = get_proxy_service_for_app(app_instance)
+            assert await service.drain_persistence_tasks(timeout_seconds=_TEST_SYNC_TIMEOUT_SECONDS)
+            async with service._http_bridge_lock:
+                owner_sessions = [
+                    session for session in service._http_bridge_sessions.values() if session.account.id == owner_id
+                ]
+            for session in owner_sessions:
+                await service._close_http_bridge_session(session)
         delta_only = await async_client.post(path, json={**body, "input": "continue"}, headers=headers)
         assert delta_only.status_code == 502
         assert delta_only.json()["error"]["code"] == "previous_response_owner_unavailable"
+        assert "forking the conversation" not in delta_only.json()["error"]["message"]
         assert replacement_upstream.sent_text == []
         assert not any("owner_retired_on_request" in record.getMessage() for record in caplog.records)
 
@@ -11545,16 +11592,147 @@ async def test_http_bridge_usage_limit_preserves_reset_and_retires_unavailable_o
         {"role": "assistant", "content": [{"type": "output_text", "text": "OK"}]},
         {"role": "user", "content": [{"type": "input_text", "text": "continue"}]},
     ]
-    resumed = await _collect_sse_events(async_client, path, json_body={**body, "input": history}, headers=headers)
+    tool_items = [
+        {"type": "function_call", "status": "completed", "call_id": "call_fn", "name": "inspect", "arguments": "{}"},
+        {"type": "function_call_output", "call_id": "call_fn", "output": "function result"},
+        {
+            "type": "custom_tool_call",
+            "status": "completed",
+            "call_id": "call_custom",
+            "name": "patch",
+            "input": "patch",
+        },
+        {"type": "custom_tool_call_output", "call_id": "call_custom", "output": "custom result"},
+    ]
+    resend_body = {**body, "input": history}
+    if encrypted_calls:
+        encrypted_tool_items = [
+            {**item, "id": f"item_{index}", "encrypted_content": "opaque-copy"}
+            if item["type"].endswith("_call")
+            else item
+            for index, item in enumerate(tool_items)
+        ]
+        resend_body["input"] = [
+            *first_input,
+            {"type": "reasoning", "encrypted_content": "opaque-reasoning", "summary": []},
+            *encrypted_tool_items,
+            *history[1:],
+        ]
+        history = [*first_input, *tool_items, *history[1:]]
+        if client_anchor:
+            resend_body["previous_response_id"] = "resp_reset_owner_1"
+
+    if guard_case:
+        protected_histories = {
+            "different-prefix": [{"role": "user", "content": "a different chain"}, *resend_body["input"][1:]],
+            "missing-plaintext": [
+                {key: value for key, value in item.items() if key != "arguments"}
+                if item.get("type") == "function_call"
+                else item
+                for item in resend_body["input"]
+            ],
+            "no-output-pair": [item for item in resend_body["input"] if item.get("type") != "function_call_output"],
+            "nonportable-metadata": [
+                {**item, "internal_chat_message_metadata_passthrough": {"turn_id": "turn_1", "create_time": 1}}
+                if item.get("type") == "function_call"
+                else item
+                for item in resend_body["input"]
+            ],
+            "namespace": [
+                {**item, "namespace": "unclassified"} if item.get("type") == "function_call" else item
+                for item in resend_body["input"]
+            ],
+            "configuration-update": [
+                *resend_body["input"][:-1],
+                {"type": "configuration_update", "reasoning": {"effort": "medium"}},
+                resend_body["input"][-1],
+            ],
+            "owner-bound-agent-message": [
+                *resend_body["input"],
+                {
+                    "type": "agent_message",
+                    "author": "worker",
+                    "recipient": "parent",
+                    "content": [{"type": "input_text", "text": "result"}],
+                },
+            ],
+        }
+        for case, protected_history in protected_histories.items():
+            refused = await async_client.post(path, headers=headers, json={**resend_body, "input": protected_history})
+            assert refused.status_code == 502, case
+            error = refused.json()["error"]
+            assert error["code"] == "previous_response_owner_unavailable", case
+            if case in {"namespace", "nonportable-metadata", "owner-bound-agent-message", "missing-plaintext"}:
+                assert "Wait for the owner to become available" in error["message"], case
+                assert "forking the conversation" in error["message"], case
+            if case == "different-prefix":
+                assert "forking the conversation" not in error["message"]
+            assert replacement_upstream.sent_text == [], case
+
+        changed_model = await async_client.post(
+            path,
+            headers={key: value for key, value in headers.items() if key != "x-codex-turn-state"},
+            json={**resend_body, "model": "gpt-5.2", "input": protected_histories["owner-bound-agent-message"]},
+        )
+        assert changed_model.status_code == 502, changed_model.text
+        assert "event=model_transition_isolated" in caplog.text
+        error = changed_model.json()["error"]
+        assert error["code"] == "previous_response_owner_unavailable"
+        assert "Wait for the owner to become available" in error["message"]
+        assert "forking the conversation" in error["message"]
+        assert replacement_upstream.sent_text == []
+
+        pause = await async_client.post(f"/api/accounts/{replacement_id}/pause")
+        assert pause.status_code == 200
+        unavailable = await async_client.post(path, headers=headers, json=resend_body)
+        assert unavailable.status_code == 503
+        assert replacement_upstream.sent_text == []
+        reactivate = await async_client.post(f"/api/accounts/{replacement_id}/reactivate")
+        assert reactivate.status_code == 200
+
+    if key_scope_case:
+        scope = await async_client.patch(key_path, json={"assignedAccountIds": [owner_id]})
+        assert scope.status_code == 200
+        disallowed = await async_client.post(path, headers=headers, json=resend_body)
+        assert disallowed.status_code == 503
+        assert replacement_upstream.sent_text == []
+        scope = await async_client.patch(key_path, json={"assignedAccountIds": [owner_id, replacement_id]})
+        assert scope.status_code == 200
+
+    owner_dispatches_before_recovery = len(owner_upstream.sent_text)
+    if not key_scope_case:
+        assert owner_dispatches_before_recovery == 2
+    resumed, resumed_headers = await _collect_sse_events_with_headers(
+        async_client, path, json_body=resend_body, headers=headers
+    )
     assert resumed[-1]["response"]["id"] == "resp_reset_replacement_1"
     assert connected_accounts[-1] == replacement.chatgpt_account_id
-    assert len(owner_upstream.sent_text) == 2
+    assert len(owner_upstream.sent_text) == owner_dispatches_before_recovery
+    assert len(replacement_upstream.sent_text) == 1
     assert json.loads(replacement_upstream.sent_text[0])["input"] == history
     assert "previous_response_id" not in json.loads(replacement_upstream.sent_text[0])
     if not client_anchor:
         assert any("owner_unavailable_fresh_resend" in record.getMessage() for record in caplog.records)
+    if encrypted_calls:
+        follow_up = await _collect_sse_events(
+            async_client,
+            path,
+            json_body={**body, "input": "next", "previous_response_id": "resp_reset_replacement_1"},
+            headers={**headers, "x-codex-turn-state": resumed_headers["x-codex-turn-state"]},
+        )
+        assert follow_up[-1]["response"]["id"] == "resp_reset_replacement_2"
+        assert len(replacement_upstream.sent_text) == 2
+        assert json.loads(replacement_upstream.sent_text[1])["previous_response_id"] == "resp_reset_replacement_1"
     async with SessionLocal() as session:
         rows = (await session.execute(select(HttpBridgeSessionRecord))).scalars().all()
+        if key_scope_case:
+            reservation_statuses = (
+                await session.scalars(
+                    select(ApiKeyUsageReservation.status).where(ApiKeyUsageReservation.api_key_id == api_key["id"])
+                )
+            ).all()
+            assert reservation_statuses.count("finalized") == 3
+            assert "reserved" not in reservation_statuses
     assert any(row.account_id == replacement_id for row in rows)
 
 

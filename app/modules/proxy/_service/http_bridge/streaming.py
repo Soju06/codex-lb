@@ -563,6 +563,7 @@ class _VerifiedDurableFullResend:
             replay_projection = project_responses_input_for_account_neutral_fresh_replay(
                 input_items,
                 stored_count=stored_count,
+                strip_encrypted_client_tool_calls=True,
                 # Classification only, mirroring classify_durable_full_resend:
                 # inline Responses-Lite developer IDs must remain visible until
                 # the exact-manifest check rejects response-owned messages.
@@ -2123,6 +2124,7 @@ class _HTTPBridgeStreamingMixin:
             replay_projection = project_responses_input_for_account_neutral_fresh_replay(
                 raw_input_items,
                 stored_count=stored_count,
+                strip_encrypted_client_tool_calls=True,
                 # Classification only: inline Responses-Lite developer IDs
                 # must remain visible until the exact-manifest check rejects
                 # response-owned messages. Cross-account replay uses the
@@ -2151,6 +2153,7 @@ class _HTTPBridgeStreamingMixin:
             replay_projection = project_responses_input_for_account_neutral_fresh_replay(
                 cast(list[JsonValue], payload.input),
                 stored_count=durable_full_resend_anchor_count,
+                strip_encrypted_client_tool_calls=True,
             )
             if replay_projection is not None:
                 durable_full_resend_fresh_payload = _http_bridge_payload_without_previous_response_id(
@@ -2823,6 +2826,7 @@ class _HTTPBridgeStreamingMixin:
                 eligibility_projection = project_responses_input_for_account_neutral_fresh_replay(
                     cast(list[JsonValue], payload.input),
                     stored_count=durable_full_resend_anchor_count,
+                    strip_encrypted_client_tool_calls=True,
                     preserve_developer_message_ids=True,
                     hoisted_instruction_positions=payload._codex_lb_hoisted_instruction_positions,
                 )
@@ -2864,6 +2868,7 @@ class _HTTPBridgeStreamingMixin:
                 replay_projection = project_responses_input_for_account_neutral_fresh_replay(
                     cast(list[JsonValue], payload.input),
                     stored_count=durable_full_resend_anchor_count,
+                    strip_encrypted_client_tool_calls=True,
                 )
                 if replay_projection is None:
                     return "account_scoped_input"
@@ -3134,6 +3139,18 @@ class _HTTPBridgeStreamingMixin:
             if rejection is None:
                 return True
             record_account_neutral_replay_rejection(rejection)
+            anchor_lookup = durable_lookup or durable_model_transition_lookup
+            if (
+                rejection == "account_scoped_input"
+                and anchor_lookup is not None
+                and anchor_lookup.account_id is not None
+                and anchor_lookup.account_id == request_state.preferred_account_id
+            ):
+                exc.payload["error"]["message"] = (
+                    "The previous response owner is unavailable and this turn cannot be moved. "
+                    "Wait for the owner to become available (for example, after a quota reset), "
+                    "or start a new thread by forking the conversation."
+                )
             return False
 
         def switch_to_account_neutral_replay(

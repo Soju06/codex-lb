@@ -15,6 +15,8 @@ from __future__ import annotations
 import sqlalchemy as sa
 from alembic import op
 
+from app.db.migration_indexes import create_mysql_index, is_mysql
+
 revision = "20261212_060000_add_request_logs_model_source_deleted_index"
 down_revision = "20261212_050000_usage_response_time"
 branch_labels = None
@@ -39,6 +41,14 @@ def _drop_invalid_postgres_index(index_name: str) -> None:
 
 def upgrade() -> None:
     bind = op.get_bind()
+    if is_mysql(bind):
+        create_mysql_index(
+            bind,
+            index_name=_INDEX_NAME,
+            table_name=_TABLE_NAME,
+            columns_sql="`model_source_id`, `deleted_at`",
+        )
+        return
     if bind.dialect.name == "postgresql":
         with op.get_context().autocommit_block():
             _drop_invalid_postgres_index(_INDEX_NAME)

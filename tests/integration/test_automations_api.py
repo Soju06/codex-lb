@@ -6239,7 +6239,8 @@ async def test_automations_scheduler_keeps_pinned_owner_window_across_raise_and_
     real_wait_for = asyncio.wait_for
 
     async def _recording_wait_for(awaitable, timeout):
-        compact_timeouts.append(timeout)
+        if getattr(awaitable, "cr_code", None) is _fake_compact.__code__:
+            compact_timeouts.append(timeout)
         return await real_wait_for(awaitable, timeout)
 
     monkeypatch.setattr("app.modules.automations.service.core_compact_responses", _fake_compact)

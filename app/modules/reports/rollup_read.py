@@ -8,7 +8,8 @@ from sqlalchemy import BigInteger, case, cast, func, literal, select, union_all
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.sql.selectable import Subquery
 
-from app.db.models import AccountUsageRollupState, RequestLog, RequestReportHourlyRollup
+from app.db.dialect_sql import epoch_seconds as sql_epoch_seconds
+from app.db.models import AccountUsageRollupState, RequestLog, RequestReportHourlyRollup, RequestReportModel
 from app.modules.accounts.usage_time_rollup import DIMENSION_SENTINEL, conversation_id_expr
 from app.modules.accounts.usage_time_rollup_read import ceil_to_grid, epoch_seconds, floor_to_grid
 from app.modules.reports.filters import MISSING_USERAGENT_GROUP, _normal_traffic_clause
@@ -59,13 +60,13 @@ def report_source(
     watermark_epoch = (
         cast(func.extract("epoch", watermark), BigInteger)
         if session.get_bind().dialect.name == "postgresql"
-        else cast(func.strftime("%s", watermark), BigInteger)
+        else cast(sql_epoch_seconds(watermark), BigInteger)
     )
     r = RequestReportHourlyRollup
     folded_dimensions = [
         _decode(r.account_id).label("account_id"),
         _decode(r.api_key_id).label("api_key_id"),
-        r.model,
+        RequestReportModel.model,
         _decode(r.useragent_group).label("useragent_group"),
         _decode(r.conversation_id).label("conversation_id"),
     ]
@@ -88,6 +89,7 @@ def report_source(
         .join(
             r, (r.bucket_epoch >= w.c.lo_epoch) & (r.bucket_epoch < w.c.hi_epoch) & (r.bucket_epoch < watermark_epoch)
         )
+        .join(RequestReportModel, RequestReportModel.id == r.model_id)
     )
     raw_columns = (
         raw_dimensions[2:4]

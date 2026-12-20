@@ -34,7 +34,7 @@ async def test_accepted_model_names_enter_and_settle_limited_requests(db_setup, 
         assert stored is not None and stored.model == model and stored.status == "finalized"
 
 
-def test_report_model_upgrade_preserves_pruned_legacy_history(migration_url):  # noqa: F811
+def test_report_model_empty_round_trip_and_pruned_history_upgrade(migration_url):  # noqa: F811
     from alembic import command
     from sqlalchemy import create_engine
 
@@ -43,8 +43,12 @@ def test_report_model_upgrade_preserves_pruned_legacy_history(migration_url):  #
 
     url = migration_url
     parent = "20261219_010000_merge_mysql_credit_heads"
-    # Use the real revision chain: ORM metadata lacks migration-only indexes.
-    run_upgrade(url, revision=parent, bootstrap_legacy=False)
+    config = _build_alembic_config(url)
+    # Build the real migration-only indexes and test the empty reversal before
+    # seeding pruned history. Both paths use the same schema replay.
+    run_upgrade(url, revision="head", bootstrap_legacy=False)
+    assert check_schema_drift(url) == ()
+    command.downgrade(config, parent)
     engine = create_engine(to_sync_database_url(url))
     binary = engine.dialect.name in ("mysql", "mariadb")
     names = [("Model", "old-account-a"), ("model", "old-account-b")]
@@ -83,7 +87,6 @@ def test_report_model_upgrade_preserves_pruned_legacy_history(migration_url):  #
                 (model.encode() if binary else model, account, "old-key", "CLI", "old-conversation", 7, 2, 11, 13, 1.25)
                 for model, account in names
             ]
-        config = _build_alembic_config(url)
         if binary:
             with pytest.raises(RuntimeError, match="Populated MySQL model storage is forward-only"):
                 command.downgrade(config, parent)
@@ -100,14 +103,3 @@ def test_report_model_upgrade_preserves_pruned_legacy_history(migration_url):  #
         assert check_schema_drift(url) == ()
     finally:
         engine.dispose()
-
-
-def test_empty_report_model_schema_round_trip(migration_url):  # noqa: F811
-    from alembic import command
-
-    from app.db.migrate import _build_alembic_config, check_schema_drift, run_upgrade
-
-    run_upgrade(migration_url, revision="head", bootstrap_legacy=False)
-    command.downgrade(_build_alembic_config(migration_url), "20261219_010000_merge_mysql_credit_heads")
-    run_upgrade(migration_url, revision="head", bootstrap_legacy=False)
-    assert check_schema_drift(migration_url) == ()

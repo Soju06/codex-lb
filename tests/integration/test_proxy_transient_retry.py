@@ -4469,8 +4469,8 @@ async def test_stream_usage_limit_requests_immediate_refresh_so_pool_reports_exh
     refresh_finished = asyncio.Event()
     run_refresh = usage_updater_module._run_requested_refresh
 
-    async def tracked_refresh(account_id):
-        await run_refresh(account_id)
+    async def tracked_refresh(account_id, **kwargs):
+        await run_refresh(account_id, **kwargs)
         refresh_finished.set()
 
     monkeypatch.setattr(usage_updater_module, "_run_requested_refresh", tracked_refresh)

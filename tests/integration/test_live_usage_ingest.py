@@ -247,7 +247,7 @@ async def test_precise_live_usage_crossing_cap_changes_selection_within_throttle
     ingestor._last_cache_invalidation = live_ingest.time.monotonic()
     try:
         # 10.001 -> 10.003 rounds to the same 2-decimal fingerprint but crosses the cap.
-        ingestor._last_write[account_id] = (primary_snapshot(10.001), live_ingest.time.monotonic())
+        ingestor._last_write[account_id] = (primary_snapshot(10.001), live_ingest.time.monotonic(), utcnow())
         ingestor.publish(primary_snapshot(10.003), account_id=account_id)
         await ingestor._ingest(ingestor._queue.get_nowait())
 

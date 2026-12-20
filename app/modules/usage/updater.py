@@ -1046,9 +1046,13 @@ class UsageUpdater:
         # policy, so it fails closed. Re-read after the fetch in case the policy
         # changed while waiting; disabled accounts keep earlier rows.
         write_placeholders = (
-            standard_data_unavailable
-            or any(window is not None and window.used_percent is None for window in (primary, secondary, monthly))
-        ) and await self._usage_limit_enabled_now(account)
+            not self._bundle_validation_mode
+            and (
+                standard_data_unavailable
+                or any(window is not None and window.used_percent is None for window in (primary, secondary, monthly))
+            )
+            and await self._usage_limit_enabled_now(account)
+        )
         if standard_data_unavailable and not write_placeholders:
             additional_synced = self._additional_usage_repo is not None and payload.additional_rate_limits is not None
             return AccountRefreshResult(usage_written=additional_synced)
@@ -1166,7 +1170,7 @@ class UsageUpdater:
         )
 
     async def _usage_limit_enabled_now(self, account: Account) -> bool:
-        if self._accounts_repo is None:
+        if self._accounts_repo is None or self._bundle_validation_mode:
             return bool(account.usage_limit_enabled)
         try:
             current = await self._accounts_repo.get_by_id_fresh(account.id)

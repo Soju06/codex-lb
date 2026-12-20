@@ -5151,9 +5151,9 @@ def _install_pinned_websocket(
     ("blocked_state", "expected_error_code", "reauth_expiry_offset"),
     [
         (AccountUsageLimitState.REACHED, "account_usage_limit_reached", None),
-        (None, "previous_response_owner_unavailable", None),
+        (None, "preferred_account_unavailable", None),
         (AccountUsageLimitState.AVAILABLE, None, 60),
-        (AccountUsageLimitState.AVAILABLE, "previous_response_owner_unavailable", -60),
+        (AccountUsageLimitState.AVAILABLE, "preferred_account_unavailable", -60),
         (AccountUsageLimitState.REACHED, "account_usage_limit_reached", 60),
     ],
 )

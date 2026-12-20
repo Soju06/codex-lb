@@ -360,8 +360,7 @@ class _WarmupMixin:
         active_accounts = [
             account
             for account in accounts
-            if account.status in (AccountStatus.ACTIVE, AccountStatus.REAUTH_REQUIRED)
-            and not reauth_reason_blocks_routing(account.deactivation_reason)
+            if account.status == AccountStatus.ACTIVE and not reauth_reason_blocks_routing(account.deactivation_reason)
         ]
         if api_key is None or not api_key.account_assignment_scope_enabled:
             return active_accounts

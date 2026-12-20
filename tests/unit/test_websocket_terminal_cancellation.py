@@ -2061,7 +2061,7 @@ async def test_scope_cancellation_finalizes_turn_when_connection_lease_release_f
         def release_and_cancel(lock: anyio.Lock) -> None:
             nonlocal expiry_claim_cancelled
             original_release(lock)
-            if lock is not pending_lock:
+            if lock is not pending_lock or expiry_claim_cancelled:
                 return
             assert request_state not in pending_requests
             expiry_claim_cancelled = True

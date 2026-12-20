@@ -190,7 +190,9 @@ async def test_cancelled_http_bridge_stream_retires_before_retry_can_share_upstr
     service._load_balancer.authorize_account_fresh = AsyncMock(
         return_value=OwnerAuthorization(OwnerAuthorizationKind.ALLOWED, AccountUsageLimitState.DISABLED)
     )
-    service._load_balancer.acquire_account_lease = AsyncMock(return_value=cast(Any, object()))
+    service._load_balancer.acquire_account_lease = AsyncMock(
+        return_value=cast(Any, SimpleNamespace(lease_id="lease-cancel-retry-e2e"))
+    )
     service._load_balancer.release_account_lease = AsyncMock()
     service._finalize_websocket_request_state = cast(Any, AsyncMock())
     upstream = _CancelThenRetryUpstreamWebSocket()

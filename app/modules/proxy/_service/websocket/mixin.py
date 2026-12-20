@@ -493,7 +493,10 @@ from app.modules.proxy._service.websocket.helpers import (
 )
 from app.modules.proxy._service.websocket.protocol import _WebSocketServiceProtocol
 from app.modules.proxy.account_cache import get_routing_availability_cache, is_account_routing_unavailable
-from app.modules.proxy.account_eligibility import account_access_token_expires_at
+from app.modules.proxy.account_eligibility import (
+    account_access_token_expires_at,
+    reauth_access_token_is_expired,
+)
 from app.modules.proxy.affinity import (
     _AffinityPolicy,
     _is_synthesized_turn_state,
@@ -562,6 +565,7 @@ from app.modules.proxy.tool_call_dedupe import (
 from app.modules.proxy.tool_call_dedupe import (
     response_id_from_payload as tool_call_response_id_from_payload,
 )
+from app.modules.usage.authorization import OwnerAuthorizationKind
 
 
 def _facade() -> Any:
@@ -1459,7 +1463,33 @@ async def _process_upstream_websocket_transport_end(
     return True
 
 
-async def _authorize_websocket_dispatch_owner(proxy: _WebSocketServiceProtocol, account: Account) -> None:
+class _WebSocketUnavailableAccountError(ProxyResponseError):
+    """Sentinel for pre-dispatch rejections caused by an unavailable socket account."""
+
+
+def _websocket_unavailable_account_error(
+    request_state: _WebSocketRequestState,
+) -> _WebSocketUnavailableAccountError:
+    error_code = (
+        "previous_response_owner_unavailable"
+        if request_state.previous_response_id is not None and not request_state.proxy_injected_previous_response_id
+        else "preferred_account_unavailable"
+    )
+    return _WebSocketUnavailableAccountError(
+        503,
+        openai_error(
+            error_code,
+            "The socket account is unavailable; retry after it is reactivated.",
+            error_type="server_error",
+        ),
+    )
+
+
+async def _authorize_websocket_dispatch_owner(
+    proxy: _WebSocketServiceProtocol,
+    account: Account,
+    request_state: _WebSocketRequestState,
+) -> None:
     owner_authorization = await _load_owner_authorization(
         proxy,
         account.id,
@@ -1471,6 +1501,11 @@ async def _authorize_websocket_dispatch_owner(proxy: _WebSocketServiceProtocol, 
         if owner_authorization.owner_status is AccountStatus.REAUTH_REQUIRED
         else None
     )
+    if owner_authorization.kind is OwnerAuthorizationKind.OWNER_UNAVAILABLE or (
+        owner_authorization.owner_status is AccountStatus.REAUTH_REQUIRED
+        and reauth_access_token_is_expired(AccountStatus.REAUTH_REQUIRED, access_token_expires_at)
+    ):
+        raise _websocket_unavailable_account_error(request_state)
     error = _owner_authorization_error(owner_authorization, access_token_expires_at)
     if error is not None:
         raise error
@@ -2932,7 +2967,7 @@ class _WebSocketMixin:
                     ):
                         # Reject a blocked owner before lease admission; the
                         # later check covers policy changes during that await.
-                        await _authorize_websocket_dispatch_owner(proxy, account)
+                        await _authorize_websocket_dispatch_owner(proxy, account, request_state)
                         # Account-cap spillover belongs to connect selection.
                         # Once this shared socket exists, a late create-cap race
                         # rejects only this frame; switching/retiring the socket
@@ -3008,27 +3043,21 @@ class _WebSocketMixin:
                             and account is not None
                             and is_account_routing_unavailable(account.id)
                         ):
-                            unavailable_account_rejection = True
-                            raise ProxyResponseError(
-                                503,
-                                openai_error(
-                                    "previous_response_owner_unavailable"
-                                    if request_state.previous_response_id is not None
-                                    and not request_state.proxy_injected_previous_response_id
-                                    else "preferred_account_unavailable",
-                                    "The socket account is unavailable; retry after it is reactivated.",
-                                    error_type="server_error",
-                                ),
-                            )
-                        await _authorize_websocket_dispatch_owner(proxy, account)
+                            raise _websocket_unavailable_account_error(request_state)
+                        await _authorize_websocket_dispatch_owner(proxy, account, request_state)
                         # The reader can retire the socket or finalize an
                         # unsent request while authorization awaits. Sample
-                        # reconnect and claim dispatch under the same lock as
-                        # expiry, with no further await before send_text().
+                        # reconnect and bind dispatch ownership before context
+                        # persistence, then stamp response_create_sent_at
+                        # atomically under pending_lock with no further await
+                        # before send_text().
                         request_budget_seconds = _facade()._stream_request_budget_seconds(
                             runtime_settings, request_transport="websocket"
                         )
                         dispatch_owner_bound = False
+                        dispatch_requires_reconnect = False
+                        dispatch_pending = False
+                        dispatch_expired = False
                         async with pending_lock:
                             dispatch_requires_reconnect = (
                                 upstream_control is not None and upstream_control.reconnect_requested
@@ -3045,7 +3074,28 @@ class _WebSocketMixin:
                                         account_id=account.id,
                                         exact_request_text=text_data,
                                     )
-                                    if dispatch_owner_bound:
+                        if not dispatch_requires_reconnect and dispatch_pending and not dispatch_expired:
+                            if not dispatch_owner_bound:
+                                raise ProxyResponseError(
+                                    502,
+                                    openai_error(
+                                        "previous_response_owner_unavailable",
+                                        "Request payload owner account is unavailable; retry later.",
+                                        error_type="server_error",
+                                    ),
+                                )
+                            await record_context_dispatch(payload, api_key, account.id)
+                            async with pending_lock:
+                                dispatch_requires_reconnect = (
+                                    upstream_control is not None and upstream_control.reconnect_requested
+                                )
+                                if not dispatch_requires_reconnect:
+                                    dispatch_pending = request_state in pending_requests
+                                    dispatch_expired = (
+                                        dispatch_pending
+                                        and clock.monotonic() >= request_state.started_at + request_budget_seconds
+                                    )
+                                    if dispatch_pending and not dispatch_expired:
                                         request_state.response_create_sent_at = clock.monotonic()
                         if not dispatch_requires_reconnect:
                             if not dispatch_pending:
@@ -3080,15 +3130,6 @@ class _WebSocketMixin:
                                     response_create_gate=response_create_gate,
                                 )
                                 continue
-                            if not dispatch_owner_bound:
-                                raise ProxyResponseError(
-                                    502,
-                                    openai_error(
-                                        "previous_response_owner_unavailable",
-                                        "Request payload owner account is unavailable; retry later.",
-                                        error_type="server_error",
-                                    ),
-                                )
                     if (
                         is_response_create
                         and text_data is not None
@@ -3179,18 +3220,7 @@ class _WebSocketMixin:
                             # Admission can wait while the socket account is paused.
                             # Reject this unsent frame without interrupting other responses.
                             if account is not None and is_account_routing_unavailable(account.id):
-                                unavailable_account_rejection = True
-                                raise ProxyResponseError(
-                                    503,
-                                    openai_error(
-                                        "previous_response_owner_unavailable"
-                                        if request_state.previous_response_id is not None
-                                        and not request_state.proxy_injected_previous_response_id
-                                        else "preferred_account_unavailable",
-                                        "The socket account is unavailable; retry after it is reactivated.",
-                                        error_type="server_error",
-                                    ),
-                                )
+                                raise _websocket_unavailable_account_error(request_state)
                             if account is None or (
                                 not dispatch_owner_bound
                                 and not _bind_websocket_request_dispatch_owner(
@@ -3208,16 +3238,9 @@ class _WebSocketMixin:
                                     ),
                                 )
                         with _websocket_archive_request_context(archive_request_id):
-                            if account is not None and payload is not None and _is_websocket_response_create(payload):
-                                await record_context_dispatch(payload, api_key, account.id)
-                            if (
-                                request_state is not None
-                                and payload is not None
-                                and _is_websocket_response_create(payload)
-                            ):
-                                request_state.response_create_sent_at = clock.monotonic()
                             await upstream.send_text(text_data)
                 except ProxyResponseError as exc:
+                    unavailable_account_rejection = isinstance(exc, _WebSocketUnavailableAccountError)
                     error = _parse_openai_error(exc.payload)
                     error_code = _normalize_error_code(error.code if error else None, error.type if error else None)
                     error_message = error.message if error and error.message else "Upstream error"

@@ -1,7 +1,7 @@
 PYTEST_ARGS := -q -ra -o faulthandler_timeout=300 -o faulthandler_exit_on_timeout=true --timeout=180 --timeout-method=thread --durations=20
 POSTGRES_TEST_DATABASE_URL ?= postgresql+asyncpg://codex_lb:codex_lb@127.0.0.1:5432/codex_lb
 MYSQL_TEST_DATABASE_URL ?= mysql+asyncmy://codex_lb:codex_lb@127.0.0.1:3306/codex_lb
-INTEGRATION_CORE_SHARD_COUNT := 3
+INTEGRATION_CORE_SHARD_COUNT := 4
 POSTGRES_PYTEST_TARGETS := \
 	tests/integration/test_affinity_invite_migration.py \
 	tests/integration/test_affinity_identity_migration.py \
@@ -257,7 +257,7 @@ rust-audit:
 	cargo deny --all-features check
 
 .PHONY: test-unit test-integration-core test-integration-core-shard \
-	test-integration-core-1 test-integration-core-2 test-integration-core-3 \
+	test-integration-core-1 test-integration-core-2 test-integration-core-3 test-integration-core-4 \
 	test-integration-bridge test-e2e test-postgres
 test-unit: frontend-build
 	uv sync --dev --frozen
@@ -286,6 +286,9 @@ test-integration-core-2:
 
 test-integration-core-3:
 	$(MAKE) test-integration-core-shard SHARD=3
+
+test-integration-core-4:
+	$(MAKE) test-integration-core-shard SHARD=4
 
 test-integration-bridge: frontend-build
 	uv sync --dev --frozen

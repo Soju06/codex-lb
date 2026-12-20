@@ -1151,7 +1151,7 @@ async def test_backend_codex_models_filters_unknown_reasoning_efforts(async_clie
         ),
         supported_reasoning_levels=tuple(
             ReasoningLevel(effort=effort, description=effort)
-            for effort in ("none", "high", "provider-specific", "ultra")
+            for effort in ("none", "high", "provider-specific", "ultra", "persistent")
         ),
         default_reasoning_level="provider-specific",
     )
@@ -1165,6 +1165,7 @@ async def test_backend_codex_models_filters_unknown_reasoning_efforts(async_clie
         "none",
         "high",
         "ultra",
+        "persistent",
     ]
     assert entry["default_reasoning_level"] is None
 
@@ -1699,9 +1700,9 @@ async def test_dashboard_models_exposes_extended_reasoning_efforts(async_client)
         models[0],
         supported_reasoning_levels=tuple(
             ReasoningLevel(effort=effort, description=effort)
-            for effort in ("low", "medium", "high", "xhigh", "max", "ultra")
+            for effort in ("low", "medium", "high", "xhigh", "max", "ultra", "persistent")
         ),
-        default_reasoning_level="low",
+        default_reasoning_level="persistent",
     )
     await registry.update({"plus": models, "pro": models})
 
@@ -1709,8 +1710,16 @@ async def test_dashboard_models_exposes_extended_reasoning_efforts(async_client)
 
     assert response.status_code == 200
     model = next(item for item in response.json()["models"] if item["id"] == "gpt-5.6-sol")
-    assert model["supportedReasoningEfforts"] == ["low", "medium", "high", "xhigh", "max", "ultra"]
-    assert model["defaultReasoningEffort"] == "low"
+    assert model["supportedReasoningEfforts"] == [
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+        "ultra",
+        "persistent",
+    ]
+    assert model["defaultReasoningEffort"] == "persistent"
 
 
 @pytest.mark.asyncio

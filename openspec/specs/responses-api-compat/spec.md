@@ -4348,6 +4348,38 @@ upstream).
 - **WHEN** a client sends a Responses request with `reasoning: {"effort": "max"}`
 - **THEN** the forwarded upstream payload keeps `reasoning.effort: "max"`
 
+### Requirement: Persistent reasoning effort maps to disabled on the upstream wire
+
+Outbound upstream Responses payloads whose `reasoning.effort` or
+`configuration_update` item effort resolves to `persistent` MUST forward
+`"disabled"` on an outbound copy, while preserving `"disabled"` verbatim,
+leaving `none` unchanged, and keeping stored client settings unchanged.
+
+#### Scenario: Client-requested persistent forwards as disabled
+
+- **WHEN** a client sends a Responses request with `reasoning: {"effort": "persistent"}`
+- **THEN** the forwarded upstream payload uses `reasoning.effort: "disabled"`
+
+#### Scenario: Wire disabled forwards verbatim
+
+- **WHEN** a client sends a Responses request with `reasoning: {"effort": "disabled"}`
+- **THEN** the forwarded upstream payload keeps `reasoning.effort: "disabled"`
+
+#### Scenario: Enforced persistent forwards as disabled
+
+- **GIVEN** an API key configured with `enforcedReasoningEffort: "persistent"`
+- **WHEN** a request is proxied with that API key
+- **THEN** the forwarded upstream payload uses `reasoning.effort: "disabled"`
+- **AND** a `configuration_update` item with `effort: "persistent"` is normalized to `"disabled"` on the outbound payload copy while stored client settings remain `"persistent"`
+- **AND** a `configuration_update` item with `effort: "disabled"` is accepted without conflict and preserved verbatim
+
+#### Scenario: Configuration update persistent forwards as disabled
+
+- **GIVEN** an unrestricted request or an API key allowing `persistent`
+- **WHEN** a client sends a `configuration_update` input item with `reasoning: {"effort": "persistent"}`
+- **THEN** the outbound payload copy carries `reasoning.effort: "disabled"` inside that `configuration_update` item (and at request level when request-level `reasoning.effort` is `persistent`)
+- **AND** adjacent `configuration_update` items already set to `"disabled"` are preserved verbatim without mutating caller input objects
+
 ### Requirement: Source-routed Responses tools are capability-filtered
 
 When forwarding a Responses request to an OpenAI-compatible source, the proxy MUST forward `function` tools unchanged and MUST drop non-`function` tools the
@@ -11759,20 +11791,26 @@ When a Responses stream has observed and delivered a terminal event (`response.c
 
 When an authenticated API key has a non-null
 `allowedReasoningEfforts` policy, the proxy MUST derive the client-selected
-effort from an explicit `reasoning.effort` or a supported model alias before
+effort from an explicit `reasoning.effort`, a non-blank `configuration_update`
+effort, a supported model alias, or an enabled provider reasoning alias before
 performing wire-level normalization. Policy values remain exact client-plane
-choices: `xhigh` does not authorize `high`, and `ultra` does not authorize
-`max`, even where their downstream wire forms coincide. If the client-selected
-effort is not in the policy, the
-proxy MUST reject the request before quota reservation, account or source
-selection, or upstream dispatch. The rejection MUST use HTTP 403, OpenAI error type `permission_error`, code
-`reasoning_effort_not_allowed`, and parameter `reasoning.effort`.
+choices: `xhigh` does not authorize `high`, `ultra` does not authorize `max`,
+and `persistent` does not authorize `none`, even where downstream wire forms
+coincide. Because Codex CLI transmits `persistent` on the wire as `disabled`,
+wire `disabled` MUST map to client-plane `persistent` during policy evaluation:
+it MUST be allowed when `persistent` is in `allowedReasoningEfforts` and MUST be
+rejected when `persistent` is absent. If the client-selected effort is not in
+the policy, the proxy MUST reject the request before quota reservation, account
+or source selection, or upstream dispatch. The rejection MUST use HTTP 403,
+OpenAI error type `permission_error`, code `reasoning_effort_not_allowed`, and
+parameter `reasoning.effort`.
 
 The policy MUST apply to Responses, compact Responses, and WebSocket Responses
 requests. Its WebSocket error event MUST preserve the same error code and
 parameter. It MUST evaluate the client-plane effort before existing
-unsupported-effort fallback and `ultra` to `max` upstream-wire aliasing. A
-request that omits an effort MUST retain current default behavior.
+unsupported-effort fallback and `ultra` -> `max` / `persistent` -> `disabled`
+upstream-wire aliasing. A request that omits an effort MUST retain current
+default behavior.
 Applying the policy more than once to the same request, including across a
 signed internal HTTP bridge hop, MUST be idempotent and MUST NOT re-authorize
 an already-normalized wire value as though it were the original client choice.
@@ -11797,6 +11835,19 @@ their unrelated fields do not participate in effort authorization.
 - **WHEN** a Responses request explicitly supplies `reasoning.effort: "max"`
 - **THEN** the proxy returns `403` with code `reasoning_effort_not_allowed`
 - **AND** no API-key quota reservation or upstream request is created
+
+#### Scenario: Wire disabled is authorized when persistent is allowed
+
+- **GIVEN** an API key with `allowedReasoningEfforts: ["low", "persistent"]`
+- **WHEN** a Responses request or `configuration_update` supplies `effort: "disabled"`
+- **THEN** the proxy authorizes the request and forwards `disabled` upstream
+- **AND** a request with `reasoning.effort: "none"` is still rejected with `reasoning_effort_not_allowed`
+
+#### Scenario: Wire disabled and persistent are rejected when persistent is disallowed
+
+- **GIVEN** an API key with `allowedReasoningEfforts: ["low", "medium"]`
+- **WHEN** a Responses request supplies `reasoning.effort: "disabled"` or `"persistent"`
+- **THEN** the proxy rejects the request with HTTP 403 and code `reasoning_effort_not_allowed`
 
 #### Scenario: Alias effort is evaluated as the client-selected value
 
@@ -12725,3 +12776,22 @@ The service MUST accept `output.encrypted_content` in the Responses `include` ar
 
 - **WHEN** a request includes an unsupported selector alongside `output.encrypted_content`
 - **THEN** validation rejects the request
+
+### Requirement: Session-anchored prefix trimming strips only recorded completed outputs
+
+When HTTP bridge or WebSocket session continuity injects `previous_response_id` and trims a verified prefix, it MUST strip only leading items matching that response's recorded completed outputs without emptying `input`, splitting `tool_search` pairs, or altering stored retry counts. It MUST NOT run heuristic `id` trimming on unmatched trailing items or suffixes without recorded outputs.
+
+#### Scenario: Recorded completed outputs trim replayed items and preserve trailing new tool calls
+
+- **WHEN** a session-anchored HTTP bridge or WebSocket follow-up matches the stored input prefix and its suffix begins with outputs completed by the anchored response followed by a new `id`-bearing tool call and output
+- **THEN** the service strips only the matching completed output items before interrupted-output injection and forwards the new tool call and output unchanged
+
+#### Scenario: Unmatched synthetic assistant messages, unproven suffixes, and empty-only suffixes are preserved
+
+- **WHEN** the post-prefix suffix begins with an unmatched synthetic assistant message, reattaches through durable state without recorded in-memory completed outputs, or consists solely of completed outputs that would trim `input` to empty
+- **THEN** the service preserves the unmatched synthetic message, unproven suffix items, or non-empty input unchanged
+
+#### Scenario: Normalized assistant content matches id-less replay without empty annotations
+
+- **WHEN** an upstream assistant message `output_text` part is recorded with `"annotations": []` and the client replays the id-less assistant message after request normalization strips empty annotations
+- **THEN** the recorded content fingerprint matches the normalized replay item and strips it as a completed output

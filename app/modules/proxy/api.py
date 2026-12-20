@@ -181,6 +181,7 @@ from app.core.openai.parsing import classify_event_type, parse_response_payload
 from app.core.openai.requests import (
     ResponsesCompactRequest,
     ResponsesRequest,
+    normalize_configuration_update_wire_reasoning_efforts_in_payload,
     normalize_tool_choice,
     normalize_tool_type,
     responses_request_has_explicit_prompt_cache_controls,
@@ -340,6 +341,7 @@ from app.modules.proxy.request_policy import (
     apply_prohibit_fast_mode,
     enforce_strict_function_tools_format,
     enforce_strict_text_format,
+    has_persistent_reasoning_control,
     model_alias_requests_fast_mode,
     normalize_responses_request_payload,
     normalize_source_reasoning_aliases,
@@ -2409,13 +2411,12 @@ async def _build_account_pool_usage(
 
 
 def _to_v1_usage_limit_response(limit: ApiKeySelfLimitData) -> V1UsageLimitResponse:
-    current_value = max(0, min(limit.current_value, limit.max_value))
     return V1UsageLimitResponse(
         limit_type=limit.limit_type,
         limit_window=limit.limit_window,
         max_value=limit.max_value,
-        current_value=current_value,
-        remaining_value=max(0, limit.max_value - current_value),
+        current_value=limit.current_value,
+        remaining_value=limit.remaining_value,
         model_filter=limit.model_filter,
         reset_at=limit.reset_at.isoformat() + "Z",
         source=limit.source,
@@ -2814,6 +2815,7 @@ async def backend_files_create(
         api_key,
         request_model=_FILES_CREATE_LIMIT_MODEL,
         request_service_tier=None,
+        request_is_metadata=True,
     )
     try:
         result = await context.service.create_file(
@@ -2861,6 +2863,7 @@ async def backend_files_finalize(
         api_key,
         request_model=_FILES_FINALIZE_LIMIT_MODEL,
         request_service_tier=None,
+        request_is_metadata=True,
     )
     try:
         result = await context.service.finalize_file(
@@ -4289,7 +4292,9 @@ def _is_codex_backend_catalog_model(model: UpstreamModel) -> bool:
     return model.supported_in_api or is_codex_shell_command_model(model)
 
 
-_CODEX_WIRE_REASONING_EFFORTS = frozenset({"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"})
+_CODEX_WIRE_REASONING_EFFORTS = frozenset(
+    {"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"}
+)
 
 
 def _codex_model_truncation_policy(model: UpstreamModel) -> CodexTruncationPolicy:
@@ -4886,34 +4891,79 @@ async def _select_responses_model_source_with_continuity(
     raw_model: str | None = None,
     require_streaming: bool = False,
 ) -> tuple[tuple[ModelSource, str] | None, bool]:
-    """Select a source unless recorded subscription continuity owns the anchor.
+    """Select a source when the request has no subscription continuity constraint.
 
     Returns ``(selection, continuity_suppressed)``. ``continuity_suppressed``
-    is ``True`` when a recorded subscription owner for the turn state or
-    ``previous_response_id`` pinned the turn to a subscription account instead
-    of an enabled model source. Callers use it to tell that case apart from a
-    genuine lookup miss: only a genuine miss may consult the disabled-source
-    denial, because a continuity-suppressed turn already has a subscription
-    anchor that must keep being served.
+    is ``True`` when a recorded subscription owner, retired/unresolved
+    turn-state anchor, or ``previous_response_id`` pins the turn to the
+    subscription transport instead of an enabled model source. Callers use it
+    to tell that case apart from a genuine lookup miss: only a genuine miss may
+    consult the disabled-source denial, because a continuity-suppressed turn
+    is owned by the subscription transport, which resolves its continuity.
     """
+    turn_state = proxy_affinity_module._sticky_key_from_turn_state_header(request.headers)
     source_selection = await _select_responses_model_source(
         payload.model,
         api_key,
         raw_model=raw_model,
         require_streaming=require_streaming,
     )
-    if source_selection is None and payload.previous_response_id is None:
-        return None, False
+    requires_opaque_anchored_turn_state_check = (
+        payload.previous_response_id is not None
+        and turn_state is not None
+        and not proxy_affinity_module._is_synthesized_turn_state(turn_state)
+    )
+    if source_selection is None and not requires_opaque_anchored_turn_state_check:
+        if _source_probe_is_guaranteed_miss(api_key, payload.model, raw_model=raw_model):
+            return None, False
+        disabled = await _select_responses_model_source(
+            payload.model,
+            api_key,
+            raw_model=raw_model,
+            require_streaming=require_streaming,
+            only_disabled=True,
+        )
+        if disabled is None:
+            return None, False
 
-    turn_state = proxy_affinity_module._sticky_key_from_turn_state_header(request.headers)
     if turn_state is not None:
+        owner, durable_lookup = await context.service._lookup_turn_state_owner(
+            turn_state=turn_state,
+            api_key=api_key,
+            include_latest=True,
+        )
+        continuity_abandoned = (
+            durable_lookup is not None and getattr(durable_lookup, "continuity_abandoned", False) is True
+        )
+        if owner is not None and not continuity_abandoned:
+            payload._codex_lb_turn_state_owner_account_id = owner
+            payload._codex_lb_turn_state_owner_lookup_completed = True
+            return None, True
+        if continuity_abandoned:
+            payload._codex_lb_turn_state_owner_lookup_completed = True
+            return None, True
+        if durable_lookup is not None or not proxy_affinity_module._is_synthesized_turn_state(turn_state):
+            # The bridge applies the full continuity policy, including retired
+            # owners, request aliases and fresh reattaches. An opaque unresolved
+            # token or an unretired ownerless durable record must not enter
+            # source routing or bypass the direct-path guard.
+            if durable_lookup is not None and not continuity_abandoned:
+                payload._codex_lb_turn_state_owner_required = True
+            elif requires_opaque_anchored_turn_state_check:
+                turn_state_owner_account_id = await context.service._resolve_compact_turn_state_owner(
+                    turn_state=turn_state,
+                    api_key=api_key,
+                    fail_on_missing=True,
+                )
+                payload._codex_lb_turn_state_owner_account_id = turn_state_owner_account_id
+                payload._codex_lb_turn_state_owner_lookup_completed = True
+            return None, True
+        # Preserve the _resolve_compact_turn_state_owner hook for callers/tests
+        # that resolve a synthesized turn-state owner via that seam.
         turn_state_owner_account_id = await context.service._resolve_compact_turn_state_owner(
             turn_state=turn_state,
             api_key=api_key,
-            # Synthetic markers are compatibility placeholders when their
-            # bridge alias is unavailable; non-synthetic client values remain
-            # hard continuity constraints.
-            fail_on_missing=not proxy_affinity_module._is_synthesized_turn_state(turn_state),
+            fail_on_missing=False,
         )
         payload._codex_lb_turn_state_owner_account_id = turn_state_owner_account_id
         payload._codex_lb_turn_state_owner_lookup_completed = True
@@ -5105,6 +5155,7 @@ async def _disabled_model_source_denial(
                 turn_state=turn_state,
                 api_key=api_key,
                 fail_on_missing=not proxy_affinity_module._is_synthesized_turn_state(turn_state),
+                allow_retired_owner_recovery=True,
             )
             if turn_state_owner_account_id is not None:
                 return None
@@ -5475,15 +5526,20 @@ async def _source_responses_response(
         # the request that claimed it.
         if isinstance(payload, ResponsesCompactRequest):
             compact_source_payload = strip_source_telemetry(payload.model_dump(mode="json", exclude_none=True))
+            normalize_configuration_update_wire_reasoning_efforts_in_payload(compact_source_payload)
             compact_source_payload.pop("store", None)
             compact_source_payload.pop("stream", None)
-            if api_key is not None and (
-                api_key.enforced_reasoning_effort is not None
-                or (
-                    api_key.allowed_reasoning_efforts is not None
-                    and payload._codex_lb_client_reasoning_effort is not None
+            has_persistent_alias = has_persistent_reasoning_control(compact_source_payload)
+            if (
+                api_key is not None
+                and (
+                    api_key.enforced_reasoning_effort is not None
+                    or (
+                        api_key.allowed_reasoning_efforts is not None
+                        and payload._codex_lb_client_reasoning_effort is not None
+                    )
                 )
-            ):
+            ) or has_persistent_alias:
                 normalize_source_reasoning_aliases(compact_source_payload)
             reasoning = compact_source_payload.get("reasoning")
             if isinstance(reasoning, dict) and isinstance(effort := reasoning.get("effort"), str):
@@ -5626,8 +5682,14 @@ def _shape_source_responses_payload(
     """Project the client body onto what the source may see (telemetry stripped, reasoning aliases resolved)."""
 
     source_payload = strip_source_telemetry(payload.model_dump_for_forwarding())
-    preserve_materialized_provider_alias = payload._codex_lb_provider_reasoning_effort_materialized and (
-        api_key is None or (api_key.enforced_reasoning_effort is None and api_key.allowed_reasoning_efforts is None)
+    normalize_configuration_update_wire_reasoning_efforts_in_payload(source_payload)
+    has_persistent_alias = has_persistent_reasoning_control(source_payload)
+    preserve_materialized_provider_alias = (
+        payload._codex_lb_provider_reasoning_effort_materialized
+        and not has_persistent_alias
+        and (
+            api_key is None or (api_key.enforced_reasoning_effort is None and api_key.allowed_reasoning_efforts is None)
+        )
     )
     if preserve_materialized_provider_alias:
         reasoning = source_payload.get("reasoning")
@@ -5637,10 +5699,13 @@ def _shape_source_responses_payload(
                 source_payload["reasoning"] = reasoning
             else:
                 source_payload.pop("reasoning")
-    if api_key is not None and (
-        api_key.enforced_reasoning_effort is not None
-        or (api_key.allowed_reasoning_efforts is not None and payload._codex_lb_client_reasoning_effort is not None)
-    ):
+    if (
+        api_key is not None
+        and (
+            api_key.enforced_reasoning_effort is not None
+            or (api_key.allowed_reasoning_efforts is not None and payload._codex_lb_client_reasoning_effort is not None)
+        )
+    ) or has_persistent_alias:
         normalize_source_reasoning_aliases(source_payload)
     request_reasoning_effort = (
         payload._codex_lb_request_reasoning_effort
@@ -9095,6 +9160,7 @@ async def _enforce_request_limits(
     request_model: str | None,
     request_service_tier: str | None,
     request_usage_budget: ApiKeyRequestUsageBudget | None = None,
+    request_is_metadata: bool = False,
 ) -> ApiKeyUsageReservationData | None:
     if api_key is None:
         return None
@@ -9107,6 +9173,7 @@ async def _enforce_request_limits(
                 request_model=request_model,
                 request_service_tier=request_service_tier,
                 request_usage_budget=request_usage_budget,
+                request_is_metadata=request_is_metadata,
             )
         except ApiKeyRateLimitExceededError as exc:
             message = f"{exc}. Usage resets at {exc.reset_at.isoformat()}Z."

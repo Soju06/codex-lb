@@ -594,43 +594,78 @@ async def test_revoked_token_downgrade_miss_clears_pending_routing_mark_only_on_
         ),
     )
 
-    for latest in (
-        SimpleNamespace(
-            id="acc-reauth-race",
-            status=AccountStatus.REAUTH_REQUIRED,
-            deactivation_reason="Authentication token revoked - re-login required",
-            refresh_token_encrypted=b"old-rt",
-            access_token_encrypted=b"old-at",
-            delete_requested_at=None,
-        ),
-        SimpleNamespace(
-            id="acc-reauth-race",
-            status=AccountStatus.PAUSED,
-            deactivation_reason=None,
-            refresh_token_encrypted=b"old-rt",
-            access_token_encrypted=b"old-at",
-            delete_requested_at=None,
-        ),
-        SimpleNamespace(
-            id="acc-reauth-race",
-            status=AccountStatus.ACTIVE,
-            deactivation_reason=None,
-            refresh_token_encrypted=b"old-rt",
-            access_token_encrypted=b"old-at",
-            delete_requested_at=None,
-        ),
-    ):
+    account_cache_module.clear_all_account_routing_unavailable()
+    try:
+        for latest in (
+            SimpleNamespace(
+                id="acc-reauth-race",
+                status=AccountStatus.REAUTH_REQUIRED,
+                deactivation_reason="Authentication token revoked - re-login required",
+                refresh_token_encrypted=b"old-rt",
+                access_token_encrypted=b"old-at",
+                delete_requested_at=None,
+            ),
+            SimpleNamespace(
+                id="acc-reauth-race",
+                status=AccountStatus.PAUSED,
+                deactivation_reason=None,
+                refresh_token_encrypted=b"old-rt",
+                access_token_encrypted=b"old-at",
+                delete_requested_at=None,
+            ),
+            SimpleNamespace(
+                id="acc-reauth-race",
+                status=AccountStatus.ACTIVE,
+                deactivation_reason=None,
+                refresh_token_encrypted=b"old-rt",
+                access_token_encrypted=b"old-at",
+                delete_requested_at=None,
+            ),
+        ):
+            account_cache_module.clear_all_account_routing_unavailable()
+            load_balancer = SimpleNamespace(
+                record_error=AsyncMock(),
+                mark_rate_limit=AsyncMock(),
+                mark_quota_exceeded=AsyncMock(),
+                mark_permanent_failure=AsyncMock(return_value=False),
+                _repo_factory=lambda row=latest: _repo_factory(cast(Account, row)),
+            )
+            clear_routing_mark = MagicMock(wraps=account_cache_module.clear_account_routing_unavailable_if_unblocked)
+            monkeypatch.setattr(
+                account_cache_module, "clear_account_routing_unavailable_if_unblocked", clear_routing_mark
+            )
+
+            await streaming_helpers_module._handle_stream_error(
+                SimpleNamespace(_load_balancer=load_balancer),
+                failed_account,
+                {"message": "Authentication token revoked"},
+                "token_revoked",
+                401,
+            )
+            clear_routing_mark.assert_not_called()
+
+        repaired_latest = cast(
+            Account,
+            SimpleNamespace(
+                id="acc-reauth-race",
+                status=AccountStatus.ACTIVE,
+                deactivation_reason=None,
+                refresh_token_encrypted=b"new-rt",
+                access_token_encrypted=b"new-at",
+                delete_requested_at=None,
+            ),
+        )
         load_balancer = SimpleNamespace(
             record_error=AsyncMock(),
             mark_rate_limit=AsyncMock(),
             mark_quota_exceeded=AsyncMock(),
             mark_permanent_failure=AsyncMock(return_value=False),
-            _repo_factory=lambda row=latest: _repo_factory(cast(Account, row)),
+            _repo_factory=lambda: _repo_factory(repaired_latest),
         )
-        clear_routing_mark = MagicMock()
-        mark_routing_unavailable = MagicMock()
-        monkeypatch.setattr(account_cache_module, "clear_account_routing_unavailable", clear_routing_mark)
-        monkeypatch.setattr(account_cache_module, "mark_account_routing_unavailable", mark_routing_unavailable)
+        account_cache_module.clear_all_account_routing_unavailable()
+        account_cache_module.mark_account_routing_unavailable("acc-reauth-race")
+        clear_routing_mark = MagicMock(wraps=account_cache_module.clear_account_routing_unavailable_if_unblocked)
+        monkeypatch.setattr(account_cache_module, "clear_account_routing_unavailable_if_unblocked", clear_routing_mark)
 
         await streaming_helpers_module._handle_stream_error(
             SimpleNamespace(_load_balancer=load_balancer),
@@ -639,39 +674,13 @@ async def test_revoked_token_downgrade_miss_clears_pending_routing_mark_only_on_
             "token_revoked",
             401,
         )
-        clear_routing_mark.assert_not_called()
 
-    repaired_latest = cast(
-        Account,
-        SimpleNamespace(
-            id="acc-reauth-race",
-            status=AccountStatus.ACTIVE,
-            deactivation_reason=None,
-            refresh_token_encrypted=b"new-rt",
-            access_token_encrypted=b"new-at",
-            delete_requested_at=None,
-        ),
-    )
-    load_balancer = SimpleNamespace(
-        record_error=AsyncMock(),
-        mark_rate_limit=AsyncMock(),
-        mark_quota_exceeded=AsyncMock(),
-        mark_permanent_failure=AsyncMock(return_value=False),
-        _repo_factory=lambda: _repo_factory(repaired_latest),
-    )
-    clear_routing_mark = MagicMock()
-    monkeypatch.setattr(account_cache_module, "clear_account_routing_unavailable", clear_routing_mark)
-
-    await streaming_helpers_module._handle_stream_error(
-        SimpleNamespace(_load_balancer=load_balancer),
-        failed_account,
-        {"message": "Authentication token revoked"},
-        "token_revoked",
-        401,
-    )
-
-    load_balancer.mark_permanent_failure.assert_awaited_once()
-    clear_routing_mark.assert_called_once_with("acc-reauth-race")
+        load_balancer.mark_permanent_failure.assert_awaited_once()
+        assert clear_routing_mark.call_count == 1
+        assert clear_routing_mark.call_args.args[0] == "acc-reauth-race"
+        assert account_cache_module.is_account_routing_unavailable("acc-reauth-race") is False
+    finally:
+        account_cache_module.clear_all_account_routing_unavailable()
 
 
 def _stream_error_load_balancer() -> SimpleNamespace:
@@ -3479,6 +3488,198 @@ def test_apply_api_key_enforcement_to_chat_payload_aliases_ultra_to_max():
     assert payload["reasoning"] == {"effort": "max"}
 
 
+def test_persistent_alias_is_never_restored_for_a_source():
+    payload = _payload_with_effort("qwen3.8-max", "persistent")
+    registry = _build_registry_with_model("gpt-5.6-sol", ["low", "medium", "high", "persistent"])
+
+    replaced = proxy_request_policy.normalize_unsupported_reasoning_effort(payload, registry=registry)
+
+    assert payload.reasoning is not None and payload.reasoning.effort == "disabled"
+    assert replaced is None
+
+    proxy_request_policy.restore_source_reasoning_effort(
+        payload,
+        _reasoning_model_source(["persistent", "high"]),
+        pre_normalization_effort=replaced,
+    )
+    assert payload.reasoning.effort == "disabled"
+
+
+def test_normalize_unsupported_reasoning_effort_aliases_persistent_to_disabled(caplog):
+    from app.core.openai.requests import ResponsesReasoning
+
+    payload = ResponsesRequest.model_validate(
+        {
+            "model": "gpt-5.6-sol",
+            "instructions": "hello",
+            "input": [],
+        }
+    )
+    payload.reasoning = ResponsesReasoning(effort="persistent")
+    registry = _build_registry_with_model("gpt-5.6-sol", ["low", "medium", "high", "persistent"])
+
+    with caplog.at_level(logging.INFO, logger="app.modules.proxy.request_policy"):
+        proxy_request_policy.normalize_unsupported_reasoning_effort(payload, registry=registry)
+
+    assert payload.reasoning is not None
+    assert payload.reasoning.effort == "disabled"
+    assert any("reasoning_effort_wire_aliased" in record.message for record in caplog.records)
+
+
+def test_normalize_unsupported_reasoning_effort_preserves_disabled():
+    from app.core.openai.requests import ResponsesReasoning
+
+    payload = ResponsesRequest.model_validate(
+        {
+            "model": "gpt-5.6-sol",
+            "instructions": "hello",
+            "input": [],
+        }
+    )
+    payload.reasoning = ResponsesReasoning(effort="disabled")
+    registry = _build_registry_with_model("gpt-5.6-sol", ["low", "medium", "high", "persistent"])
+
+    proxy_request_policy.normalize_unsupported_reasoning_effort(payload, registry=registry)
+
+    assert payload.reasoning is not None
+    assert payload.reasoning.effort == "disabled"
+
+
+def test_apply_api_key_enforcement_aliases_enforced_persistent_to_disabled():
+    payload = ResponsesRequest.model_validate(
+        {
+            "model": "gpt-5.6-sol",
+            "instructions": "hello",
+            "input": [],
+        }
+    )
+    api_key = proxy_service.ApiKeyData(
+        id="key_persistent",
+        name="persistent-key",
+        key_prefix="sk-clb-test",
+        allowed_models=None,
+        enforced_model=None,
+        enforced_reasoning_effort="persistent",
+        enforced_service_tier=None,
+        expires_at=None,
+        is_active=True,
+        created_at=utcnow(),
+        last_used_at=None,
+    )
+
+    proxy_request_policy.apply_api_key_enforcement(payload, api_key)
+
+    assert payload.reasoning is not None
+    assert payload.reasoning.effort == "disabled"
+
+
+def test_apply_api_key_enforcement_to_chat_payload_aliases_persistent_to_disabled():
+    payload: dict[str, JsonValue] = {
+        "model": "source-reasoning-model",
+        "messages": [{"role": "user", "content": "hi"}],
+    }
+    api_key = proxy_service.ApiKeyData(
+        id="key_persistent_chat",
+        name="persistent-chat-key",
+        key_prefix="sk-clb-test",
+        allowed_models=None,
+        enforced_model=None,
+        enforced_reasoning_effort="persistent",
+        enforced_service_tier=None,
+        expires_at=None,
+        is_active=True,
+        created_at=utcnow(),
+        last_used_at=None,
+    )
+
+    proxy_request_policy.apply_api_key_enforcement_to_chat_payload(payload, api_key)
+
+    assert payload["reasoning_effort"] == "disabled"
+    assert payload["reasoning"] == {"effort": "disabled"}
+
+
+def test_prepare_response_bridge_request_state_normalizes_persistent_configuration_update_on_copy():
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    persistent_item: dict[str, JsonValue] = {
+        "type": "configuration_update",
+        "reasoning": {"effort": "persistent"},
+    }
+    disabled_item: dict[str, JsonValue] = {
+        "type": "configuration_update",
+        "reasoning": {"effort": "disabled"},
+    }
+    payload = ResponsesRequest.model_validate(
+        {
+            "model": "gpt-5.6-sol",
+            "instructions": "hello",
+            "reasoning": {"effort": "persistent"},
+            "input": [persistent_item, disabled_item],
+        }
+    )
+    proxy_request_policy.apply_api_key_enforcement(payload, None)
+
+    raw_base: dict[str, JsonValue] = {
+        "model": "gpt-5.6-sol",
+        "instructions": "hello",
+        "reasoning": {"effort": "disabled"},
+        "input": [persistent_item, disabled_item],
+    }
+
+    request_state, text_data = service._prepare_response_bridge_request_state(
+        payload,
+        api_key=None,
+        api_key_reservation=None,
+        include_type_field=True,
+        attach_event_queue=False,
+        transport=proxy_service._REQUEST_TRANSPORT_HTTP,
+        client_metadata=None,
+        upstream_payload_base=raw_base,
+    )
+
+    wire_payload = json.loads(text_data)
+    assert wire_payload["reasoning"] == {"effort": "disabled"}
+    assert wire_payload["input"] == [
+        {"type": "configuration_update", "reasoning": {"effort": "disabled"}},
+        {"type": "configuration_update", "reasoning": {"effort": "disabled"}},
+    ]
+    assert cast(dict[str, object], persistent_item["reasoning"])["effort"] == "persistent"
+    assert request_state.reasoning_effort == "disabled"
+
+
+def test_to_codex_model_entry_preserves_persistent_reasoning_level():
+    from app.core.openai.model_registry import ReasoningLevel, UpstreamModel
+    from app.modules.proxy.api import _to_codex_model_entry
+
+    model = UpstreamModel(
+        slug="gpt-5.6-sol",
+        display_name="GPT-5.6-Sol",
+        description="Test model",
+        context_window=272_000,
+        input_modalities=("text",),
+        supported_reasoning_levels=(
+            ReasoningLevel(effort="low", description="Low"),
+            ReasoningLevel(effort="persistent", description="Persistent"),
+            ReasoningLevel(effort="provider-specific", description="Ignored"),
+        ),
+        default_reasoning_level="persistent",
+        supports_reasoning_summaries=True,
+        support_verbosity=False,
+        default_verbosity=None,
+        prefer_websockets=True,
+        supports_parallel_tool_calls=True,
+        supported_in_api=True,
+        minimal_client_version="0.144.0",
+        priority=1,
+        available_in_plans=frozenset({"plus"}),
+        raw={"visibility": "list"},
+    )
+
+    entry = _to_codex_model_entry(model, context_window_overrides={})
+
+    assert [level.effort for level in entry.supported_reasoning_levels] == ["low", "persistent"]
+    assert entry.default_reasoning_level == "persistent"
+
+
 def test_normalize_responses_request_payload_preserves_backend_codex_image_generation_with_function_tools():
     function_tool = {
         "type": "function",
@@ -5719,8 +5920,8 @@ async def test_compact_turn_state_owner_lookup_is_api_key_scoped_and_fails_close
 
     assert _proxy_error_code(exc_info.value) == "turn_state_owner_unavailable"
     assert service._durable_bridge.lookup_turn_state_target.await_args_list == [
-        mock_call(turn_state=turn_state, api_key_id="key-owner"),
-        mock_call(turn_state=turn_state, api_key_id="key-other"),
+        mock_call(turn_state=turn_state, api_key_id="key-owner", include_latest=False),
+        mock_call(turn_state=turn_state, api_key_id="key-other", include_latest=False),
     ]
 
 
@@ -5762,6 +5963,107 @@ async def test_compact_turn_state_owner_never_falls_back_to_unscoped_sticky_sess
         )
 
     assert _proxy_error_code(exc_info.value) == "turn_state_owner_unavailable"
+
+
+@pytest.mark.asyncio
+async def test_compact_turn_state_owner_allows_recovery_on_retired_row_and_fails_closed_when_not_retired() -> None:
+    service = proxy_service.ProxyService(_repo_factory(_RequestLogsRecorder()))
+    turn_state = "opaque-retired-turn-state"
+    alias_key = proxy_service._http_bridge_turn_state_alias_key(turn_state, None)
+    service._http_bridge_turn_state_index[alias_key] = "stale-bridge"  # type: ignore[assignment]
+    service._http_bridge_sessions["stale-bridge"] = SimpleNamespace(account=SimpleNamespace(id="account-retired"))  # type: ignore[index]
+    service._durable_bridge = SimpleNamespace(
+        lookup_turn_state_target=AsyncMock(
+            return_value=SimpleNamespace(
+                account_id=None,
+                session_id="durable-retired",
+                continuity_abandoned=True,
+                retired_account_id="account-retired",
+            )
+        )
+    )
+
+    # Compact callers (default allow_retired_owner_recovery=False) remain owner-bound
+    # when a stale live owner still exists, and fail closed once retirement removed it.
+    assert (
+        await service._resolve_compact_turn_state_owner(
+            turn_state=turn_state,
+            api_key=None,
+            fail_on_missing=True,
+        )
+        == "account-retired"
+    )
+    # HTTP Responses callers (allow_retired_owner_recovery=True) recover cleanly.
+    assert (
+        await service._resolve_compact_turn_state_owner(
+            turn_state=turn_state,
+            api_key=None,
+            fail_on_missing=True,
+            allow_retired_owner_recovery=True,
+        )
+        is None
+    )
+
+    service._http_bridge_turn_state_index.clear()
+    service._http_bridge_sessions.clear()
+
+    with pytest.raises(proxy_module.ProxyResponseError) as exc_info:
+        await service._resolve_compact_turn_state_owner(
+            turn_state=turn_state,
+            api_key=None,
+            fail_on_missing=True,
+        )
+    assert _proxy_error_code(exc_info.value) == "turn_state_owner_unavailable"
+
+    with pytest.raises(proxy_module.ProxyResponseError) as exc_info:
+        await service._resolve_compact_turn_state_owner(
+            turn_state="http_turn_retired_registered",
+            api_key=None,
+            fail_on_missing=False,
+        )
+    assert _proxy_error_code(exc_info.value) == "turn_state_owner_unavailable"
+
+    assert (
+        await service._resolve_compact_turn_state_owner(
+            turn_state=turn_state,
+            api_key=None,
+            fail_on_missing=True,
+            allow_retired_owner_recovery=True,
+        )
+        is None
+    )
+
+    service._durable_bridge = SimpleNamespace(
+        lookup_turn_state_target=AsyncMock(
+            return_value=SimpleNamespace(
+                account_id=None,
+                session_id="durable-ownerless",
+                continuity_abandoned=False,
+                retired_account_id=None,
+            )
+        )
+    )
+
+    for fail_on_missing, allow_retired in ((True, False), (False, False), (False, True)):
+        with pytest.raises(proxy_module.ProxyResponseError) as exc_info:
+            await service._resolve_compact_turn_state_owner(
+                turn_state="http_turn_ownerless_registered" if not fail_on_missing else "opaque-ownerless-turn-state",
+                api_key=None,
+                fail_on_missing=fail_on_missing,
+                allow_retired_owner_recovery=allow_retired,
+            )
+        assert _proxy_error_code(exc_info.value) == "turn_state_owner_unavailable"
+
+    # An unregistered synthesized placeholder (no durable row) preserves fallback.
+    service._durable_bridge = SimpleNamespace(lookup_turn_state_target=AsyncMock(return_value=None))
+    assert (
+        await service._resolve_compact_turn_state_owner(
+            turn_state="http_turn_unregistered_placeholder",
+            api_key=None,
+            fail_on_missing=False,
+        )
+        is None
+    )
 
 
 @pytest.mark.asyncio
@@ -21557,6 +21859,521 @@ async def test_stream_with_retry_token_revoked_without_replacement_preserves_aut
 
 
 @pytest.mark.asyncio
+async def test_clear_revoked_routing_block_if_repaired_snapshots_inside_session(monkeypatch):
+    from contextlib import asynccontextmanager
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock, Mock
+
+    from sqlalchemy.ext.asyncio import AsyncSession
+    from sqlalchemy.orm.exc import DetachedInstanceError
+
+    from app.core.balancer import PERMANENT_FAILURE_CODES
+    from app.core.cache.invalidation import NAMESPACE_ACCOUNT_ROUTING
+    from app.modules.proxy import account_cache
+    from app.modules.proxy._service.streaming import helpers as streaming_helpers
+
+    class _DetachedRow:
+        def __init__(self, **attrs: object) -> None:
+            self._attrs = attrs
+            self.detached = False
+
+        def __getattr__(self, name: str) -> object:
+            if self.detached:
+                raise DetachedInstanceError("detached")
+            return self._attrs[name]
+
+    updates: list[tuple[tuple[object, ...], dict[str, object]]] = []
+    invalidated: list[bool] = []
+    routing_bumps: list[str] = []
+    cas_result = True
+    on_update = None
+    on_exit = None
+
+    poller = SimpleNamespace(request_bump=lambda ns: routing_bumps.append(ns))
+    monkeypatch.setattr("app.modules.proxy.account_cache.get_cache_invalidation_poller", lambda: poller)
+
+    def make_repo_factory(row: _DetachedRow):
+        class _Repo:
+            async def get_by_id_fresh(self, _aid: str) -> _DetachedRow:
+                return row
+
+            async def update_status_if_current(self, *args: object, **kwargs: object) -> bool:
+                updates.append((args, kwargs))
+                if on_update is not None:
+                    on_update()
+                return cas_result
+
+        @asynccontextmanager
+        async def _factory():
+            try:
+                yield SimpleNamespace(accounts=_Repo())
+            finally:
+                row.detached = True
+                if on_exit is not None:
+                    on_exit()
+
+        return _factory
+
+    account = SimpleNamespace(id="acc_detached_1", refresh_token_encrypted=b"rt1", access_token_encrypted=b"at1")
+    account_cache.clear_all_account_routing_unavailable()
+    try:
+        row_revoked = _DetachedRow(
+            delete_requested_at=None,
+            status=AccountStatus.REAUTH_REQUIRED,
+            deactivation_reason=PERMANENT_FAILURE_CODES["refresh_token_invalidated"],
+            refresh_token_encrypted=b"rt1",
+            access_token_encrypted=b"at1",
+            reset_at=1700000000,
+            blocked_at=1699999900,
+        )
+        proxy = SimpleNamespace(
+            _encryptor=None,
+            _load_balancer=SimpleNamespace(
+                _repo_factory=make_repo_factory(row_revoked),
+                _encryptor=None,
+                _selection_inputs_cache=SimpleNamespace(invalidate=lambda: invalidated.append(True)),
+            ),
+        )
+
+        await streaming_helpers._clear_revoked_routing_block_if_repaired(proxy, cast(Account, account))
+        assert account_cache.is_account_routing_unavailable("acc_detached_1") is True
+        assert invalidated == [True]
+        assert routing_bumps == [NAMESPACE_ACCOUNT_ROUTING]
+        assert updates == [
+            (
+                ("acc_detached_1", AccountStatus.REAUTH_REQUIRED, PERMANENT_FAILURE_CODES["token_revoked"], 1700000000),
+                {
+                    "blocked_at": 1699999900,
+                    "expected_status": AccountStatus.REAUTH_REQUIRED,
+                    "expected_deactivation_reason": PERMANENT_FAILURE_CODES["refresh_token_invalidated"],
+                    "expected_reset_at": 1700000000,
+                    "expected_blocked_at": 1699999900,
+                    "expected_refresh_token_encrypted": b"rt1",
+                },
+            )
+        ]
+
+        # Intervening credential repair after CAS write must not be overwritten,
+        # but committed CAS must still invalidate selection inputs and bump routing.
+        account_cache.clear_all_account_routing_unavailable()
+        invalidated.clear()
+        updates.clear()
+        routing_bumps.clear()
+
+        def _clear_on_update() -> None:
+            account_cache.clear_account_routing_unavailable("acc_detached_1")
+
+        on_update = _clear_on_update
+        row_intervened = _DetachedRow(
+            delete_requested_at=None,
+            status=AccountStatus.REAUTH_REQUIRED,
+            deactivation_reason=PERMANENT_FAILURE_CODES["refresh_token_invalidated"],
+            refresh_token_encrypted=b"rt1",
+            access_token_encrypted=b"at1",
+            reset_at=None,
+            blocked_at=None,
+        )
+        proxy_intervened = SimpleNamespace(
+            _encryptor=None,
+            _load_balancer=SimpleNamespace(
+                _repo_factory=make_repo_factory(row_intervened),
+                _encryptor=None,
+                _selection_inputs_cache=SimpleNamespace(invalidate=lambda: invalidated.append(True)),
+            ),
+        )
+        await streaming_helpers._clear_revoked_routing_block_if_repaired(proxy_intervened, cast(Account, account))
+        assert account_cache.is_account_routing_unavailable("acc_detached_1") is False
+        assert invalidated == [True]
+        # One bump from the intervening clear, plus one post-commit bump on mismatch.
+        assert routing_bumps == [NAMESPACE_ACCOUNT_ROUTING, NAMESPACE_ACCOUNT_ROUTING]
+
+        # Concurrent re-auth winning the CAS must not mark the account unavailable.
+        on_update = None
+        cas_result = False
+        invalidated.clear()
+        routing_bumps.clear()
+        row_race = _DetachedRow(
+            delete_requested_at=None,
+            status=AccountStatus.REAUTH_REQUIRED,
+            deactivation_reason=PERMANENT_FAILURE_CODES["refresh_token_invalidated"],
+            refresh_token_encrypted=b"rt1",
+            access_token_encrypted=b"at1",
+            reset_at=None,
+            blocked_at=None,
+        )
+        proxy_race = SimpleNamespace(
+            _encryptor=None,
+            _load_balancer=SimpleNamespace(
+                _repo_factory=make_repo_factory(row_race),
+                _encryptor=None,
+                _selection_inputs_cache=SimpleNamespace(invalidate=lambda: invalidated.append(True)),
+            ),
+        )
+        await streaming_helpers._clear_revoked_routing_block_if_repaired(proxy_race, cast(Account, account))
+        assert account_cache.is_account_routing_unavailable("acc_detached_1") is False
+        assert invalidated == []
+        assert routing_bumps == []
+
+        # Repaired credentials clear an existing routing block.
+        account_cache.mark_account_routing_unavailable("acc_detached_1")
+        routing_bumps.clear()
+        row_repaired = _DetachedRow(
+            delete_requested_at=None,
+            status=AccountStatus.ACTIVE,
+            deactivation_reason=None,
+            refresh_token_encrypted=b"rt2",
+            access_token_encrypted=b"at2",
+            reset_at=None,
+            blocked_at=None,
+        )
+        proxy_repaired = SimpleNamespace(
+            _encryptor=None,
+            _load_balancer=SimpleNamespace(
+                _repo_factory=make_repo_factory(row_repaired),
+                _encryptor=None,
+                _selection_inputs_cache=None,
+            ),
+        )
+        await streaming_helpers._clear_revoked_routing_block_if_repaired(proxy_repaired, cast(Account, account))
+        assert account_cache.is_account_routing_unavailable("acc_detached_1") is False
+        assert routing_bumps == [NAMESPACE_ACCOUNT_ROUTING]
+
+        # Intervening pause while the read session closes must not be cleared by stale repair.
+        account_cache.clear_all_account_routing_unavailable()
+        routing_bumps.clear()
+
+        def _pause_on_exit() -> None:
+            account_cache.mark_account_routing_unavailable("acc_detached_1")
+
+        on_exit = _pause_on_exit
+        row_repaired_before_pause = _DetachedRow(
+            delete_requested_at=None,
+            status=AccountStatus.ACTIVE,
+            deactivation_reason=None,
+            refresh_token_encrypted=b"rt2",
+            access_token_encrypted=b"at2",
+            reset_at=None,
+            blocked_at=None,
+        )
+        proxy_repaired_pause = SimpleNamespace(
+            _encryptor=None,
+            _load_balancer=SimpleNamespace(
+                _repo_factory=make_repo_factory(row_repaired_before_pause),
+                _encryptor=None,
+                _selection_inputs_cache=None,
+            ),
+        )
+        await streaming_helpers._clear_revoked_routing_block_if_repaired(proxy_repaired_pause, cast(Account, account))
+        assert account_cache.is_account_routing_unavailable("acc_detached_1") is True
+        assert routing_bumps == [NAMESPACE_ACCOUNT_ROUTING]
+        on_exit = None
+
+        # Already-available account does not trigger a redundant clear or bump.
+        account_cache.clear_all_account_routing_unavailable()
+        routing_bumps.clear()
+        block_gen_before = account_cache.account_routing_block_generation("acc_detached_1")
+        assert account_cache.clear_account_routing_unavailable_if_unblocked("acc_detached_1", block_gen_before) is False
+        assert account_cache.account_routing_block_generation("acc_detached_1") == block_gen_before
+        assert routing_bumps == []
+
+        # Remote repair via refresh_from_db advances repair_generation; pre-commit refreshes do not.
+        session = Mock(spec=AsyncSession)
+        session.in_transaction.return_value = False
+        refresh_result = Mock()
+        refresh_result.all.return_value = [
+            (
+                "acc_remote_1",
+                AccountStatus.ACTIVE,
+                None,
+                b"rt1",
+                b"at1",
+            )
+        ]
+        session.execute = AsyncMock(return_value=refresh_result)
+        local_cache = account_cache.RoutingAvailabilityCache(lambda: session)
+
+        await local_cache.refresh_from_db()
+        repair_gen_seeded = local_cache.repair_generation("acc_remote_1")
+        block_gen_seeded = local_cache.block_generation("acc_remote_1")
+
+        # Transition to non-blocking refresh_token_invalidated must NOT advance repair_generation or block_generation.
+        refresh_result.all.return_value = [
+            (
+                "acc_remote_1",
+                AccountStatus.REAUTH_REQUIRED,
+                PERMANENT_FAILURE_CODES["refresh_token_invalidated"],
+                b"rt1",
+                b"at1",
+            )
+        ]
+        await local_cache.refresh_from_db()
+        assert local_cache.repair_generation("acc_remote_1") == repair_gen_seeded
+        assert local_cache.block_generation("acc_remote_1") == block_gen_seeded
+
+        # Remote repair to ACTIVE with rotated credentials advances repair_generation.
+        refresh_result.all.return_value = [("acc_remote_1", AccountStatus.ACTIVE, None, b"rt2", b"at2")]
+        await local_cache.refresh_from_db()
+        assert local_cache.repair_generation("acc_remote_1") > repair_gen_seeded
+        assert local_cache.block_generation("acc_remote_1") == block_gen_seeded
+        assert local_cache.is_unavailable("acc_remote_1") is False
+
+        routing_bumps.clear()
+        assert (
+            local_cache.mark_unavailable_if_unrepaired("acc_remote_1", repair_gen_seeded, notify_on_mismatch=True)
+            is False
+        )
+        assert local_cache.is_unavailable("acc_remote_1") is False
+        assert routing_bumps == [NAMESPACE_ACCOUNT_ROUTING]
+
+        # observe_missing_status followed by an unchanged refresh_from_db does not advance either generation.
+        session.scalar = AsyncMock(
+            side_effect=[AccountStatus.REAUTH_REQUIRED, PERMANENT_FAILURE_CODES["refresh_token_invalidated"]]
+        )
+        refresh_result.all.return_value = [
+            (
+                "acc_remote_1",
+                AccountStatus.ACTIVE,
+                None,
+                b"rt2",
+                b"at2",
+            ),
+            (
+                "acc_missing_1",
+                AccountStatus.REAUTH_REQUIRED,
+                PERMANENT_FAILURE_CODES["refresh_token_invalidated"],
+                b"rt_m",
+                b"at_m",
+            ),
+        ]
+        await local_cache.observe_missing_status("acc_missing_1")
+        repair_gen_missing = local_cache.repair_generation("acc_missing_1")
+        block_gen_missing = local_cache.block_generation("acc_missing_1")
+        await local_cache.refresh_from_db()
+        assert local_cache.repair_generation("acc_missing_1") == repair_gen_missing
+        assert local_cache.block_generation("acc_missing_1") == block_gen_missing
+
+        # Repairing acc_missing_1 from REAUTH_REQUIRED(refresh_token_invalidated) to ACTIVE advances repair_generation.
+        refresh_result.all.return_value = [
+            (
+                "acc_remote_1",
+                AccountStatus.ACTIVE,
+                None,
+                b"rt2",
+                b"at2",
+            ),
+            (
+                "acc_missing_1",
+                AccountStatus.ACTIVE,
+                None,
+                b"rt_m2",
+                b"at_m2",
+            ),
+        ]
+        await local_cache.refresh_from_db()
+        assert local_cache.repair_generation("acc_missing_1") > repair_gen_missing
+
+        # Routine no-op refresh preserves both generations on acc_remote_1.
+        repair_gen_noop = local_cache.repair_generation("acc_remote_1")
+        block_gen_noop = local_cache.block_generation("acc_remote_1")
+        await local_cache.refresh_from_db()
+        assert local_cache.repair_generation("acc_remote_1") == repair_gen_noop
+        assert local_cache.block_generation("acc_remote_1") == block_gen_noop
+
+        # Blocking transitions (ACTIVE -> PAUSED, PAUSED -> DEACTIVATED, and creds_changed while blocked)
+        # advance block_generation and fence clear_unavailable_if_unblocked.
+        refresh_result.all.return_value = [("acc_remote_1", AccountStatus.PAUSED, None, b"rt2", b"at2")]
+        await local_cache.refresh_from_db()
+        block_gen_paused = local_cache.block_generation("acc_remote_1")
+        assert block_gen_paused > block_gen_noop
+        assert local_cache.clear_unavailable_if_unblocked("acc_remote_1", block_gen_noop) is False
+        assert local_cache.is_unavailable("acc_remote_1") is True
+
+        refresh_result.all.return_value = [("acc_remote_1", AccountStatus.DEACTIVATED, None, b"rt2", b"at2")]
+        await local_cache.refresh_from_db()
+        block_gen_deactivated = local_cache.block_generation("acc_remote_1")
+        assert block_gen_deactivated > block_gen_paused
+
+        # Creds-changed while remaining in same blocking status/reason also advances block_generation (ABA guard).
+        refresh_result.all.return_value = [("acc_remote_1", AccountStatus.DEACTIVATED, None, b"rt3", b"at3")]
+        await local_cache.refresh_from_db()
+        assert local_cache.block_generation("acc_remote_1") > block_gen_deactivated
+
+        # Unblock PAUSED/DEACTIVATED -> ACTIVE without credential change advances repair_generation.
+        repair_gen_before_unblock = local_cache.repair_generation("acc_remote_1")
+        refresh_result.all.return_value = [("acc_remote_1", AccountStatus.ACTIVE, None, b"rt3", b"at3")]
+        await local_cache.refresh_from_db()
+        repair_gen_after_unblock = local_cache.repair_generation("acc_remote_1")
+        assert repair_gen_after_unblock > repair_gen_before_unblock
+
+        # Dropped local mark on routable DB state advances repair_generation.
+        local_cache.mark_unavailable("acc_remote_1")
+        await local_cache.refresh_from_db()
+        assert local_cache.repair_generation("acc_remote_1") > repair_gen_after_unblock
+
+        # Blocking branch in helper emits routing bump even on repair-generation mismatch.
+        account_cache.clear_all_account_routing_unavailable()
+        routing_bumps.clear()
+
+        def _clear_on_exit() -> None:
+            account_cache.clear_account_routing_unavailable("acc_detached_1")
+
+        on_exit = _clear_on_exit
+        row_paused = _DetachedRow(
+            delete_requested_at=None,
+            status=AccountStatus.PAUSED,
+            deactivation_reason=None,
+            refresh_token_encrypted=b"rt1",
+            access_token_encrypted=b"at1",
+            reset_at=None,
+            blocked_at=None,
+        )
+        proxy_paused = SimpleNamespace(
+            _encryptor=None,
+            _load_balancer=SimpleNamespace(
+                _repo_factory=make_repo_factory(row_paused),
+                _encryptor=None,
+                _selection_inputs_cache=SimpleNamespace(invalidate=lambda: invalidated.append(True)),
+            ),
+        )
+        await streaming_helpers._clear_revoked_routing_block_if_repaired(proxy_paused, cast(Account, account))
+        assert account_cache.is_account_routing_unavailable("acc_detached_1") is False
+        assert routing_bumps == [NAMESPACE_ACCOUNT_ROUTING, NAMESPACE_ACCOUNT_ROUTING]
+        on_exit = None
+
+        # Missing update_status_if_current leaves updated=False without marking or invalidating.
+        account_cache.clear_all_account_routing_unavailable()
+        invalidated.clear()
+        routing_bumps.clear()
+
+        class _ReadOnlyRepo:
+            async def get_by_id_fresh(self, _aid: str) -> _DetachedRow:
+                return _DetachedRow(
+                    delete_requested_at=None,
+                    status=AccountStatus.REAUTH_REQUIRED,
+                    deactivation_reason=PERMANENT_FAILURE_CODES["refresh_token_invalidated"],
+                    refresh_token_encrypted=b"rt1",
+                    access_token_encrypted=b"at1",
+                    reset_at=None,
+                    blocked_at=None,
+                )
+
+        from contextlib import asynccontextmanager as _acm
+
+        @_acm
+        async def _readonly_factory():
+            yield SimpleNamespace(accounts=_ReadOnlyRepo())
+
+        proxy_readonly = SimpleNamespace(
+            _encryptor=None,
+            _load_balancer=SimpleNamespace(
+                _repo_factory=_readonly_factory,
+                _encryptor=None,
+                _selection_inputs_cache=SimpleNamespace(invalidate=lambda: invalidated.append(True)),
+            ),
+        )
+        await streaming_helpers._clear_revoked_routing_block_if_repaired(proxy_readonly, cast(Account, account))
+        assert account_cache.is_account_routing_unavailable("acc_detached_1") is False
+        assert invalidated == []
+        assert routing_bumps == []
+
+        # Unseeded refresh_from_db observing a blocking state advances block_generation.
+        unseeded_cache = account_cache.RoutingAvailabilityCache(lambda: session)
+        unseeded_block_gen = unseeded_cache.block_generation("acc_unseeded")
+        refresh_result.all.return_value = [("acc_unseeded", AccountStatus.PAUSED, None, b"rt_u", b"at_u")]
+        await unseeded_cache.refresh_from_db()
+        assert unseeded_cache.block_generation("acc_unseeded") > unseeded_block_gen
+        assert unseeded_cache.clear_unavailable_if_unblocked("acc_unseeded", unseeded_block_gen) is False
+        assert unseeded_cache.is_unavailable("acc_unseeded") is True
+
+        # observe_missing_status advances block_generation on PAUSED and repair_generation on ACTIVE.
+        session.scalar = AsyncMock(side_effect=[AccountStatus.PAUSED])
+        missing_paused_block_gen = unseeded_cache.block_generation("acc_missing_paused")
+        await unseeded_cache.observe_missing_status("acc_missing_paused")
+        assert unseeded_cache.block_generation("acc_missing_paused") > missing_paused_block_gen
+        assert unseeded_cache.clear_unavailable_if_unblocked("acc_missing_paused", missing_paused_block_gen) is False
+        assert unseeded_cache.is_unavailable("acc_missing_paused") is True
+
+        session.scalar = AsyncMock(side_effect=[AccountStatus.ACTIVE])
+        missing_active_repair_gen = unseeded_cache.repair_generation("acc_missing_active")
+        await unseeded_cache.observe_missing_status("acc_missing_active")
+        assert unseeded_cache.repair_generation("acc_missing_active") > missing_active_repair_gen
+        assert unseeded_cache.mark_unavailable_if_unrepaired("acc_missing_active", missing_active_repair_gen) is False
+        assert unseeded_cache.is_unavailable("acc_missing_active") is False
+
+        # Cancellation during CAS session teardown still publishes post-commit routing mark & cache invalidation.
+        import asyncio
+
+        account_cache.clear_all_account_routing_unavailable()
+        invalidated.clear()
+        routing_bumps.clear()
+        cas_result = True
+
+        def _cancel_after_cas_commit() -> None:
+            if updates:
+                raise asyncio.CancelledError
+
+        on_exit = _cancel_after_cas_commit
+        updates.clear()
+        row_cancel = _DetachedRow(
+            delete_requested_at=None,
+            status=AccountStatus.REAUTH_REQUIRED,
+            deactivation_reason=PERMANENT_FAILURE_CODES["refresh_token_invalidated"],
+            refresh_token_encrypted=b"rt1",
+            access_token_encrypted=b"at1",
+            reset_at=None,
+            blocked_at=None,
+        )
+        proxy_cancel = SimpleNamespace(
+            _encryptor=None,
+            _load_balancer=SimpleNamespace(
+                _repo_factory=make_repo_factory(row_cancel),
+                _encryptor=None,
+                _selection_inputs_cache=SimpleNamespace(invalidate=lambda: invalidated.append(True)),
+            ),
+        )
+        with pytest.raises(asyncio.CancelledError):
+            await streaming_helpers._clear_revoked_routing_block_if_repaired(proxy_cancel, cast(Account, account))
+        assert account_cache.is_account_routing_unavailable("acc_detached_1") is True
+        assert invalidated == [True]
+        assert routing_bumps == [NAMESPACE_ACCOUNT_ROUTING]
+        on_exit = None
+
+        # Triggering error_code (e.g. token_expired) preserves its permanent-failure reason in fallback CAS.
+        account_cache.clear_all_account_routing_unavailable()
+        updates.clear()
+        invalidated.clear()
+        routing_bumps.clear()
+        row_expired = _DetachedRow(
+            delete_requested_at=None,
+            status=AccountStatus.REAUTH_REQUIRED,
+            deactivation_reason=PERMANENT_FAILURE_CODES["refresh_token_invalidated"],
+            refresh_token_encrypted=b"rt1",
+            access_token_encrypted=b"at1",
+            reset_at=None,
+            blocked_at=None,
+        )
+        proxy_expired = SimpleNamespace(
+            _encryptor=None,
+            _load_balancer=SimpleNamespace(
+                _repo_factory=make_repo_factory(row_expired),
+                _encryptor=None,
+                _selection_inputs_cache=SimpleNamespace(invalidate=lambda: invalidated.append(True)),
+            ),
+        )
+        await streaming_helpers._clear_revoked_routing_block_if_repaired(
+            proxy_expired,
+            cast(Account, account),
+            error_code="token_expired",
+        )
+        assert updates[0][0][2] == PERMANENT_FAILURE_CODES["token_expired"]
+        assert account_cache.is_account_routing_unavailable("acc_detached_1") is True
+        assert invalidated == [True]
+        assert routing_bumps == [NAMESPACE_ACCOUNT_ROUTING]
+    finally:
+        account_cache.clear_all_account_routing_unavailable()
+
+
+@pytest.mark.asyncio
 async def test_stream_with_retry_keyed_queued_penalty_flushes_on_cancel(monkeypatch):
     """Cancel after a queued keyed mid-loop penalty must still flush health.
 
@@ -36120,14 +36937,14 @@ async def test_finalize_websocket_health_waits_for_confirmed_settlement_fallback
             api_key: ApiKeyData,
             api_key_reservation: proxy_service.ApiKeyUsageReservationData,
             request_id: str,
-            release_on_failure: bool = True,
+            **settlement_options,
         ) -> None:
             original_track(
                 task,
                 api_key=api_key,
                 api_key_reservation=api_key_reservation,
                 request_id=request_id,
-                release_on_failure=release_on_failure,
+                **settlement_options,
             )
             task.cancel()
 

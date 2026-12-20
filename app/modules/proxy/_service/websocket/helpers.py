@@ -795,6 +795,7 @@ def _retire_websocket_continuity_anchor(continuity_state: _WebSocketContinuitySt
     continuity_state.last_completed_input_count = 0
     continuity_state.last_completed_input_prefix_fingerprint = None
     continuity_state.last_completed_input_covers_context = False
+    continuity_state.last_completed_output_items = ()
     continuity_state.last_pending_function_call_ids = []
     continuity_state.last_pending_tool_call_types = {}
 
@@ -960,6 +961,7 @@ def _record_websocket_continuity_completion(
     else:
         continuity_state.last_completed_input_count = 0
         continuity_state.last_completed_input_prefix_fingerprint = None
+    continuity_state.last_completed_output_items = tuple(request_state.completed_output_items)
     continuity_state.last_pending_function_call_ids = list(request_state.pending_function_call_ids)
     continuity_state.last_pending_tool_call_types = dict(request_state.pending_tool_call_types)
 
@@ -2275,19 +2277,18 @@ async def _release_websocket_response_create_gate(
     if request_state.response_create_admission is not None:
         request_state.response_create_admission.release()
         request_state.response_create_admission = None
-    if account_response_create_lease is not None and account_response_create_release is not None:
-        cancellation = await _await_cleanup_deferring_cancellation(
-            account_response_create_release(account_response_create_lease),
-            scheduler=scheduler,
-        )
-    request_state.awaiting_response_created = False
-    request_state.response_create_gate = None
-    if not request_state.response_create_gate_acquired:
-        if cancellation is not None:
-            raise cancellation
-        return
-    request_state.response_create_gate_acquired = False
-    response_create_gate.release()
+    try:
+        if account_response_create_lease is not None and account_response_create_release is not None:
+            cancellation = await _await_cleanup_deferring_cancellation(
+                account_response_create_release(account_response_create_lease),
+                scheduler=scheduler,
+            )
+    finally:
+        request_state.awaiting_response_created = False
+        request_state.response_create_gate = None
+        if request_state.response_create_gate_acquired:
+            request_state.response_create_gate_acquired = False
+            response_create_gate.release()
     if cancellation is not None:
         raise cancellation
 

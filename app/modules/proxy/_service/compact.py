@@ -86,6 +86,7 @@ from app.modules.proxy.continuity import (
     resolve_required_account_id,
     without_http_bridge_session_affinity_headers,
 )
+from app.modules.proxy.durable_bridge_coordinator import DurableBridgeLookup
 from app.modules.proxy.helpers import (
     _header_account_id,
     _normalize_error_code,
@@ -193,6 +194,7 @@ class _CompactServiceProtocol(Protocol):
         turn_state: str,
         api_key: ApiKeyData | None,
         fail_on_missing: bool = True,
+        allow_retired_owner_recovery: bool = False,
     ) -> str | None: ...
 
     async def _compact_owner_selection_loss_is_quota_caused(self, account_id: str) -> bool: ...
@@ -672,6 +674,7 @@ class _CompactMixin:
         turn_state: str,
         api_key: ApiKeyData | None,
         fail_on_missing: bool = True,
+        allow_retired_owner_recovery: bool = False,
     ) -> str | None:
         """Resolve a turn-state token to its API-key-scoped HTTP bridge owner.
 
@@ -686,8 +689,45 @@ class _CompactMixin:
         registered bridge aliases on later turns.  Callers may pass
         ``fail_on_missing=False`` only for those synthetic placeholders so an
         unregistered first-turn placeholder still allows weaker routing signals
-        such as file ownership to run.
+        such as file ownership to run; once a durable record exists, an
+        unretired ownerless alias still fails closed.
+
+        Only HTTP Responses callers pass ``allow_retired_owner_recovery=True``
+        so retired rows allow fresh selection on HTTP Responses while compact
+        requests stay owner-bound or fail closed.
         """
+        owner, durable_lookup = await self._lookup_turn_state_owner(
+            turn_state=turn_state,
+            api_key=api_key,
+        )
+        if (
+            allow_retired_owner_recovery
+            and durable_lookup is not None
+            and getattr(durable_lookup, "continuity_abandoned", False) is True
+        ):
+            # Retirement proves the prior owner was deliberately abandoned so
+            # HTTP Responses callers proceed without a pinned turn-state owner.
+            return None
+        if owner is not None:
+            return owner
+        if not fail_on_missing and durable_lookup is None:
+            return None
+        raise ProxyResponseError(
+            502,
+            openai_error(
+                "turn_state_owner_unavailable",
+                "Turn-state owner account is unavailable; retry the logical turn.",
+                error_type="server_error",
+            ),
+        )
+
+    async def _lookup_turn_state_owner(
+        self,
+        *,
+        turn_state: str,
+        api_key: ApiKeyData | None,
+        include_latest: bool = False,
+    ) -> tuple[str | None, DurableBridgeLookup | None]:
         proxy = cast(_CompactServiceProtocol, self)
         normalized_turn_state = turn_state.strip()
         if not normalized_turn_state:
@@ -719,7 +759,10 @@ class _CompactMixin:
             durable_lookup = await proxy._durable_bridge.lookup_turn_state_target(
                 turn_state=normalized_turn_state,
                 api_key_id=api_key_id,
+                include_latest=include_latest,
             )
+        except ProxyResponseError:
+            raise
         except Exception as exc:
             raise ProxyResponseError(
                 502,
@@ -759,17 +802,7 @@ class _CompactMixin:
                         error_type="server_error",
                     ),
                 )
-            return resolved_owner
-        if not fail_on_missing:
-            return None
-        raise ProxyResponseError(
-            502,
-            openai_error(
-                "turn_state_owner_unavailable",
-                "Turn-state owner account is unavailable; retry the logical turn.",
-                error_type="server_error",
-            ),
-        )
+        return resolved_owner, durable_lookup
 
     async def compact_responses(
         self,

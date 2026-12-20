@@ -79,9 +79,12 @@ def test_populated_invite_history_survives_merge_reversal(migration_url: str, st
             before.update({table: _rows(connection, table) for table in _TABLES[:-1]})
         script = ScriptDirectory.from_config(_build_alembic_config(url))
         head = _current_head(url)
+        # Reverse the invite merge without crossing the later, explicitly
+        # forward-only populated MySQL report-model migration. The final
+        # upgrade below still tests the current head and checks schema drift.
+        reversible = "20261219_010000_merge_mysql_credit_heads" if engine.dialect.name in ("mysql", "mariadb") else head
         assert script.get_revision(_INVITE_MERGE).down_revision == (_AFFINITY, _INVITES)
-        assert run_upgrade(url, "head", bootstrap_legacy=False).current_revision == head
-        assert check_schema_drift(url) == ()
+        assert run_upgrade(url, reversible, bootstrap_legacy=False).current_revision == reversible
         with engine.connect() as connection:
             for table, rows in before.items():
                 _assert_rows_preserved(connection, table, rows)

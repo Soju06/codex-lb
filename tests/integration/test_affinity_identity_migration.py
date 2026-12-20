@@ -81,7 +81,13 @@ def migration_url(tmp_path: Path, db_setup: bool) -> Iterator[str]:
 
 
 def _rows(connection: Connection, table: str) -> list[dict]:
-    return [dict(row) for row in connection.execute(text(f"SELECT * FROM {table}")).mappings()]
+    rows = [dict(row) for row in connection.execute(text(f"SELECT * FROM {table}")).mappings()]
+    if table == "request_logs":
+        # The MySQL model migration changes the driver representation, not the name.
+        for row in rows:
+            if isinstance(row["model"], bytes):
+                row["model"] = row["model"].decode("utf-8")
+    return rows
 
 
 def _auth_snapshot(connection: Connection) -> dict[str, list[dict]]:

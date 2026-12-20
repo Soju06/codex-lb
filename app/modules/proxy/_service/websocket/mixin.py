@@ -3048,9 +3048,9 @@ class _WebSocketMixin:
                         # The reader can retire the socket or finalize an
                         # unsent request while authorization awaits. Sample
                         # reconnect and bind dispatch ownership before context
-                        # persistence, then stamp response_create_sent_at
-                        # atomically under pending_lock with no further await
-                        # before send_text().
+                        # persistence, then claim dispatch and stamp
+                        # response_create_sent_at under a single pending_lock
+                        # with no further await before send_text().
                         request_budget_seconds = _facade()._stream_request_budget_seconds(
                             runtime_settings, request_transport="websocket"
                         )
@@ -3058,6 +3058,26 @@ class _WebSocketMixin:
                         dispatch_requires_reconnect = False
                         dispatch_pending = False
                         dispatch_expired = False
+                        if (
+                            not (upstream_control is not None and upstream_control.reconnect_requested)
+                            and request_state in pending_requests
+                            and clock.monotonic() < request_state.started_at + request_budget_seconds
+                        ):
+                            dispatch_owner_bound = _bind_websocket_request_dispatch_owner(
+                                request_state,
+                                account_id=account.id,
+                                exact_request_text=text_data,
+                            )
+                            if not dispatch_owner_bound:
+                                raise ProxyResponseError(
+                                    502,
+                                    openai_error(
+                                        "previous_response_owner_unavailable",
+                                        "Request payload owner account is unavailable; retry later.",
+                                        error_type="server_error",
+                                    ),
+                                )
+                            await record_context_dispatch(payload, api_key, account.id)
                         async with pending_lock:
                             dispatch_requires_reconnect = (
                                 upstream_control is not None and upstream_control.reconnect_requested
@@ -3069,33 +3089,13 @@ class _WebSocketMixin:
                                     and clock.monotonic() >= request_state.started_at + request_budget_seconds
                                 )
                                 if dispatch_pending and not dispatch_expired:
-                                    dispatch_owner_bound = _bind_websocket_request_dispatch_owner(
-                                        request_state,
-                                        account_id=account.id,
-                                        exact_request_text=text_data,
-                                    )
-                        if not dispatch_requires_reconnect and dispatch_pending and not dispatch_expired:
-                            if not dispatch_owner_bound:
-                                raise ProxyResponseError(
-                                    502,
-                                    openai_error(
-                                        "previous_response_owner_unavailable",
-                                        "Request payload owner account is unavailable; retry later.",
-                                        error_type="server_error",
-                                    ),
-                                )
-                            await record_context_dispatch(payload, api_key, account.id)
-                            async with pending_lock:
-                                dispatch_requires_reconnect = (
-                                    upstream_control is not None and upstream_control.reconnect_requested
-                                )
-                                if not dispatch_requires_reconnect:
-                                    dispatch_pending = request_state in pending_requests
-                                    dispatch_expired = (
-                                        dispatch_pending
-                                        and clock.monotonic() >= request_state.started_at + request_budget_seconds
-                                    )
-                                    if dispatch_pending and not dispatch_expired:
+                                    if not dispatch_owner_bound:
+                                        dispatch_owner_bound = _bind_websocket_request_dispatch_owner(
+                                            request_state,
+                                            account_id=account.id,
+                                            exact_request_text=text_data,
+                                        )
+                                    if dispatch_owner_bound:
                                         request_state.response_create_sent_at = clock.monotonic()
                         if not dispatch_requires_reconnect:
                             if not dispatch_pending:
@@ -3130,6 +3130,15 @@ class _WebSocketMixin:
                                     response_create_gate=response_create_gate,
                                 )
                                 continue
+                            if not dispatch_owner_bound:
+                                raise ProxyResponseError(
+                                    502,
+                                    openai_error(
+                                        "previous_response_owner_unavailable",
+                                        "Request payload owner account is unavailable; retry later.",
+                                        error_type="server_error",
+                                    ),
+                                )
                     if (
                         is_response_create
                         and text_data is not None

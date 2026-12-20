@@ -2155,6 +2155,16 @@
         "code",
         "test"
       ]
+    },
+    {
+      "login": "zeroicey",
+      "name": "happpy",
+      "avatar_url": "https://avatars.githubusercontent.com/u/59323300?v=4",
+      "profile": "https://github.com/zeroicey",
+      "contributions": [
+        "code",
+        "test"
+      ]
     }
   ],
   "contributorsPerLine": 7,

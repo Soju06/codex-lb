@@ -2277,19 +2277,18 @@ async def _release_websocket_response_create_gate(
     if request_state.response_create_admission is not None:
         request_state.response_create_admission.release()
         request_state.response_create_admission = None
-    if account_response_create_lease is not None and account_response_create_release is not None:
-        cancellation = await _await_cleanup_deferring_cancellation(
-            account_response_create_release(account_response_create_lease),
-            scheduler=scheduler,
-        )
-    request_state.awaiting_response_created = False
-    request_state.response_create_gate = None
-    if not request_state.response_create_gate_acquired:
-        if cancellation is not None:
-            raise cancellation
-        return
-    request_state.response_create_gate_acquired = False
-    response_create_gate.release()
+    try:
+        if account_response_create_lease is not None and account_response_create_release is not None:
+            cancellation = await _await_cleanup_deferring_cancellation(
+                account_response_create_release(account_response_create_lease),
+                scheduler=scheduler,
+            )
+    finally:
+        request_state.awaiting_response_created = False
+        request_state.response_create_gate = None
+        if request_state.response_create_gate_acquired:
+            request_state.response_create_gate_acquired = False
+            response_create_gate.release()
     if cancellation is not None:
         raise cancellation
 

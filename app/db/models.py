@@ -354,7 +354,10 @@ class RequestReportHourlyRollup(Base):
     account_id: Mapped[str] = mapped_column(mysql_string_for("account_id"), primary_key=True)
     api_key_id: Mapped[str] = mapped_column(mysql_string_for("api_key_id"), primary_key=True)
     model_id: Mapped[int] = mapped_column(
-        BigInteger, ForeignKey("request_report_models.id"), primary_key=True, autoincrement=False
+        BigInteger,
+        ForeignKey("request_report_models.id", name="fk_report_hourly_model"),
+        primary_key=True,
+        autoincrement=False,
     )
     useragent_group: Mapped[str] = mapped_column(mysql_string_for("useragent_group"), primary_key=True)
     conversation_id: Mapped[str] = mapped_column(mysql_string_for("conversation_id"), primary_key=True)

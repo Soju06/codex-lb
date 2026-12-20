@@ -20,6 +20,8 @@ depends_on = None
 
 _REPORTS = "request_report_hourly_rollups"
 _MODELS = "request_report_models"
+_MODEL_FK = "fk_report_hourly_model"
+_REFLECTED_MODEL_FK = f"fk_{_REPORTS}_model_id"
 _KEYS = ("bucket_epoch", "account_id", "api_key_id", "model", "useragent_group", "conversation_id")
 # Frozen runtime columns; historical migration heuristics deliberately stay put.
 _MODEL_TABLES = (
@@ -48,9 +50,23 @@ def _models(bind: Connection) -> sa.Table:
 def _replace_key(bind: Connection, *, normalized: bool) -> None:
     inspector = sa.inspect(bind)
     old_pk = inspector.get_pk_constraint(_REPORTS)["name"] or f"pk_{_REPORTS}"
-    with op.batch_alter_table(_REPORTS, naming_convention={"pk": "pk_%(table_name)s"}) as batch:
-        if not normalized:
-            batch.drop_constraint("fk_report_hourly_model", type_="foreignkey")
+    model_fk = None
+    if not normalized:
+        [foreign_key] = [
+            fk
+            for fk in inspector.get_foreign_keys(_REPORTS)
+            if fk["constrained_columns"] == ["model_id"]
+            and fk["referred_table"] == _MODELS
+            and fk["referred_columns"] == ["id"]
+        ]
+        # Older metadata-created databases may use a server-assigned name or
+        # an unnamed SQLite foreign key. Name the latter during batch reflection.
+        model_fk = foreign_key["name"] or _REFLECTED_MODEL_FK
+    with op.batch_alter_table(
+        _REPORTS, naming_convention={"pk": "pk_%(table_name)s", "fk": "fk_%(table_name)s_%(column_0_name)s"}
+    ) as batch:
+        if model_fk is not None:
+            batch.drop_constraint(model_fk, type_="foreignkey")
         batch.drop_constraint(old_pk, type_="primary")
         batch.drop_column("model" if normalized else "model_id")
         batch.alter_column(
@@ -62,7 +78,7 @@ def _replace_key(bind: Connection, *, normalized: bool) -> None:
             f"pk_{_REPORTS}", ["model_id" if key == "model" and normalized else key for key in _KEYS]
         )
         if normalized:
-            batch.create_foreign_key("fk_report_hourly_model", _MODELS, ["model_id"], ["id"])
+            batch.create_foreign_key(_MODEL_FK, _MODELS, ["model_id"], ["id"])
 
 
 def upgrade() -> None:

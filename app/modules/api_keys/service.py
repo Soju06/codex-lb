@@ -18,6 +18,12 @@ from app.core.clients.thread_cache_identity import (
     THREAD_CACHE_IDENTITY_MODES,
     normalize_thread_cache_identity_mode,
 )
+from app.core.usage.credit_pricing import (
+    CREDIT_SCALE,
+    MAX_CREDIT_LIMIT,
+    CreditPricingUnavailable,
+    credit_units_for_usage,
+)
 from app.core.usage.pricing import (
     UsageTokens,
     calculate_cost_microdollars_from_usage,
@@ -92,6 +98,7 @@ class ApiKeysRepositoryProtocol(Protocol):
         name: str | _Unset = ...,
         allowed_models: str | None | _Unset = ...,
         apply_to_codex_model: bool | _Unset = ...,
+        auto_enable_astra_notes: bool | _Unset = ...,
         enforced_model: str | None | _Unset = ...,
         enforced_reasoning_effort: str | None | _Unset = ...,
         allowed_reasoning_efforts: str | None | _Unset = ...,
@@ -140,6 +147,7 @@ class ApiKeysRepositoryProtocol(Protocol):
         input_tokens: int,
         output_tokens: int,
         cost_microdollars: int,
+        credit_units: int = 0,
     ) -> None: ...
 
     async def reset_limit(self, limit_id: int, *, expected_reset_at: datetime, new_reset_at: datetime) -> bool: ...
@@ -169,6 +177,7 @@ class ApiKeysRepositoryProtocol(Protocol):
         key_id: str,
         model: str,
         items: list[UsageReservationItemData],
+        credit_service_tier: str | None = None,
     ) -> None: ...
 
     async def get_usage_reservation(self, reservation_id: str) -> UsageReservationData | None: ...
@@ -298,6 +307,7 @@ class ApiKeyCreateData:
     name: str
     allowed_models: list[str] | None
     apply_to_codex_model: bool = False
+    auto_enable_astra_notes: bool = False
     enforced_model: str | None = None
     enforced_reasoning_effort: str | None = None
     allowed_reasoning_efforts: list[str] | None = None
@@ -320,6 +330,8 @@ class ApiKeyUpdateData:
     allowed_models_set: bool = False
     apply_to_codex_model: bool | None = None
     apply_to_codex_model_set: bool = False
+    auto_enable_astra_notes: bool | None = None
+    auto_enable_astra_notes_set: bool = False
     enforced_model: str | None = None
     enforced_model_set: bool = False
     enforced_reasoning_effort: str | None = None
@@ -364,6 +376,7 @@ class ApiKeyData:
     last_used_at: datetime | None
     allowed_reasoning_efforts: list[str] | None = None
     apply_to_codex_model: bool = False
+    auto_enable_astra_notes: bool = False
     traffic_class: str = TRAFFIC_CLASS_FOREGROUND
     transport_policy_override: str | None = None
     thread_cache_identity_override: str | None = None
@@ -525,6 +538,7 @@ class ApiKeysService:
             key_prefix=plain_key[:15],
             allowed_models=_serialize_allowed_models(normalized_allowed_models),
             apply_to_codex_model=bool(payload.apply_to_codex_model),
+            auto_enable_astra_notes=payload.auto_enable_astra_notes,
             enforced_model=enforced_model,
             enforced_reasoning_effort=enforced_reasoning_effort,
             allowed_reasoning_efforts=_serialize_allowed_reasoning_efforts(allowed_reasoning_efforts),
@@ -659,6 +673,10 @@ class ApiKeysService:
         else:
             apply_to_codex_model = _UNSET
 
+        auto_enable_astra_notes: bool | _Unset = _UNSET
+        if payload.auto_enable_astra_notes_set and payload.auto_enable_astra_notes is not None:
+            auto_enable_astra_notes = payload.auto_enable_astra_notes
+
         if payload.enforced_reasoning_effort_set:
             enforced_reasoning_effort = _normalize_reasoning_effort(payload.enforced_reasoning_effort)
         else:
@@ -741,6 +759,7 @@ class ApiKeysService:
                 name=_normalize_name(payload.name or "") if payload.name_set else _UNSET,
                 allowed_models=_serialize_allowed_models(allowed_models) if payload.allowed_models_set else _UNSET,
                 apply_to_codex_model=apply_to_codex_model,
+                auto_enable_astra_notes=auto_enable_astra_notes,
                 enforced_model=enforced_model if payload.enforced_model_set else _UNSET,
                 enforced_reasoning_effort=(
                     enforced_reasoning_effort if payload.enforced_reasoning_effort_set else _UNSET
@@ -803,6 +822,7 @@ class ApiKeysService:
             or payload.name_set
             or payload.allowed_models_set
             or payload.apply_to_codex_model_set
+            or payload.auto_enable_astra_notes_set
             or payload.enforced_model_set
             or payload.enforced_reasoning_effort_set
             or payload.allowed_reasoning_efforts_set
@@ -908,6 +928,7 @@ class ApiKeysService:
         request_model: str | None,
         request_service_tier: str | None = None,
         request_usage_budget: ApiKeyRequestUsageBudget | None = None,
+        request_is_metadata: bool = False,
     ) -> ApiKeyUsageReservationData | None:
         for attempt in range(_SQLITE_BUSY_RETRY_ATTEMPTS):
             try:
@@ -916,6 +937,7 @@ class ApiKeysService:
                     request_model=request_model,
                     request_service_tier=request_service_tier,
                     request_usage_budget=request_usage_budget,
+                    request_is_metadata=request_is_metadata,
                 )
             except OperationalError as exc:
                 await self._repository.rollback()
@@ -950,6 +972,7 @@ class ApiKeysService:
         request_model: str | None,
         request_service_tier: str | None,
         request_usage_budget: ApiKeyRequestUsageBudget | None,
+        request_is_metadata: bool,
     ) -> ApiKeyUsageReservationData | None:
         now = utcnow()
         async with sqlite_writer_section():
@@ -985,13 +1008,15 @@ class ApiKeysService:
                         )
                     if limit.current_value >= ceiling:
                         raise _rate_limit_exceeded_error(limit)
-                    reserve_delta = _reserve_delta_for_limit(
-                        limit,
-                        ceiling=ceiling,
-                        request_model=request_model,
-                        request_service_tier=request_service_tier,
-                        request_usage_budget=normalized_usage_budget,
-                    )
+                    reserve_delta = 0
+                    if not request_is_metadata or limit.limit_type != LimitType.CREDITS:
+                        reserve_delta = _reserve_delta_for_limit(
+                            limit,
+                            ceiling=ceiling,
+                            request_model=request_model,
+                            request_service_tier=request_service_tier,
+                            request_usage_budget=normalized_usage_budget,
+                        )
                     if reserve_delta > 0:
                         result = await self._repository.try_reserve_usage(
                             limit.id,
@@ -1045,6 +1070,7 @@ class ApiKeysService:
                         key_id=key_id,
                         model=request_model or "",
                         items=reservation_items,
+                        credit_service_tier=request_service_tier,
                     )
                     await self._repository.commit()
             except Exception:
@@ -1213,10 +1239,11 @@ class ApiKeysService:
         cached_input_tokens: int | None = None,
         service_tier: str | None = None,
         cache_write_input_tokens: int | None = None,
-    ) -> None:
+    ) -> bool:
+        """Return whether failed usage was committed or already settled as failed."""
         for attempt in range(_SQLITE_BUSY_RETRY_ATTEMPTS):
             try:
-                await self._settle_usage_reservation(
+                return await self._settle_usage_reservation(
                     reservation_id,
                     model=model,
                     input_tokens=input_tokens,
@@ -1226,7 +1253,6 @@ class ApiKeysService:
                     status="failed",
                     cache_write_input_tokens=cache_write_input_tokens,
                 )
-                return
             except OperationalError as exc:
                 await self._repository.rollback()
                 if not await should_retry_after_sqlite_lock(
@@ -1252,20 +1278,31 @@ class ApiKeysService:
         status: str,
         cost_microdollars_override: int | None = None,
         cache_write_input_tokens: int | None = None,
-    ) -> None:
+    ) -> bool:
         async with sqlite_writer_section():
             reservation = await self._repository.get_usage_reservation(reservation_id)
-            if reservation is None or reservation.status != "reserved":
-                return
-
-            claimed = await self._repository.transition_usage_reservation_status(
-                reservation_id,
-                expected_status="reserved",
-                new_status="settling",
-            )
-            if not claimed:
+            while reservation is not None:
+                source_status = reservation.status
+                if source_status == status:
+                    return True
+                if source_status != "reserved" and not (
+                    source_status == "released"
+                    and (input_tokens or output_tokens)
+                    and any(item.limit_type == LimitType.CREDITS for item in reservation.items)
+                ):
+                    return False
+                if await self._repository.transition_usage_reservation_status(
+                    reservation_id,
+                    expected_status=source_status,
+                    new_status="settling",
+                ):
+                    break
                 await self._repository.rollback()
-                return
+                reservation = await self._repository.get_usage_reservation(reservation_id)
+                if reservation is not None and reservation.status == source_status:
+                    return False
+            else:
+                return False
 
             effective_input_tokens = input_tokens or 0
             effective_output_tokens = output_tokens or 0
@@ -1285,13 +1322,21 @@ class ApiKeysService:
 
             try:
                 for item in reservation.items:
-                    actual_delta = _compute_increment_for_limit_type(
-                        item.limit_type,
-                        input_tokens=effective_input_tokens,
-                        output_tokens=effective_output_tokens,
-                        cost_microdollars=cost_microdollars,
-                    )
-                    delta = actual_delta - item.reserved_delta
+                    actual_delta = 0
+                    if item.limit_type == LimitType.CREDITS or (status != "failed" and source_status == "reserved"):
+                        actual_delta = _compute_increment_for_limit_type(
+                            item.limit_type,
+                            input_tokens=effective_input_tokens,
+                            output_tokens=effective_output_tokens,
+                            cost_microdollars=cost_microdollars,
+                            model=reservation.model,
+                            cached_input_tokens=effective_cached_input_tokens,
+                            service_tier=reservation.credit_service_tier,
+                        )
+                    # A release already refunded the estimate. A late terminal
+                    # event adds only its credit charge to the original window.
+                    reserved_delta = item.reserved_delta if source_status == "reserved" else 0
+                    delta = actual_delta - reserved_delta
                     if delta != 0:
                         await self._repository.adjust_reserved_usage(
                             item.limit_id,
@@ -1323,6 +1368,7 @@ class ApiKeysService:
         # sqlite_writer_section(): during shutdown write-through the record
         # flushes immediately, and that flush takes the writer section itself.
         await self._last_used_coalescer.record(reservation.api_key_id, utcnow())
+        return True
 
     async def touch_usage_reservation(self, reservation_id: str) -> bool:
         for attempt in range(_SQLITE_BUSY_RETRY_ATTEMPTS):
@@ -1421,12 +1467,23 @@ class ApiKeysService:
             service_tier,
             cache_write_input_tokens=cache_write_input_tokens,
         )
+        limits = await self._repository.get_limits_by_key(key_id)
+        credit_units = 0
+        if any(limit.limit_type == LimitType.CREDITS for limit in limits) and (input_tokens or output_tokens):
+            credit_units = credit_units_for_usage(
+                model,
+                input_tokens=input_tokens,
+                output_tokens=output_tokens,
+                cached_input_tokens=cached_input_tokens,
+                service_tier=service_tier,
+            )
         await self._repository.increment_limit_usage(
             key_id,
             model=model,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
             cost_microdollars=cost_microdollars,
+            credit_units=credit_units,
         )
         await self._last_used_coalescer.record(key_id, utcnow())
 
@@ -1459,19 +1516,24 @@ class ApiKeysService:
 
         usage = await self._repository.get_usage_summary_by_key_id(key_id)
         maxima = await self._effective_maxima(refreshed)
-        limits = [
-            ApiKeySelfLimitData(
-                limit_type=limit.limit_type.value,
-                limit_window=limit.limit_window.value,
-                max_value=maxima[limit.id],
-                current_value=max(0, min(limit.current_value, maxima[limit.id])),
-                remaining_value=max(0, maxima[limit.id] - max(0, limit.current_value)),
-                model_filter=limit.model_filter,
-                reset_at=limit.reset_at,
-                source="api_key_limit",
+        limits = []
+        for limit in refreshed.limits:
+            max_value = _public_limit_value(limit, maxima[limit.id])
+            current_value = max(0, _public_limit_value(limit, limit.current_value))
+            if limit.limit_type != LimitType.CREDITS:
+                current_value = min(current_value, max_value)
+            limits.append(
+                ApiKeySelfLimitData(
+                    limit_type=limit.limit_type.value,
+                    limit_window=limit.limit_window.value,
+                    max_value=max_value,
+                    current_value=current_value,
+                    remaining_value=max(0, max_value - current_value),
+                    model_filter=limit.model_filter,
+                    reset_at=limit.reset_at,
+                    source="api_key_limit",
+                )
             )
-            for limit in refreshed.limits
-        ]
         return ApiKeySelfUsageData(
             request_count=usage.request_count,
             total_tokens=usage.total_tokens,
@@ -1676,7 +1738,7 @@ def _normalize_model_slug(value: str | None) -> str | None:
     return normalized
 
 
-_REASONING_EFFORT_ORDER = ("minimal", "low", "medium", "high", "xhigh", "max", "ultra")
+_REASONING_EFFORT_ORDER = ("minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent")
 _SUPPORTED_REASONING_EFFORTS = frozenset({"none", *_REASONING_EFFORT_ORDER})
 _SUPPORTED_SELECTABLE_REASONING_EFFORTS = frozenset(_REASONING_EFFORT_ORDER)
 _SUPPORTED_SERVICE_TIERS = frozenset({"auto", "default", "priority", "flex", "ultrafast"})
@@ -1829,14 +1891,18 @@ def _validate_reasoning_effort_policy(
         )
 
 
+def _public_limit_value(limit: ApiKeyLimit, value: int) -> int:
+    return value // CREDIT_SCALE if limit.limit_type == LimitType.CREDITS else value
+
+
 def _to_limit_rule_data(limit: ApiKeyLimit) -> LimitRuleData:
     return LimitRuleData(
         id=limit.id,
         pool_share=PoolShare.model_validate_json(limit.pool_share) if limit.pool_share is not None else None,
         limit_type=limit.limit_type.value,
         limit_window=limit.limit_window.value,
-        max_value=limit.max_value,
-        current_value=limit.current_value,
+        max_value=_public_limit_value(limit, limit.max_value),
+        current_value=_public_limit_value(limit, limit.current_value),
         model_filter=limit.model_filter,
         reset_at=limit.reset_at,
     )
@@ -1895,12 +1961,15 @@ def _reserve_delta_for_limit(
     remaining = ceiling - limit.current_value
     if remaining <= 0:
         return 0
-    budget = _reserve_budget_for_limit_type(
-        limit.limit_type,
-        request_model=request_model,
-        request_service_tier=request_service_tier,
-        request_usage_budget=request_usage_budget,
-    )
+    try:
+        budget = _reserve_budget_for_limit_type(
+            limit.limit_type,
+            request_model=request_model,
+            request_service_tier=request_service_tier,
+            request_usage_budget=request_usage_budget,
+        )
+    except CreditPricingUnavailable as exc:
+        raise ApiKeyRateLimitExceededError(message=str(exc), reset_at=limit.reset_at) from exc
     return min(remaining, budget)
 
 
@@ -1951,7 +2020,15 @@ def _reserve_budget_for_limit_type(
             output_tokens=output_tokens,
         )
     if limit_type == LimitType.CREDITS:
-        return 0
+        if request_model is None:
+            # Model-less metadata requests do not consume a credit budget.
+            return 0
+        return credit_units_for_usage(
+            request_model,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            service_tier=request_service_tier,
+        )
     return 1
 
 
@@ -1995,6 +2072,9 @@ def _compute_increment_for_limit_type(
     input_tokens: int,
     output_tokens: int,
     cost_microdollars: int,
+    model: str,
+    cached_input_tokens: int,
+    service_tier: str | None,
 ) -> int:
     if limit_type == LimitType.TOTAL_TOKENS:
         return input_tokens + output_tokens
@@ -2004,8 +2084,14 @@ def _compute_increment_for_limit_type(
         return output_tokens
     if limit_type == LimitType.COST_USD:
         return cost_microdollars
-    if limit_type == LimitType.CREDITS:
-        return 0
+    if limit_type == LimitType.CREDITS and (input_tokens or output_tokens):
+        return credit_units_for_usage(
+            model,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+            cached_input_tokens=cached_input_tokens,
+            service_tier=service_tier,
+        )
     return 0
 
 
@@ -2020,6 +2106,7 @@ def _to_created_data(data: ApiKeyData, key: str) -> ApiKeyCreatedData:
         key_prefix=data.key_prefix,
         allowed_models=data.allowed_models,
         apply_to_codex_model=data.apply_to_codex_model,
+        auto_enable_astra_notes=data.auto_enable_astra_notes,
         enforced_model=data.enforced_model,
         enforced_reasoning_effort=data.enforced_reasoning_effort,
         allowed_reasoning_efforts=data.allowed_reasoning_efforts,
@@ -2057,6 +2144,7 @@ def _to_api_key_data(
         key_prefix=row.key_prefix,
         allowed_models=_deserialize_allowed_models(row.allowed_models),
         apply_to_codex_model=getattr(row, "apply_to_codex_model", False),
+        auto_enable_astra_notes=row.auto_enable_astra_notes,
         enforced_model=_normalize_model_slug(row.enforced_model),
         enforced_reasoning_effort=_normalize_reasoning_effort_lenient(row.enforced_reasoning_effort),
         allowed_reasoning_efforts=_deserialize_allowed_reasoning_efforts(
@@ -2105,8 +2193,11 @@ def _limit_input_to_row(
     reset_at: datetime | None = None,
 ) -> ApiKeyLimit:
     window = LimitWindow(li.limit_window)
-    if li.limit_type == LimitType.CREDITS.value and li.model_filter is not None:
-        raise ApiKeyValidationError("credits limits do not support model_filter")
+    if li.limit_type == LimitType.CREDITS.value:
+        if li.model_filter is not None:
+            raise ApiKeyValidationError("credits limits do not support model_filter")
+        if not 1 <= li.max_value <= MAX_CREDIT_LIMIT:
+            raise ApiKeyValidationError(f"credits max_value must be between 1 and {MAX_CREDIT_LIMIT}")
     if li.pool_share is not None and (
         li.limit_type not in (LimitType.TOTAL_TOKENS.value, LimitType.COST_USD.value)
         or window not in (LimitWindow.FIVE_HOURS, LimitWindow.SEVEN_DAYS)
@@ -2118,7 +2209,7 @@ def _limit_input_to_row(
         api_key_id=key_id,
         limit_type=LimitType(li.limit_type),
         limit_window=window,
-        max_value=li.max_value,
+        max_value=li.max_value * CREDIT_SCALE if li.limit_type == LimitType.CREDITS.value else li.max_value,
         current_value=current_value,
         model_filter=li.model_filter,
         reset_at=reset_at if reset_at is not None else next_limit_reset(now, window),
@@ -2179,13 +2270,16 @@ async def _new_limit_input_to_backfilled_row(
     window = LimitWindow(submitted.limit_window)
     reset_at = next_limit_reset(now, window)
     since = now - limit_window_delta(window)
-    current_value = await repository.get_limit_usage_value(
-        key_id,
-        limit_type=limit_type,
-        since=since,
-        until=now,
-        model_filter=submitted.model_filter,
-    )
+    try:
+        current_value = await repository.get_limit_usage_value(
+            key_id,
+            limit_type=limit_type,
+            since=since,
+            until=now,
+            model_filter=submitted.model_filter,
+        )
+    except CreditPricingUnavailable as exc:
+        raise ApiKeyValidationError(str(exc)) from exc
     return _limit_input_to_row(
         submitted,
         key_id,

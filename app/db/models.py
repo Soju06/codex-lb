@@ -78,6 +78,27 @@ class FileAccountPin(Base):
     __table_args__ = (Index("ix_file_account_pins_expires_at", "expires_at"),)
 
 
+class CodexContextSession(Base):
+    __tablename__ = "codex_context_sessions"
+
+    session_id: Mapped[str] = mapped_column(String(36), primary_key=True)
+    # Keep ownership tombstones after account/key deletion; never silently
+    # recreate a remote namespace under a different principal.
+    api_key_id: Mapped[str] = mapped_column(String, nullable=False)
+    owner_account_id: Mapped[str] = mapped_column(String, nullable=False)
+
+
+class CodexContextParticipant(Base):
+    __tablename__ = "codex_context_participants"
+
+    session_id: Mapped[str] = mapped_column(
+        String(36),
+        ForeignKey("codex_context_sessions.session_id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    account_id: Mapped[str] = mapped_column(String, primary_key=True)
+
+
 class Account(Base):
     __tablename__ = "accounts"
 
@@ -1791,6 +1812,9 @@ class ApiKey(Base):
         server_default=false(),
         nullable=False,
     )
+    auto_enable_astra_notes: Mapped[bool] = mapped_column(
+        Boolean, default=False, server_default=false(), nullable=False
+    )
     enforced_model: Mapped[str | None] = mapped_column(String, nullable=True)
     enforced_reasoning_effort: Mapped[str | None] = mapped_column(String, nullable=True)
     allowed_reasoning_efforts: Mapped[str | None] = mapped_column(Text, nullable=True)
@@ -2077,6 +2101,7 @@ class ApiKeyUsageReservation(Base):
         nullable=False,
     )
     model: Mapped[str] = mapped_column(String, nullable=False)
+    credit_service_tier: Mapped[str | None] = mapped_column(String, nullable=True)
     status: Mapped[str] = mapped_column(String, nullable=False, default="reserved")
     input_tokens: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
     output_tokens: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
@@ -2900,6 +2925,7 @@ Index(
     postgresql_include=["used_percent", "reset_at", "window_minutes", "id"],
 )
 Index("idx_accounts_email", Account.email)
+Index("idx_accounts_email_lower", func.lower(Account.email))
 # Pending-deletion queue: every replica probes ``delete_requested_at IS NOT
 # NULL LIMIT 1`` each worker interval and the leader orders the queue by
 # (delete_requested_at, id); the partial index keeps both reads off the full

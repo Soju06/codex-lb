@@ -90,6 +90,12 @@ function stepUpMethodsFrom(details: unknown): StepUpMethod[] {
   return parsed.success ? parsed.data.details.methods : [];
 }
 
+export function handleUnauthorizedResponse(response: Pick<Response, "status">): void {
+  if (response.status === 401) {
+    unauthorizedHandler?.();
+  }
+}
+
 function isBodyInit(value: unknown): value is BodyInit {
   return (
     typeof value === "string" ||

@@ -362,7 +362,10 @@ def test_branch_revision_on_the_base_head_is_accepted(checker: ModuleType, tmp_p
     assert report.errors == []
 
 
-def test_merge_revision_is_exempt_from_the_branch_fork_check(checker: ModuleType, tmp_path: Path) -> None:
+@pytest.mark.parametrize("both_heads_on_base", [False, True])
+def test_merge_revision_is_exempt_from_the_branch_fork_check(
+    checker: ModuleType, tmp_path: Path, both_heads_on_base: bool
+) -> None:
     """Merging the two heads is the sanctioned repair; it must not be flagged."""
     versions = tmp_path / "versions"
     head = _linear_fixture(checker, versions)
@@ -377,8 +380,9 @@ def test_merge_revision_is_exempt_from_the_branch_fork_check(checker: ModuleType
         _base_revision(checker, "20260901_000000_fixture_base", None),
         _base_revision(checker, head, "20260901_000000_fixture_base"),
         _base_revision(checker, "20260912_000000_landed_on_main", head),
-        _base_revision(checker, "20260912_010000_other_head", head),
     ]
+    if both_heads_on_base:
+        base_revisions.append(_base_revision(checker, "20260912_010000_other_head", head))
 
     revisions = checker.load_graph(versions)
     assert checker.check_branch_fork(revisions, base_revisions, "origin/main").errors == []
@@ -414,3 +418,30 @@ def test_missing_base_ref_skips_the_branch_fork_check(checker: ModuleType) -> No
     assert checker.base_ref_revisions("refs/heads/definitely-not-a-real-ref") is None
     _, summary = checker.run_all(versions_dir=VERSIONS_DIR, base_ref="refs/heads/definitely-not-a-real-ref")
     assert "base-ref check: skipped (ref unavailable)" in summary
+
+
+def test_repaired_branch_includes_upstream_head(checker: ModuleType, tmp_path: Path) -> None:
+    versions = tmp_path / "versions"
+    root = _linear_fixture(checker, versions)
+    upstream = "20260912_000000_upstream"
+    branch = "20260912_010000_branch"
+    _write_revision(versions, upstream, root)
+    _write_revision(versions, branch, root)
+    _write_revision(versions, "20260912_020000_merge", (upstream, branch))
+    revisions = checker.load_graph(versions)
+    base = [r for r in revisions if r.revision not in {branch, "20260912_020000_merge"}]
+    assert checker.check_branch_fork(revisions, base, "origin/main").errors == []
+    unmerged = [r for r in revisions if r.revision != "20260912_020000_merge"]
+    assert checker.check_branch_fork(unmerged, base, "origin/main").errors
+
+
+@pytest.mark.parametrize("collision_name", ["_DEPLOYED_CONTEXT_COLLISION", "_PUBLISHED_UPSTREAM_COLLISION"])
+def test_deployed_collision_does_not_allow_new_members_or_changed_parents(
+    checker: ModuleType, collision_name: str
+) -> None:
+    pair = [_base_revision(checker, name, parents) for name, parents in getattr(checker, collision_name).items()]
+    assert checker.check_timestamp_prefix_collisions(pair).errors == []
+    extra = _base_revision(checker, pair[0].revision[:15] + "_new_collision", pair[0].revision)
+    assert checker.check_timestamp_prefix_collisions([*pair, extra]).errors
+    changed = _base_revision(checker, pair[0].revision, "20260910_000000_changed_parent")
+    assert checker.check_timestamp_prefix_collisions([changed, pair[1]]).errors

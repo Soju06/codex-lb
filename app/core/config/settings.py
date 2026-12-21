@@ -362,6 +362,17 @@ class Settings(BaseSettings):
     # T3 → dashboard (deprecated env alias, remove next minor)
     rate_limit_reset_credits_refresh_enabled: bool = True
     http_responses_session_bridge_enabled: bool = True
+    # T4 (default ON; see the allow-bounded-inline-images-on-bridge openspec
+    # change): admit inline data-image Responses requests onto the HTTP
+    # responses bridge under two explicit budgets — each image's DECODED
+    # payload at most 5,000,000 bytes (inclusive), and the complete
+    # serialized response.create frame at most 64 MiB, exactly enforced at
+    # the final send. Oversize is the explicit 400 payload_too_large before
+    # any upstream send; historical slimming never runs for image-bearing
+    # requests; unsupported shapes keep the blanket image bypass. Setting
+    # this explicitly to ``false`` is the documented rollback restoring the
+    # pre-contract blanket image bypass for every image request.
+    http_responses_session_bridge_inline_images_enabled: bool = True
     # T3 → dashboard (deprecated env alias, remove next minor)
     http_responses_session_bridge_request_budget_seconds: float = Field(default=7200.0, gt=0)
     # T3 → dashboard (deprecated env alias, remove next minor): the same-name
@@ -407,6 +418,10 @@ class Settings(BaseSettings):
     telemetry_enabled: bool | None = None
     telemetry_endpoint: str = "https://telemetry.tokmaxxing.com"
     encryption_key_file: Path = DEFAULT_ENCRYPTION_KEY_FILE
+    # Portable account-bundle uploads and decrypted payloads share this bound.
+    # Eight MiB is ample for many token records while limiting KDF/decode memory
+    # amplification; operators with stricter ingress budgets may lower it.
+    account_bundle_max_bytes: int = Field(default=8 * 1024 * 1024, gt=0)
     # Startup cross-replica encryption-key consistency check against the shared
     # database sentinel: "enforce" refuses startup on mismatch, "warn" logs an
     # ERROR and continues, "off" disables the check.

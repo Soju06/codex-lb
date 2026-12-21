@@ -392,7 +392,7 @@ export function AutomationsPage() {
       days: ("mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun")[];
     };
     model: string;
-    reasoningEffort?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | null;
+    reasoningEffort?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | "persistent" | null;
     prompt?: string;
     accountIds: string[];
   }) => {
@@ -411,7 +411,7 @@ export function AutomationsPage() {
       days: ("mon" | "tue" | "wed" | "thu" | "fri" | "sat" | "sun")[];
     };
     model?: string;
-    reasoningEffort?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | null;
+    reasoningEffort?: "minimal" | "low" | "medium" | "high" | "xhigh" | "max" | "ultra" | "persistent" | null;
     prompt?: string;
     accountIds?: string[];
   }) => {

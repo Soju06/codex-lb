@@ -24,8 +24,10 @@ import app.modules.proxy.service as proxy_module
 from app.core.auth.refresh import RefreshError
 from app.core.clients.files import FileProxyError
 from app.core.clients.proxy import ProxyResponseError
-from app.db.models import FileAccountPin, StickySessionKind
+from app.db.models import ApiKeyLimit, FileAccountPin, StickySessionKind
 from app.db.session import SessionLocal
+from app.modules.api_keys.repository import ApiKeysRepository
+from app.modules.api_keys.service import ApiKeyCreateData, ApiKeysService, LimitRuleInput
 from app.modules.proxy.affinity import _codex_backend_identity, _codex_session_selection_key
 from app.modules.proxy.file_pin_repository import FileAccountPinRepository
 from app.modules.proxy.sticky_repository import StickySessionsRepository
@@ -376,6 +378,48 @@ async def test_backend_files_routes_require_api_key_when_enabled(async_client, e
         response = await async_client.post(endpoint, json=payload)
     assert response.status_code == 401
     assert response.json()["error"]["code"] == "invalid_api_key"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exhausted", [False, True])
+async def test_backend_file_metadata_respects_credit_limit_without_pricing(async_client, monkeypatch, exhausted):
+    await _import_account(async_client, "acc_files_credits", "files-credits@example.com")
+    settings = await async_client.put("/api/settings", json={"apiKeyAuthEnabled": True})
+    assert settings.status_code == 200
+    async with SessionLocal() as session:
+        key = await ApiKeysService(ApiKeysRepository(session)).create_key(
+            ApiKeyCreateData(
+                name="file-metadata",
+                allowed_models=None,
+                limits=[LimitRuleInput(limit_type="credits", limit_window="5h", max_value=1)],
+            )
+        )
+        limit = (await session.scalars(select(ApiKeyLimit).where(ApiKeyLimit.api_key_id == key.id))).one()
+        expected_credits = limit.max_value if exhausted else 0
+        limit.current_value = expected_credits
+        await session.commit()
+
+    dispatched = []
+
+    async def fake_create_file(**kwargs):
+        dispatched.append("create")
+        return {"file_id": "file_credits", "upload_url": "https://blob.example/upload"}
+
+    async def fake_finalize_file(**kwargs):
+        dispatched.append("finalize")
+        return {"status": "success", "download_url": "https://blob.example/download"}
+
+    monkeypatch.setattr(proxy_module, "core_create_file", fake_create_file)
+    monkeypatch.setattr(proxy_module, "core_finalize_file", fake_finalize_file)
+    headers = {"Authorization": f"Bearer {key.key}"}
+    create = await async_client.post("/backend-api/files", headers=headers, json={"file_name": "x.png", "file_size": 1})
+    finalize = await async_client.post("/backend-api/files/file_credits/uploaded", headers=headers)
+    expected_status = 429 if exhausted else 200
+    assert (create.status_code, finalize.status_code) == (expected_status, expected_status)
+    assert dispatched == ([] if exhausted else ["create", "finalize"])
+    async with SessionLocal() as session:
+        actual = await session.scalar(select(ApiKeyLimit.current_value).where(ApiKeyLimit.api_key_id == key.id))
+    assert actual == expected_credits
 
 
 @pytest.mark.asyncio

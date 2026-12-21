@@ -28,6 +28,7 @@ from app.core.auth.refresh import (
 )
 from app.core.balancer import (
     PERMANENT_FAILURE_CODES,
+    REAUTH_REQUIRED_FAILURE_CODES,
     account_status_for_permanent_failure,
     reauth_reason_blocks_routing,
 )
@@ -208,6 +209,14 @@ _SESSION_INVALIDATION_CODE_BY_REASON = {
     PERMANENT_FAILURE_CODES[code]: code
     for code in ("token_invalidated", "token_expired", "app_session_terminated", "account_auth_invalidated")
 }
+
+_REAUTH_CODE_BY_REASON: dict[str, str] = {}
+_DEACTIVATED_CODE_BY_REASON: dict[str, str] = {}
+for _perm_code, _perm_reason in PERMANENT_FAILURE_CODES.items():
+    if _perm_code in REAUTH_REQUIRED_FAILURE_CODES:
+        _REAUTH_CODE_BY_REASON.setdefault(_perm_reason, _perm_code)
+    else:
+        _DEACTIVATED_CODE_BY_REASON.setdefault(_perm_reason, _perm_code)
 
 
 _RefreshSingleflightKey: TypeAlias = tuple[str, str]
@@ -1412,7 +1421,10 @@ def _terminal_status_refresh_error(account: Account) -> RefreshError:
     ``LoadBalancer.mark_permanent_failure`` re-affirms the terminal state rather
     than flipping REAUTH_REQUIRED to DEACTIVATED (or vice versa).
     """
-    code = "account_deactivated" if account.status == AccountStatus.DEACTIVATED else "refresh_token_invalidated"
+    if account.status == AccountStatus.DEACTIVATED:
+        code = _DEACTIVATED_CODE_BY_REASON.get(account.deactivation_reason or "", "account_deactivated")
+    else:
+        code = _REAUTH_CODE_BY_REASON.get(account.deactivation_reason or "", "refresh_token_invalidated")
     reason = account.deactivation_reason or PERMANENT_FAILURE_CODES.get(code, "re-login required")
     return RefreshError(
         code,

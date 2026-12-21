@@ -113,22 +113,37 @@ containing only a user message remains HTTP. Native Codex HTTP callers follow
 this policy too; their User-Agent alone does not indicate a WebSocket failure.
 
 Real recent upstream WS failures temporarily keep requests on HTTP (the existing
-60-second cooldown). Explicit HTTP policy and oversized payloads also bypass
-the bridge. Images bypass only when they occur in the current-turn input suffix,
-when an external `http(s)` image URL survives anywhere in the input (at any depth,
-with case-insensitive schemes), or when an `image_generation` tool is requested.
-The current turn starts after the last assistant-role message or model-output
-item (`reasoning`, `function_call`, `file_search_call`, `custom_tool_call`,
-`apply_patch_call`, `tool_search_call`, `web_search_call`, `mcp_call`,
-`local_shell_call`, `image_generation_call`, `computer_call`, or
-`code_interpreter_call`);
-without one, the whole input is current. Replayed inline `data:` images alone
-remain bridge-eligible and are forwarded unchanged below the size budget.
-Bypassing the bridge does not force upstream
+60-second cooldown). Explicit HTTP policy also bypasses the bridge. Bounded
+inline images do not: an all-inline JPEG/PNG/WebP `input_image` within the
+decoded budget rides the bridge together with its history, preserving image
+bytes and prompt-cache identity. External `http(s)` image URLs anywhere in the
+input (at any depth, with case-insensitive schemes), unsupported inline image
+media/shapes, oversized non-inline payloads, and `image_generation` tools still
+bypass the bridge. When
+`CODEX_LB_HTTP_RESPONSES_SESSION_BRIDGE_INLINE_IMAGES_ENABLED=false` disables
+inline-image admission, current-turn images bypass the bridge while replayed
+inline `data:` images from earlier turns (before the last assistant-role message
+or model-output item: `reasoning`, `function_call`, `file_search_call`,
+`custom_tool_call`, `apply_patch_call`, `tool_search_call`, `web_search_call`,
+`mcp_call`, `local_shell_call`, `image_generation_call`, `computer_call`, or
+`code_interpreter_call`) remain bridge-eligible and are forwarded unchanged
+below the size budget. Bypassing the bridge does not force upstream
 HTTP: an `input_image` request keeps upstream HTTP only when its payload exceeds
 the WebSocket frame budget or still carries an external image URL, and otherwise
-follows the ordinary transport precedence. Source-routed Chat requests keep
-their source.
+follows the ordinary transport precedence. Oversize is not a bypass but a
+terminal failure: a shape-valid image over the decoded budget (5,000,000 bytes
+inclusive; 5,000,001 is rejected, as is an encoded segment longer than 6,666,668
+characters) fails before the send with HTTP400 `payload_too_large`
+(`param=input`). When upstream closes an active connection with 1009, the
+outcome depends on dispatch state: for a single pending, unacknowledged
+attributable dispatch, the bridge ends the request the same way (`payload_too_large`,
+HTTP400); after acknowledgement or with multiple pending requests, it ends with
+`stream_incomplete` instead. In both 1009 outcomes, automatic replay and
+account rotation are suppressed. The complete serialized frame, installation
+metadata included, is measured against 67,108,864 bytes (64 MiB). Setting
+`CODEX_LB_HTTP_RESPONSES_SESSION_BRIDGE_INLINE_IMAGES_ENABLED=false` restores
+the previous blanket image bypass. Source-routed Chat requests keep their
+source.
 
 Clients resending full history need not retain response headers to reuse a
 connection. Inferred locality uses complete initial user input and instructions,

@@ -8,8 +8,13 @@ from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Literal, Mapping, TypedDict, cast
 
-from app.core.balancer import PERMANENT_FAILURE_CODES, reauth_reason_blocks_routing
+from app.core.balancer import (
+    PERMANENT_FAILURE_CODES,
+    permanent_failure_code_blocks_routing,
+    reauth_reason_blocks_routing,
+)
 from app.core.balancer.types import ClassifiedFailure, UpstreamError
+from app.core.clients import proxy_websocket as core_proxy_websocket
 from app.core.clients.files import create_file as core_create_file  # noqa: F401
 from app.core.clients.files import finalize_file as core_finalize_file  # noqa: F401
 from app.core.clients.http import lease_http_session as lease_http_session  # noqa: F401
@@ -37,7 +42,6 @@ from app.core.clients.proxy import compact_responses as core_compact_responses  
 from app.core.clients.proxy import transcribe_audio as core_transcribe_audio  # noqa: F401
 from app.core.clients.proxy_websocket import (
     UpstreamWebSocket,
-    is_upstream_message_too_big_close_code,
 )
 from app.core.clock import Clock
 from app.core.errors import (
@@ -679,12 +683,30 @@ def _should_retry_transient_stream_error(
     return any(marker in normalized_message for marker in _facade()._UPSTREAM_UNAVAILABLE_TRANSIENT_MESSAGE_MARKERS)
 
 
+# Close-code 1009 (message too big) is terminal payload evidence about the
+# request, not transport/account evidence: it must surface as the
+# non-retryable client error ``payload_too_large`` (see the
+# allow-bounded-inline-images-on-bridge openspec change) rather than
+# ``stream_incomplete``. The constant and predicate live in
+# ``app.core.clients.proxy_websocket`` so relay helpers can share them
+# without a circular import; the classification is close-code-exact:
+# 1006/None (generic disconnect) and 1000 (clean) keep their semantics.
+UPSTREAM_WEBSOCKET_MESSAGE_TOO_BIG_CLOSE_CODE = core_proxy_websocket.UPSTREAM_WEBSOCKET_MESSAGE_TOO_BIG_CLOSE_CODE
+
+
+def _is_upstream_payload_too_large_close(close_code: int | None) -> bool:
+    """Whether an upstream websocket close code proves a too-large message."""
+    return core_proxy_websocket.is_upstream_message_too_big_close_code(close_code)
+
+
 def _classify_upstream_close(
     close_code: int | None,
     *,
     response_events_seen: int,
 ) -> Literal["clean", "transient", "payload_too_large"]:
-    if is_upstream_message_too_big_close_code(close_code):
+    if _is_upstream_payload_too_large_close(close_code):
+        # Message-too-big is deterministic payload evidence; replaying the
+        # identical frame on another socket or account can only repeat it.
         return "payload_too_large"
     if close_code == 1000 and response_events_seen == 0:
         # A clean websocket close before response.created does not prove that
@@ -1260,43 +1282,98 @@ def _credential_rotated(encryptor: Any, previous: bytes | None, current: bytes |
     return previous != current
 
 
-async def _clear_revoked_routing_block_if_repaired(proxy: Any, account: Account) -> None:
+async def _clear_revoked_routing_block_if_repaired(
+    proxy: Any,
+    account: Account,
+    error_code: str = "token_revoked",
+) -> None:
+    from app.modules.proxy._load_balancer.quarantine import read_latest_account
     from app.modules.proxy.account_cache import (
-        clear_account_routing_unavailable,
-        mark_account_routing_unavailable,
+        account_routing_block_generation,
+        account_routing_repair_generation,
+        clear_account_routing_unavailable_if_unblocked,
+        mark_account_routing_unavailable_if_unrepaired,
     )
 
     repo_factory = getattr(proxy._load_balancer, "_repo_factory", None)
     if repo_factory is None:
         return
+    repair_gen = account_routing_repair_generation(account.id)
+    block_gen = account_routing_block_generation(account.id)
     async with repo_factory() as repos:
-        accounts_repo = repos.accounts
-        get_fresh = getattr(accounts_repo, "get_by_id_fresh", None) or accounts_repo.get_by_id
-        latest = await get_fresh(account.id)
-    if latest is None or getattr(latest, "delete_requested_at", None) is not None:
+        latest = await read_latest_account(repos.accounts, account.id)
+        if latest is None:
+            return
+        # Snapshot ORM attributes before the session closes and detaches `latest`.
+        latest_delete_requested_at = getattr(latest, "delete_requested_at", None)
+        latest_status = latest.status
+        latest_reason = getattr(latest, "deactivation_reason", None)
+        latest_refresh = getattr(latest, "refresh_token_encrypted", None)
+        latest_access = getattr(latest, "access_token_encrypted", None)
+        latest_reset_at = getattr(latest, "reset_at", None)
+        latest_blocked_at = getattr(latest, "blocked_at", None)
+
+    if latest_delete_requested_at is not None:
         return
-    if latest.status in (AccountStatus.PAUSED, AccountStatus.DEACTIVATED) or reauth_reason_blocks_routing(
-        getattr(latest, "deactivation_reason", None)
+    if latest_status in (AccountStatus.PAUSED, AccountStatus.DEACTIVATED) or reauth_reason_blocks_routing(
+        latest_reason
     ):
-        mark_account_routing_unavailable(account.id)
-        return
-    if (
-        latest.status not in (AccountStatus.ACTIVE, AccountStatus.RATE_LIMITED, AccountStatus.QUOTA_EXCEEDED)
-        or getattr(latest, "deactivation_reason", None) is not None
-    ):
+        mark_account_routing_unavailable_if_unrepaired(
+            account.id,
+            repair_gen,
+            notify_on_mismatch=True,
+        )
         return
     encryptor = getattr(proxy, "_encryptor", None) or getattr(proxy._load_balancer, "_encryptor", None)
     repaired_credentials = _credential_rotated(
         encryptor,
         getattr(account, "refresh_token_encrypted", None),
-        getattr(latest, "refresh_token_encrypted", None),
+        latest_refresh,
     ) or _credential_rotated(
         encryptor,
         getattr(account, "access_token_encrypted", None),
-        getattr(latest, "access_token_encrypted", None),
+        latest_access,
     )
-    if repaired_credentials:
-        clear_account_routing_unavailable(account.id)
+    if latest_status == AccountStatus.REAUTH_REQUIRED and not repaired_credentials:
+        # Forced refresh can mark a row `refresh_token_invalidated` before the 401
+        # stream rejection settles; upgrade unchanged rows to `token_revoked` so
+        # subsequent selections stop routing to the dead access token.
+        cas_repair_gen = account_routing_repair_generation(account.id)
+        target_reason = PERMANENT_FAILURE_CODES.get(error_code, PERMANENT_FAILURE_CODES["token_revoked"])
+        updated = False
+        try:
+            async with repo_factory() as repos:
+                update_if_current = getattr(repos.accounts, "update_status_if_current", None)
+                if update_if_current is not None:
+                    updated = await update_if_current(
+                        account.id,
+                        AccountStatus.REAUTH_REQUIRED,
+                        target_reason,
+                        latest_reset_at,
+                        blocked_at=latest_blocked_at,
+                        expected_status=latest_status,
+                        expected_deactivation_reason=latest_reason,
+                        expected_reset_at=latest_reset_at,
+                        expected_blocked_at=latest_blocked_at,
+                        expected_refresh_token_encrypted=latest_refresh,
+                    )
+        finally:
+            if updated:
+                mark_account_routing_unavailable_if_unrepaired(
+                    account.id,
+                    cas_repair_gen,
+                    notify_on_mismatch=True,
+                )
+                cache = getattr(proxy._load_balancer, "_selection_inputs_cache", None)
+                if cache is not None:
+                    cache.invalidate()
+        return
+    if (
+        latest_status in (AccountStatus.ACTIVE, AccountStatus.RATE_LIMITED, AccountStatus.QUOTA_EXCEEDED)
+        and latest_reason is None
+        and repaired_credentials
+    ):
+        clear_account_routing_unavailable_if_unblocked(account.id, block_gen)
 
 
 async def _handle_stream_error(
@@ -1382,8 +1459,8 @@ async def _handle_stream_error(
         await proxy._load_balancer.mark_quota_exceeded(account, error)
     elif code in PERMANENT_FAILURE_CODES:
         downgraded = await proxy._load_balancer.mark_permanent_failure(account, code)
-        if code == "token_revoked" and not downgraded:
-            await _clear_revoked_routing_block_if_repaired(proxy, account)
+        if permanent_failure_code_blocks_routing(code) and not downgraded:
+            await _clear_revoked_routing_block_if_repaired(proxy, account, error_code=code)
     else:
         await proxy._load_balancer.record_error(account)
         _facade().logger.info(

@@ -33,6 +33,7 @@ from app.core.clients.proxy import compact_responses as core_compact_responses  
 from app.core.clients.proxy import transcribe_audio as core_transcribe_audio  # noqa: F401
 from app.core.clients.proxy_websocket import (
     UPSTREAM_WEBSOCKET_LIVENESS_TIMEOUT_CODE,
+    UPSTREAM_WEBSOCKET_RECEIVE_LIMIT_CODE,
     UpstreamWebSocketMessage,
     UpstreamWebSocketTransportError,
     is_account_neutral_websocket_error_code,
@@ -72,18 +73,23 @@ from app.modules.proxy._service.http_bridge.accepted_replay import (
 )
 from app.modules.proxy._service.http_bridge.helpers import (
     _HTTP_BRIDGE_MISSING_RESPONSE_CREATED_TIMEOUT_DETAIL,
+    _await_http_bridge_replacement_handoffs,
     _await_task_deferring_cancellation,
     _forget_http_bridge_denied_anchor_fence,
     _http_bridge_abandonment_may_settle_circuit,
+    _http_bridge_ambiguous_image_warning,
     _http_bridge_denied_anchor_fence_current_map,
     _http_bridge_denied_anchor_fence_entry,
     _http_bridge_durable_lease_ttl_seconds,
     _http_bridge_event_proves_upstream_liveness,
     _http_bridge_eventless_precreated_deadline,
+    _http_bridge_eventless_timeout_message,
+    _http_bridge_image_send_is_ambiguous,
     _http_bridge_request_budget_seconds,
     _http_bridge_request_counts_against_queue,
     _http_bridge_request_state_holds_safe_replay,
     _http_bridge_retry_circuit_attempt_selection_for_pending_requests,
+    _http_bridge_unclaimed_recovery_checkpoint,
     _log_http_bridge_event,
     _normalize_http_bridge_error_event,
     _record_http_bridge_denied_anchor_fence,
@@ -101,6 +107,7 @@ from app.modules.proxy._service.http_bridge.quarantine import (
 )
 from app.modules.proxy._service.http_bridge.retry_circuit import (
     _HTTP_BRIDGE_RETRY_CIRCUIT_ANCHOR_ABANDONED_DETAIL,
+    _HTTP_BRIDGE_RETRY_CIRCUIT_FAILURE_THRESHOLD,
     _POISON_ANCHOR_CAPTURE_UNAVAILABLE,
     _http_bridge_anchor_poison_detail,
 )
@@ -134,6 +141,7 @@ from app.modules.proxy._service.http_bridge.service_stubs import (
     _service_get_settings_cache,
     _service_tier_from_event_payload,
     _upstream_websocket_disconnect_message,
+    _upstream_websocket_payload_too_large_message,
     _websocket_auth_request_can_switch_account,
     _websocket_downstream_response_id,
     _websocket_event_error_code,
@@ -168,7 +176,6 @@ from app.modules.proxy._service.support import (
     _HARD_HTTP_BRIDGE_AFFINITY_KINDS,  # noqa: F401
     _MODEL_OUTPUT_EVENT_TYPES,
     _PENDING_TOOL_CALL_ITEM_TYPES,
-    _UPSTREAM_WEBSOCKET_PAYLOAD_TOO_LARGE_MESSAGE,
     _WEBSOCKET_FULL_REPLAY_WAIT_POLL_SECONDS,  # noqa: F401
     _account_capacity_wait_payload,
     _call_with_supported_optional_kwargs,
@@ -176,17 +183,21 @@ from app.modules.proxy._service.support import (
     _clear_websocket_precreated_replay_fallback,
     _clear_websocket_request_error_overrides,
     _DeferredKeyedStreamHealthPenalty,
+    _http_bridge_operation_owner_epoch,
     _HTTPBridgeCompletedDeliveryScope,
     _HTTPBridgeRetryCircuitAttemptSelection,
     _HTTPBridgeSession,
     _mark_response_create_attempt_observed,
     _pop_websocket_deferred_reasoning_downstream_texts,
+    _record_completed_output_item_done,
+    _record_completed_output_items_from_response_payload,
     _record_response_event,
     _revoke_http_bridge_event_queue,
     _signal_propagated_capacity_startup_ready,
     _signal_propagated_capacity_startup_wait,
     _websocket_request_can_replay_before_visible_output,
     _websocket_should_defer_reasoning_prelude,
+    _websocket_unacknowledged_dispatch,
     _WebSocketReceiveTimeout,
     _WebSocketRequestState,
 )
@@ -226,6 +237,7 @@ from app.modules.proxy._service.warmup import (
 from app.modules.proxy.affinity import (
     _extract_model_class,
 )
+from app.modules.proxy.context_dispatch import record_context_dispatch
 from app.modules.proxy.continuity import is_http_bridge_account_neutral_replay
 from app.modules.proxy.helpers import (
     _normalize_error_code,
@@ -331,6 +343,13 @@ async def _record_http_bridge_account_timeout_signal(
         )
 
 
+def _remaining_http_bridge_handoff_wait_seconds(service: Any, request_state: Any) -> float | None:
+    deadline = getattr(request_state, "bridge_request_deadline", None)
+    if not isinstance(deadline, (int, float)):
+        return None
+    return max(0.0, float(deadline) - clock_for(service).monotonic())
+
+
 async def _update_http_bridge_operation_state(
     service: Any,
     session: "_HTTPBridgeSession",
@@ -342,7 +361,7 @@ async def _update_http_bridge_operation_state(
     """Persist operation outcome without allowing journaling to break streaming."""
     operation_id = getattr(request_state, "operation_id", None)
     session_id = getattr(session, "durable_session_id", None)
-    owner_epoch = getattr(session, "durable_owner_epoch", None)
+    owner_epoch = _http_bridge_operation_owner_epoch(session)
     update_operation = getattr(getattr(service, "_durable_bridge", None), "update_operation", None)
     if not operation_id or session_id is None or owner_epoch is None or not callable(update_operation):
         return
@@ -355,6 +374,25 @@ async def _update_http_bridge_operation_state(
             state=state,
             response_id=response_id,
         )
+        if not marked:
+            remaining_budget = _remaining_http_bridge_handoff_wait_seconds(service, request_state)
+            if remaining_budget is None or remaining_budget > 0.0:
+                await _await_http_bridge_replacement_handoffs(
+                    session,
+                    timeout=remaining_budget,
+                    scheduler=scheduler_for(service),
+                )
+                refreshed_epoch = _http_bridge_operation_owner_epoch(session)
+                if isinstance(refreshed_epoch, int) and refreshed_epoch > owner_epoch:
+                    owner_epoch = refreshed_epoch
+                    marked = await update_operation(
+                        operation_id=operation_id,
+                        session_id=session_id,
+                        instance_id=_service_get_settings().http_responses_session_bridge_instance_id,
+                        owner_epoch=owner_epoch,
+                        state=state,
+                        response_id=response_id,
+                    )
         if marked and response_id is not None:
             request_state.operation_persisted_response_id = response_id
             _signal_http_bridge_idle_replay_progress(request_state)
@@ -577,7 +615,7 @@ async def _persist_http_bridge_operation_event(
     """
     operation_id = getattr(request_state, "operation_id", None)
     session_id = getattr(session, "durable_session_id", None)
-    owner_epoch = getattr(session, "durable_owner_epoch", None)
+    owner_epoch = _http_bridge_operation_owner_epoch(session)
     batcher_enqueue = getattr(getattr(service, "_http_bridge_operation_event_batcher", None), "enqueue", None)
     append_event = getattr(getattr(service, "_durable_bridge", None), "append_operation_event", None)
     if not operation_id or session_id is None or owner_epoch is None:
@@ -666,27 +704,31 @@ async def _persist_http_bridge_operation_event(
             alternate_expected_response_id = expected_response_ids[1] if len(expected_response_ids) > 1 else None
             response_id = _websocket_downstream_response_id(request_state)
 
+            async def _invoke_append_terminal_batch(epoch: int) -> Any:
+                return await _call_with_supported_optional_kwargs(
+                    append_terminal_batch,
+                    optional_kwargs={
+                        "await_handoff": lambda: _await_http_bridge_replacement_handoffs(session),
+                    },
+                    operation_id=operation_id,
+                    session_id=session_id,
+                    instance_id=instance_id,
+                    owner_epoch=epoch,
+                    event_text=event_block,
+                    max_bytes=int(
+                        getattr(
+                            _service_get_settings(),
+                            "http_responses_session_bridge_operation_event_spool_max_bytes",
+                            2 * 1024 * 1024,
+                        )
+                    ),
+                    state=terminal_state,
+                    response_id=response_id,
+                )
+
             async def append_terminal_batch_capturing_error() -> tuple[Any | None, Exception | None]:
                 try:
-                    return (
-                        await append_terminal_batch(
-                            operation_id=operation_id,
-                            session_id=session_id,
-                            instance_id=instance_id,
-                            owner_epoch=owner_epoch,
-                            event_text=event_block,
-                            max_bytes=int(
-                                getattr(
-                                    _service_get_settings(),
-                                    "http_responses_session_bridge_operation_event_spool_max_bytes",
-                                    2 * 1024 * 1024,
-                                )
-                            ),
-                            state=terminal_state,
-                            response_id=response_id,
-                        ),
-                        None,
-                    )
+                    return await _invoke_append_terminal_batch(owner_epoch), None
                 except Exception as exc:
                     # Return the optional-spool failure as data so the canonical
                     # defer helper can also return a caller-cancellation marker.
@@ -708,6 +750,51 @@ async def _persist_http_bridge_operation_event(
             if append_error is not None:
                 raise append_error
             persisted = bool(append_result)
+            append_dropped = bool(getattr(append_result, "dropped", False))
+            remaining_handoff_budget = _remaining_http_bridge_handoff_wait_seconds(service, request_state)
+            if (
+                not persisted
+                and not append_dropped
+                and (remaining_handoff_budget is None or remaining_handoff_budget > 0.0)
+            ):
+
+                async def retry_terminal_append_capturing_error() -> tuple[Any | None, int, Exception | None]:
+                    try:
+                        await _await_http_bridge_replacement_handoffs(
+                            session,
+                            timeout=remaining_handoff_budget,
+                            scheduler=scheduler,
+                        )
+                        refreshed_epoch = _http_bridge_operation_owner_epoch(session)
+                        if isinstance(refreshed_epoch, int) and refreshed_epoch > owner_epoch:
+                            return (
+                                await _invoke_append_terminal_batch(refreshed_epoch),
+                                refreshed_epoch,
+                                None,
+                            )
+                    except Exception as exc:
+                        return append_result, owner_epoch, exc
+                    return append_result, owner_epoch, None
+
+                retry_task = scheduler.create_task(
+                    retry_terminal_append_capturing_error(),
+                    name=f"http-bridge-terminal-append-retry-{operation_id}",
+                )
+                (
+                    (retried_result, retried_epoch, retry_error),
+                    retry_cancellation,
+                ) = await _await_task_deferring_cancellation(retry_task)
+                deferred_cancellation = deferred_cancellation or retry_cancellation
+                if retry_error is not None:
+                    logger.debug(
+                        "Failed to retry HTTP bridge terminal append after handoff operation_id=%s",
+                        operation_id,
+                        exc_info=retry_error,
+                    )
+                else:
+                    append_result = retried_result
+                    owner_epoch = retried_epoch
+                    persisted = bool(append_result)
             if not persisted:
                 logger.info("HTTP bridge terminal event spool became incomplete operation_id=%s", operation_id)
             settlement_required = bool(getattr(append_result, "settlement_required", False))
@@ -725,11 +812,18 @@ async def _persist_http_bridge_operation_event(
 
                 async def settle_terminal_append_failure() -> None:
                     if callable(settle_terminal_batch):
+                        await _await_http_bridge_replacement_handoffs(session)
+                        epoch_candidates = (
+                            owner_epoch,
+                            getattr(append_result, "owner_epoch", None),
+                            _http_bridge_operation_owner_epoch(session),
+                        )
+                        settle_owner_epoch = max(epoch for epoch in epoch_candidates if isinstance(epoch, int))
                         await settle_terminal_batch(
                             operation_id=operation_id,
                             session_id=session_id,
                             instance_id=instance_id,
-                            owner_epoch=owner_epoch,
+                            owner_epoch=settle_owner_epoch,
                             state=terminal_state,
                             expected_response_id=expected_response_id,
                             alternate_expected_response_id=alternate_expected_response_id,
@@ -850,6 +944,7 @@ async def _retry_http_bridge_recovery_settlement(
     api_key_id: str | None,
     instance_id: str,
     owner_epoch: int,
+    origin_session_owner_epoch: int | None = None,
     request_fingerprint: str,
     response_id: str | None,
     release_origin_lease: bool,
@@ -865,15 +960,24 @@ async def _retry_http_bridge_recovery_settlement(
             delay_seconds=delay_seconds,
         )
         try:
+            effective_epoch = owner_epoch
+            if session is not None and getattr(session, "durable_session_id", None) == session_id:
+                await _await_http_bridge_replacement_handoffs(session)
+                successor_epoch = _http_bridge_operation_owner_epoch(session)
+                if isinstance(successor_epoch, int) and successor_epoch > effective_epoch:
+                    effective_epoch = successor_epoch
             marked = await service._durable_bridge.mark_recovery_attempt_replayed(
                 session_id=session_id,
                 api_key_id=api_key_id,
                 instance_id=instance_id,
-                owner_epoch=owner_epoch,
+                owner_epoch=effective_epoch,
                 request_fingerprint=request_fingerprint,
                 response_id=response_id,
             )
-            if marked and (release_origin_lease or getattr(session, "closed", False)):
+            can_release_session_lease = getattr(session, "closed", False) and (
+                origin_session_owner_epoch is None or effective_epoch == origin_session_owner_epoch
+            )
+            if marked and effective_epoch == owner_epoch and (release_origin_lease or can_release_session_lease):
                 try:
                     await service._durable_bridge.release_live_session(
                         session_id=session_id,
@@ -1278,6 +1382,7 @@ def _relinquish_http_bridge_capacity_wait_ownership(
     request_state.terminal_settlement_phase = "claimed"
     if request_state not in claimed_terminal_request_states:
         claimed_terminal_request_states.append(request_state)
+        session.active_terminal_settlement_count += 1
 
 
 async def _wait_before_http_bridge_model_capacity_retry(
@@ -1877,6 +1982,8 @@ async def _invalidate_denied_http_bridge_anchor(
                         session.last_completed_response_account_id = None
                         session.last_completed_input_count = 0
                         session.last_completed_input_prefix_fingerprint = None
+                        session.last_completed_output_items = ()
+                        session.last_completed_output_response_id = None
                         session.last_pending_tool_calls.clear()
                     if owner_matches_for_cleanup and (cleared or no_durable_owner) and unregister_succeeded:
                         session.denied_proxy_injected_anchor_ids.discard(denied_response_id)
@@ -2027,6 +2134,23 @@ class _HTTPBridgeUpstreamEventsMixin:
                 default=0,
             )
             pending_request_states = list(session.pending_requests)
+            if error_code == "payload_too_large" and upstream_close_code is not None:
+                if len(pending_request_states) == 1 and _websocket_unacknowledged_dispatch(pending_request_states[0]):
+                    error_message = _upstream_websocket_payload_too_large_message()
+                else:
+                    error_code = "stream_incomplete"
+            if error_code != "payload_too_large":
+                for request_state in pending_request_states:
+                    if getattr(request_state, "response_create_max_bytes_override", None) is not None and (
+                        _http_bridge_image_send_is_ambiguous(request_state)
+                    ):
+                        request_state.error_message_override = (
+                            _http_bridge_eventless_timeout_message(0, ambiguous_image_send=True)
+                            if retire_detail == _HTTP_BRIDGE_MISSING_RESPONSE_CREATED_TIMEOUT_DETAIL
+                            else _http_bridge_ambiguous_image_warning(
+                                request_state.error_message_override or error_message
+                            )
+                        )
         upstream_output_seen = any(
             getattr(request_state, "upstream_model_output_seen", False) for request_state in pending_request_states
         )
@@ -2053,6 +2177,9 @@ class _HTTPBridgeUpstreamEventsMixin:
             _classify_upstream_close(observed_close_code, response_events_seen=observed_response_events)
             if observed_close_code is not None
             else None
+        )
+        termination_detail = (
+            "payload_too_large" if close_classification == "payload_too_large" else retire_detail or error_code
         )
         _log_http_bridge_event(
             "reader_failure",
@@ -2104,6 +2231,38 @@ class _HTTPBridgeUpstreamEventsMixin:
                 or getattr(request_state, "upstream_model_output_seen", False)
                 else "unknown"
             )
+            if (
+                error_code == "payload_too_large"
+                and upstream_close_code is not None
+                and close_classification == "payload_too_large"
+                and len(pending_request_states) == 1
+                and _websocket_unacknowledged_dispatch(
+                    request_state,
+                    send_attempted=getattr(request_state, "response_create_attempt_count", 0) > 0,
+                )
+                and request_state.operation_dispatched
+                and session.durable_session_id is not None
+                and session.durable_owner_epoch is not None
+            ):
+                # A peer rejection can be attributed only to a lone,
+                # unacknowledged dispatch.
+                try:
+                    rejected = await self._durable_bridge.mark_operation_rejected(
+                        operation_id=request_state.operation_id,
+                        session_id=session.durable_session_id,
+                        instance_id=_service_get_settings().http_responses_session_bridge_instance_id,
+                        owner_epoch=session.durable_owner_epoch,
+                        recovery_checkpoint=_http_bridge_unclaimed_recovery_checkpoint(request_state),
+                    )
+                except Exception:
+                    logger.warning(
+                        "Failed to persist rejected HTTP bridge operation operation_id=%s",
+                        request_state.operation_id,
+                        exc_info=True,
+                    )
+                else:
+                    if rejected:
+                        continue
             await _update_http_bridge_operation_state(
                 self,
                 session,
@@ -2161,11 +2320,19 @@ class _HTTPBridgeUpstreamEventsMixin:
                     ),
                 )
         finally:
+            originating_reader = asyncio.current_task()
+            cleanup_tasks = getattr(self, "_background_cleanup_tasks", None)
+
+            def track_deferred_retirement(task: asyncio.Task[Any]) -> None:
+                if isinstance(cleanup_tasks, set):
+                    cleanup_tasks.add(task)
+                    task.add_done_callback(cleanup_tasks.discard)
+
             if session.admission_waiter_count > 0 and not force_retire:
                 retry_circuit_detail = None
                 if close_classification == "clean":
                     retry_circuit_detail = "clean_close"
-                elif observed_response_events == 0:
+                elif observed_response_events == 0 and close_classification != "payload_too_large":
                     retry_circuit_detail = next(
                         (
                             detail
@@ -2233,6 +2400,8 @@ class _HTTPBridgeUpstreamEventsMixin:
                             )
                             return False
                         await self._http_bridge_mark_poison_anchor_cleared(session, episode=poison_episode)
+                        if session.upstream_reader is originating_reader:
+                            session.upstream_reader = None
                         await self._retire_stale_pending_http_bridge_session(
                             session,
                             detail=poison_candidate_detail,
@@ -2258,6 +2427,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                         _reader_strike_and_clear(),
                         name=f"http-bridge-reader-poison-settlement-{session.durable_session_id}",
                     )
+                    track_deferred_retirement(reader_settlement_task)
                     reader_retired, reader_cancellation = await _await_task_deferring_cancellation(
                         reader_settlement_task
                     )
@@ -2274,7 +2444,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                         account_id=session.account.id,
                         model=session.request_model,
                         pending_count=session.admission_waiter_count,
-                        detail=retire_detail or error_code,
+                        detail=termination_detail,
                         cache_key_family=session.key.affinity_kind,
                         model_class=_extract_model_class(session.request_model) if session.request_model else None,
                     )
@@ -2295,7 +2465,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                 else:
                     waiterless_retirement = self._retire_stale_pending_http_bridge_session(
                         session,
-                        detail=retire_detail or error_code,
+                        detail=termination_detail,
                         response_events_seen=observed_response_events,
                         # ``_fail_pending_websocket_requests`` has already
                         # claimed and drained these states. Carry the count
@@ -2323,6 +2493,9 @@ class _HTTPBridgeUpstreamEventsMixin:
                     waiterless_retirement,
                     name=f"http-bridge-waiterless-retirement-{session.durable_session_id}",
                 )
+                track_deferred_retirement(waiterless_retirement_task)
+                if session.upstream_reader is originating_reader:
+                    session.upstream_reader = None
                 _waiterless_result, waiterless_cancellation = await _await_task_deferring_cancellation(
                     waiterless_retirement_task
                 )
@@ -2601,6 +2774,8 @@ class _HTTPBridgeUpstreamEventsMixin:
                     if retried:
                         continue
                     async with session.lifecycle_lock:
+                        if session.send_settlement_claimed:
+                            break
                         await self._fail_http_bridge_reader_and_maybe_retire(
                             session,
                             failed_account=failed_socket_account,
@@ -2631,9 +2806,18 @@ class _HTTPBridgeUpstreamEventsMixin:
                         break
                     continue
 
+                local_close_initiated = bool(getattr(message, "local_close_initiated", False))
                 async with session.pending_lock:
                     claim_reader_terminal_settlement_locked()
                     archive_request_state = session.pending_requests[0] if len(session.pending_requests) == 1 else None
+                    attributed_peer_1009_rejection = (
+                        archive_request_state is not None
+                        and not local_close_initiated
+                        and _websocket_unacknowledged_dispatch(
+                            archive_request_state,
+                            send_attempted=getattr(archive_request_state, "response_create_attempt_count", 0) > 0,
+                        )
+                    )
                     response_events_seen = max(
                         (request_state.response_event_count for request_state in session.pending_requests),
                         default=0,
@@ -2664,15 +2848,22 @@ class _HTTPBridgeUpstreamEventsMixin:
                     if message.close_code is not None
                     else None
                 )
+                # A peer 1009 ends this transport without replay. Settlement
+                # attributes the rejection only when one unacknowledged send
+                # received a peer-initiated close rather than a local close reply.
                 payload_too_large_close = (
-                    message.kind in ("close", "error") and close_classification == "payload_too_large"
+                    message.kind in ("close", "error")
+                    and close_classification == "payload_too_large"
+                    and attributed_peer_1009_rejection
                 )
-                replay_allowed = not account_neutral and not payload_too_large_close
+                replay_allowed = not account_neutral and close_classification != "payload_too_large"
                 failure_code = (
-                    "payload_too_large" if payload_too_large_close else message.error_code or "stream_incomplete"
+                    "stream_incomplete"
+                    if message.error_code == UPSTREAM_WEBSOCKET_RECEIVE_LIMIT_CODE
+                    else "payload_too_large"
+                    if payload_too_large_close
+                    else message.error_code or "stream_incomplete"
                 )
-                if payload_too_large_close:
-                    receive_error_message = _UPSTREAM_WEBSOCKET_PAYLOAD_TOO_LARGE_MESSAGE
                 # Socket loss permits one fresh connection only before any
                 # response event or buffered output. Continuity and durable
                 # acknowledgement guards remain owned by the retry path.
@@ -2682,7 +2873,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                     and archive_request_state is not None
                     and response_events_seen == 0
                     and not getattr(archive_request_state, "upstream_model_output_seen", False)
-                    and session.liveness_settlement_owner != "send"
+                    and session.send_settlement_claimed is None
                 ):
                     if archive_request_state.replay_count > 0 and failure_code == "upstream_unavailable":
                         failure_code = "stream_incomplete"
@@ -2710,10 +2901,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                     )
                 )
                 async with session.lifecycle_lock:
-                    if (
-                        session.liveness_settlement_owner == "send"
-                        and message.error_code == UPSTREAM_WEBSOCKET_LIVENESS_TIMEOUT_CODE
-                    ):
+                    if session.send_settlement_claimed:
                         # A submitter publishes this dedicated claim beside the
                         # failing send while holding lifecycle_lock. ``closed``
                         # alone is only an admission/retirement state and must
@@ -2737,7 +2925,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                         ),
                         retry_circuit_attempt_selection=reader_failure_retry_circuit_attempt_selection,
                         penalize_account=(
-                            not payload_too_large_close
+                            close_classification != "payload_too_large"
                             and not account_neutral
                             and not account_neutral_transport_drop
                             and not (message.kind == "close" and close_classification == "clean")
@@ -2777,10 +2965,7 @@ class _HTTPBridgeUpstreamEventsMixin:
             error_code = exc.error_code if isinstance(exc, UpstreamWebSocketTransportError) else "stream_incomplete"
             account_neutral = is_account_neutral_websocket_error_code(error_code)
             async with session.lifecycle_lock:
-                if not (
-                    session.liveness_settlement_owner == "send"
-                    and error_code == UPSTREAM_WEBSOCKET_LIVENESS_TIMEOUT_CODE
-                ):
+                if not session.send_settlement_claimed:
                     # Match the message path above when receive() raises while
                     # a concurrent send failure already owns settlement.
                     await self._fail_http_bridge_reader_and_maybe_retire(
@@ -2889,54 +3074,65 @@ class _HTTPBridgeUpstreamEventsMixin:
             for claimed_request_state in claimed_terminal_request_states:
                 claimed_request_state.terminal_settlement_phase = None
         finally:
-            if completed_delivery_scope is not None:
+            try:
+                if completed_delivery_scope is not None:
 
-                async def cleanup_completed_delivery_scope() -> None:
-                    async with session.pending_lock:
-                        completed_delivery_scope.active = False
-                        if completed_delivery_scope.detach_requested:
-                            # A downstream detach that raced terminal delivery
-                            # leaves the producer's claim intact until this
-                            # continuation finishes.  Once the scope is no
-                            # longer active, release the queue and its byte
-                            # reservations; no consumer can still own it.
-                            for request_state in claimed_terminal_request_states:
-                                if request_state.completed_delivery_scope is not completed_delivery_scope:
-                                    continue
-                                event_queue = request_state.event_queue
-                                # If terminal persistence aborted before the
-                                # terminal event was published, an attached
-                                # consumer still owns this queue. Leave it live
-                                # so the stream's normal idle-timeout path can
-                                # emit a failure event; revoking it here would
-                                # turn the abort into a silent EOS. A visible
-                                # delayed consumer may still attach to a
-                                # terminal-enqueued queue; only an explicit
-                                # detach or missing terminal makes it orphaned.
-                                consumer_started = getattr(
-                                    request_state,
-                                    "event_queue_consumer_started",
-                                    False,
-                                )
-                                consumer_detached = consumer_started and request_state.event_queue_revoked.is_set()
-                                detached_before_consumer = not consumer_started
-                                terminal_missing_without_consumer = (
-                                    not completed_delivery_scope.terminal_enqueued and not consumer_started
-                                )
-                                if consumer_detached or detached_before_consumer or terminal_missing_without_consumer:
-                                    request_state.event_queue = None
-                                    request_state.event_queue_revoked.set()
-                                    discard = getattr(event_queue, "discard", None)
-                                    if callable(discard):
-                                        discard()
+                    async def cleanup_completed_delivery_scope() -> None:
+                        async with session.pending_lock:
+                            completed_delivery_scope.active = False
+                            if completed_delivery_scope.detach_requested:
+                                # A downstream detach that raced terminal delivery
+                                # leaves the producer's claim intact until this
+                                # continuation finishes.  Once the scope is no
+                                # longer active, release the queue and its byte
+                                # reservations; no consumer can still own it.
+                                for request_state in claimed_terminal_request_states:
+                                    if request_state.completed_delivery_scope is not completed_delivery_scope:
+                                        continue
+                                    event_queue = request_state.event_queue
+                                    # If terminal persistence aborted before the
+                                    # terminal event was published, an attached
+                                    # consumer still owns this queue. Leave it live
+                                    # so the stream's normal idle-timeout path can
+                                    # emit a failure event; revoking it here would
+                                    # turn the abort into a silent EOS. A visible
+                                    # delayed consumer may still attach to a
+                                    # terminal-enqueued queue; only an explicit
+                                    # detach or missing terminal makes it orphaned.
+                                    consumer_started = getattr(
+                                        request_state,
+                                        "event_queue_consumer_started",
+                                        False,
+                                    )
+                                    consumer_detached = consumer_started and request_state.event_queue_revoked.is_set()
+                                    detached_before_consumer = not consumer_started
+                                    terminal_missing_without_consumer = (
+                                        not completed_delivery_scope.terminal_enqueued and not consumer_started
+                                    )
+                                    if (
+                                        consumer_detached
+                                        or detached_before_consumer
+                                        or terminal_missing_without_consumer
+                                    ):
+                                        request_state.event_queue = None
+                                        request_state.event_queue_revoked.set()
+                                        discard = getattr(event_queue, "discard", None)
+                                        if callable(discard):
+                                            discard()
 
-                cleanup_task = scheduler.create_task(
-                    cleanup_completed_delivery_scope(),
-                    name="http-bridge-completed-delivery-cleanup",
-                )
-                _, deferred_cancellation = await _await_task_deferring_cancellation(cleanup_task)
-                if deferred_cancellation is not None:
-                    raise deferred_cancellation
+                    cleanup_task = scheduler.create_task(
+                        cleanup_completed_delivery_scope(),
+                        name="http-bridge-completed-delivery-cleanup",
+                    )
+                    _, deferred_cancellation = await _await_task_deferring_cancellation(cleanup_task)
+                    if deferred_cancellation is not None:
+                        raise deferred_cancellation
+            finally:
+                if claimed_terminal_request_states:
+                    session.active_terminal_settlement_count = max(
+                        0,
+                        session.active_terminal_settlement_count - len(claimed_terminal_request_states),
+                    )
 
     async def _settle_aborted_http_bridge_terminal_states(
         self: Any,
@@ -3161,16 +3357,31 @@ class _HTTPBridgeUpstreamEventsMixin:
                 # that attempt transition before any later recovery await can
                 # classify the send as eventless.
                 _mark_response_create_attempt_observed(matched_request_state, event_type)
+                # Record context participation only after a parsed upstream
+                # event with a classified type confirms the request; the
+                # pre-send dispatch was an ownership fence only, and prewarm
+                # states never record participation.
+                if (
+                    event_type is not None
+                    and matched_request_state.record_context_participation
+                    and not matched_request_state.context_participation_recorded
+                ):
+                    matched_request_state.context_participation_recorded = True
+                    await record_context_dispatch(
+                        matched_request_state.context_dispatch, session.api_key, session.account.id
+                    )
                 session.last_upstream_event_generation += 1
                 now = clock.monotonic()
                 if matched_request_state.latency_first_upstream_event_ms is None:
                     matched_request_state.latency_first_upstream_event_ms = int(
                         max(0.0, now - matched_request_state.started_at) * 1000
                     )
-                if event_type == "response.created" and matched_request_state.latency_response_created_ms is None:
-                    matched_request_state.latency_response_created_ms = int(
-                        max(0.0, now - matched_request_state.started_at) * 1000
-                    )
+                if event_type == "response.created":
+                    matched_request_state.completed_output_items.clear()
+                    if matched_request_state.latency_response_created_ms is None:
+                        matched_request_state.latency_response_created_ms = int(
+                            max(0.0, now - matched_request_state.started_at) * 1000
+                        )
                 actual_service_tier = _service_tier_from_event_payload(payload)
                 if actual_service_tier is not None:
                     matched_request_state.actual_service_tier = actual_service_tier
@@ -3200,6 +3411,8 @@ class _HTTPBridgeUpstreamEventsMixin:
                     event_type=event_type,
                     payload=payload,
                 )
+                if event_type == "response.output_item.done":
+                    _record_completed_output_item_done(matched_request_state, payload)
                 if event_type in _TEXT_DELTA_EVENT_TYPES:
                     matched_request_state.downstream_visible = True
                 if event_type == "response.created" and matched_request_state.suppress_next_created_downstream:
@@ -3411,6 +3624,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                     claimed_request_state.terminal_settlement_phase = "claimed"
                     if claimed_request_state not in claimed_terminal_request_states:
                         claimed_terminal_request_states.append(claimed_request_state)
+                        session.active_terminal_settlement_count += 1
             if (
                 event_type in {"response.completed", "response.failed", "response.incomplete", "error"}
                 and response_id is not None
@@ -4094,6 +4308,9 @@ class _HTTPBridgeUpstreamEventsMixin:
                             session.queued_request_count += 1
                         status_request_state.awaiting_response_created = True
                         status_request_state.response_id = None
+                    status_request_state.quota_rejected_response_create_attempt = (
+                        status_request_state.response_create_attempt_count
+                    )
                     retried = await self._retry_http_bridge_precreated_request(session)
                     if retried:
                         return
@@ -4140,6 +4357,7 @@ class _HTTPBridgeUpstreamEventsMixin:
         ):
             rejected_account_id = session.account.id
             status_request_state.precreated_replay_reason = _ACCOUNT_MODEL_UNSUPPORTED_ERROR_CODE
+            status_request_state.precreated_replay_reason_attempt = status_request_state.response_create_attempt_count
             status_request_state.precreated_replay_account_id = rejected_account_id
             previous_upstream_turn_state = session.upstream_turn_state
             previous_downstream_turn_state = session.downstream_turn_state
@@ -4267,6 +4485,7 @@ class _HTTPBridgeUpstreamEventsMixin:
         completion_pre_settle_poison_detail: str | None = None
         completion_settles_onto_tombstone = False
         completion_expected_episode: tuple[float, int, int, int] | None = None
+        completion_circuit_tombstone_stranded: list[bool] = []
         if (
             event_type == "response.completed"
             and terminal_request_state is not None
@@ -4331,7 +4550,10 @@ class _HTTPBridgeUpstreamEventsMixin:
                             )
                     completion_pre_settle_poison_detail = (
                         pre_settle_state.last_detail
-                        if _http_bridge_anchor_poison_detail(pre_settle_state.last_detail) is not None
+                        if (
+                            pre_settle_state.consecutive_failures >= _HTTP_BRIDGE_RETRY_CIRCUIT_FAILURE_THRESHOLD
+                            and _http_bridge_anchor_poison_detail(pre_settle_state.last_detail) is not None
+                        )
                         else pre_settle_state.owed_poison_detail
                     )
                     # An episode already carrying the fail-closed tombstone
@@ -4386,6 +4608,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                     optional_kwargs={
                         "probe_owner": terminal_request_state,
                         "local_failure_fence": completion_local_failure_fence,
+                        "tombstone_stranded_out": completion_circuit_tombstone_stranded,
                     },
                     settled_detail=(
                         _HTTP_BRIDGE_RETRY_CIRCUIT_ANCHOR_ABANDONED_DETAIL
@@ -4420,64 +4643,102 @@ class _HTTPBridgeUpstreamEventsMixin:
         # then would leave the old poisoned anchor as the stored one for the
         # next reattach.
         completion_anchor_registration_confirmed = False
+        registration_cancellation: asyncio.CancelledError | None = None
         if (
             response_id is not None
             and matched_request_state is not None
             and event_type == "response.completed"
             and not completed_empty_prewarm
         ):
-            anchor_advance_supersession = None
-            if completion_circuit_settlement_failed:
-                # Applied BEFORE the fresh anchor is published: a concurrent
-                # funnel's consult whose continuity read lands between the
-                # publication and a later suppression would validate the old
-                # poison row and fence its rebind on the anchor just
-                # registered, deleting it. The suppression is transitional —
-                # rolled back below when the registration fails, so the old
-                # anchor never becomes uncleareable.
-                anchor_advance_supersession = await self._http_bridge_suppress_poison_clear_after_anchor_advance(
-                    session
-                )
-            alias_registered = await self._register_http_bridge_previous_response_id(
-                session,
-                response_id,
-                input_item_count=(
-                    matched_request_state.input_item_count if matched_request_state.input_item_count > 0 else None
-                ),
-                input_full_fingerprint=(
-                    matched_request_state.input_full_fingerprint if matched_request_state.input_item_count > 0 else None
-                ),
-                pending_tool_calls=_durable_pending_tool_call_manifest(matched_request_state, payload),
+            registered_response_id = response_id
+            registered_request_state = matched_request_state
+            upgraded_to_tombstone = bool(completion_circuit_tombstone_stranded)
+            needs_tombstone_reconcile = not completion_circuit_settlement_failed and (
+                completion_settles_onto_tombstone or upgraded_to_tombstone
             )
+            needs_deferred_registration_cleanup = (
+                completion_circuit_settlement_failed
+                or needs_tombstone_reconcile
+                or (not completion_circuit_settlement_failed and completion_pre_settle_poison_detail is not None)
+            )
+
+            async def _complete_anchor_registration() -> bool:
+                anchor_advance_supersession = None
+                if completion_circuit_settlement_failed:
+                    # Applied BEFORE the fresh anchor is published: a concurrent
+                    # funnel's consult whose continuity read lands between the
+                    # publication and a later suppression would validate the old
+                    # poison row and fence its rebind on the anchor just
+                    # registered, deleting it. The suppression is transitional —
+                    # rolled back below when the registration fails, so the old
+                    # anchor never becomes uncleareable.
+                    anchor_advance_supersession = await self._http_bridge_suppress_poison_clear_after_anchor_advance(
+                        session
+                    )
+                registered = await self._register_http_bridge_previous_response_id(
+                    session,
+                    registered_response_id,
+                    input_item_count=(
+                        registered_request_state.input_item_count
+                        if registered_request_state.input_item_count > 0
+                        else None
+                    ),
+                    input_full_fingerprint=(
+                        registered_request_state.input_full_fingerprint
+                        if registered_request_state.input_item_count > 0
+                        else None
+                    ),
+                    pending_tool_calls=_durable_pending_tool_call_manifest(registered_request_state, payload),
+                )
+                if not registered and anchor_advance_supersession is not None:
+                    await self._http_bridge_restore_poison_clear_after_failed_anchor_advance(
+                        session, anchor_advance_supersession
+                    )
+                if registered and anchor_advance_supersession is not None:
+                    await self._http_bridge_promote_transitional_supersession(session, anchor_advance_supersession)
+                if registered and needs_tombstone_reconcile:
+                    # The fresh anchor committed: erase the transitional
+                    # tombstone the settle left (whether seen pre-settle or
+                    # upgraded inside ``_clear_http_bridge_retry_circuit``), fenced
+                    # on the row's own values, with one reconcile round covering
+                    # both a transient durable blip and a CAS miss under a sticky
+                    # concurrent strike.
+                    await self._http_bridge_reconcile_transitional_tombstone(session)
+                if (
+                    not registered
+                    and not completion_circuit_settlement_failed
+                    and completion_pre_settle_poison_detail is not None
+                ):
+                    # The settle-before-registration ordering already zeroed the
+                    # durable circuit, but the registration failure means the
+                    # OLD poisoned anchor is still the stored one. Without
+                    # durable evidence the next planning load revokes the kept
+                    # local quarantine as a disproved episode and other replicas
+                    # never arm; re-seed the row so the poison protection holds
+                    # everywhere until a real recovery lands.
+                    await self._http_bridge_restore_poison_row_after_failed_registration(
+                        session, completion_pre_settle_poison_detail
+                    )
+                return registered
+
+            if needs_deferred_registration_cleanup:
+                # Keep post-settle registration + tombstone reconcile/restore
+                # shielded from reader cancellation: closing a session on a
+                # sibling request's error cancels ``session.upstream_reader`` and
+                # would otherwise leave a newly written ``anchor_abandoned`` row
+                # permanently stranded behind the committed anchor. Normal
+                # completions stay cancellable so aborting an idle/wedged
+                # bookkeeping write still settles the API-key reservation (#1594).
+                registration_task = scheduler.create_task(
+                    _complete_anchor_registration(),
+                    name=f"http-bridge-anchor-registration-{session.durable_session_id}",
+                )
+                alias_registered, registration_cancellation = await _await_task_deferring_cancellation(
+                    registration_task
+                )
+            else:
+                alias_registered = await _complete_anchor_registration()
             completion_anchor_registration_confirmed = alias_registered
-            if not alias_registered and anchor_advance_supersession is not None:
-                await self._http_bridge_restore_poison_clear_after_failed_anchor_advance(
-                    session, anchor_advance_supersession
-                )
-            if alias_registered and anchor_advance_supersession is not None:
-                await self._http_bridge_promote_transitional_supersession(session, anchor_advance_supersession)
-            if alias_registered and not completion_circuit_settlement_failed and completion_settles_onto_tombstone:
-                # The fresh anchor committed: erase the transitional
-                # tombstone the settle left, fenced on the row's own
-                # values, with one reconcile round covering both a
-                # transient durable blip and a CAS miss under a sticky
-                # concurrent strike.
-                await self._http_bridge_reconcile_transitional_tombstone(session)
-            if (
-                not alias_registered
-                and not completion_circuit_settlement_failed
-                and completion_pre_settle_poison_detail is not None
-            ):
-                # The settle-before-registration ordering already zeroed the
-                # durable circuit, but the registration failure means the
-                # OLD poisoned anchor is still the stored one. Without
-                # durable evidence the next planning load revokes the kept
-                # local quarantine as a disproved episode and other replicas
-                # never arm; re-seed the row so the poison protection holds
-                # everywhere until a real recovery lands.
-                await self._http_bridge_restore_poison_row_after_failed_registration(
-                    session, completion_pre_settle_poison_detail
-                )
             if not alias_registered and is_http_bridge_account_neutral_replay(
                 kind=session.key.affinity_kind,
                 key=session.key.affinity_key,
@@ -4539,6 +4800,8 @@ class _HTTPBridgeUpstreamEventsMixin:
                 additional_key_generation=terminal_request_state.verified_stale_anchor_quarantine_generation,
                 additional_local_failure_fence=terminal_request_state.verified_stale_anchor_quarantine_local_failure_fence,
             )
+        if registration_cancellation is not None:
+            raise registration_cancellation
 
         operation_state = _http_bridge_operation_state_for_event(event_type)
         if operation_state is not None:
@@ -4573,6 +4836,12 @@ class _HTTPBridgeUpstreamEventsMixin:
             if matched_request_state is not None and matched_request_state.recovery_attempt_owner_epoch is not None
             else session.durable_owner_epoch
         )
+        if recovery_attempt_session_id is not None and recovery_attempt_session_id == session.durable_session_id:
+            successor_epoch = _http_bridge_operation_owner_epoch(session)
+            if isinstance(successor_epoch, int) and (
+                recovery_attempt_owner_epoch is None or successor_epoch > recovery_attempt_owner_epoch
+            ):
+                recovery_attempt_owner_epoch = successor_epoch
 
         if (
             isinstance(event_type, str)
@@ -4608,6 +4877,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                             api_key_id=session.key.api_key_id,
                             instance_id=_service_get_settings().http_responses_session_bridge_instance_id,
                             owner_epoch=recovery_attempt_owner_epoch,
+                            origin_session_owner_epoch=getattr(session, "durable_owner_epoch", None),
                             request_fingerprint=matched_request_state.recovery_attempt_fingerprint,
                             response_id=response_id,
                             release_origin_lease=(
@@ -4626,6 +4896,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                             api_key_id=session.key.api_key_id,
                             instance_id=_service_get_settings().http_responses_session_bridge_instance_id,
                             owner_epoch=recovery_attempt_owner_epoch,
+                            origin_session_owner_epoch=getattr(session, "durable_owner_epoch", None),
                             request_fingerprint=matched_request_state.recovery_attempt_fingerprint,
                             response_id=response_id,
                             release_origin_lease=(
@@ -4653,6 +4924,8 @@ class _HTTPBridgeUpstreamEventsMixin:
             matched_request_state.recovery_attempt_event_observed = True
 
         if event_type == "response.completed" and terminal_request_state is not None and not completed_empty_prewarm:
+            if not terminal_request_state.completed_output_items:
+                _record_completed_output_items_from_response_payload(terminal_request_state, payload)
             # Record the completed response id regardless of input shape so
             # subsequent turns (including ones that never populated
             # input_item_count, e.g. string inputs) can still reuse this
@@ -4668,6 +4941,8 @@ class _HTTPBridgeUpstreamEventsMixin:
                 # (interrupted turn) can receive synthetic interrupted
                 # outputs instead of an upstream missing-tool-output 400.
                 session.last_pending_tool_calls = dict(terminal_request_state.pending_tool_call_types)
+                session.last_completed_output_items = tuple(terminal_request_state.completed_output_items)
+                session.last_completed_output_response_id = response_id
             # Prefix trimming is only meaningful for list-shaped inputs, so
             # keep the input-count / fingerprint update scoped to that path.
             if terminal_request_state.input_item_count > 0:

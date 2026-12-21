@@ -1,4 +1,4 @@
-import { ChevronDown, ChevronUp, Plus, RotateCcw, Search } from "lucide-react";
+import { ChevronDown, ChevronUp, Download, Plus, RotateCcw, Search } from "lucide-react";
 import { useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 
@@ -34,6 +34,8 @@ export type AccountListProps = {
   selectedAccountId: string | null;
   onSelect: (accountId: string) => void;
   onOpenImport: () => void;
+  onOpenImportBundle?: () => void;
+  onOpenExportBundle?: () => void;
   onOpenOauth: () => void;
   /** Number of accounts that can redeem a reset credit; the action is hidden at zero. */
   redeemAllAccountCount?: number;
@@ -49,6 +51,8 @@ export function AccountList({
   selectedAccountId,
   onSelect,
   onOpenImport,
+  onOpenImportBundle,
+  onOpenExportBundle,
   onOpenOauth,
   redeemAllAccountCount = 0,
   onRedeemAllResetCredits,
@@ -167,16 +171,22 @@ export function AccountList({
             {helpOpen ? <ChevronUp className="h-3.5 w-3.5" /> : <ChevronDown className="h-3.5 w-3.5" />}
           </Button>
         )}
-        <Button
-          type="button"
-          size="sm"
-          className="gap-1.5"
-          disabled={readOnly}
-          onClick={() => setChooserOpen(true)}
-        >
-          <Plus className="h-3.5 w-3.5" />
-          {t("accounts.list.addAccount")}
-        </Button>
+        <div className="flex items-center gap-2">
+          <Button type="button" variant="outline" size="sm" className="gap-1.5" disabled={readOnly} onClick={onOpenExportBundle}>
+            <Download className="h-3.5 w-3.5" />
+            {t("accounts.bundle.exportTitle")}
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            className="gap-1.5"
+            disabled={readOnly}
+            onClick={() => setChooserOpen(true)}
+          >
+            <Plus className="h-3.5 w-3.5" />
+            {t("accounts.list.addAccount")}
+          </Button>
+        </div>
       </div>
 
       {!readOnly && onRedeemAllResetCredits && redeemAllAccountCount > 0 ? (
@@ -195,7 +205,7 @@ export function AccountList({
       {helpOpen && !readOnly ? <WindowsOauthHelp /> : null}
 
       <div
-        className="flex-1 min-h-0 space-y-0.5 overflow-y-auto p-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+        className="flex-1 min-h-0 space-y-0.5 overflow-y-auto p-1"
         data-testid="account-list-scroll-region"
       >
         {filtered.length === 0 ? (
@@ -230,6 +240,7 @@ export function AccountList({
         open={chooserOpen}
         onOpenChange={setChooserOpen}
         onImport={onOpenImport}
+        onImportBundle={onOpenImportBundle}
         onAddAccount={onOpenOauth}
       />
     </div>

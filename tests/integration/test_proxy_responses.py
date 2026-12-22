@@ -295,6 +295,47 @@ async def test_http_phase_timings_use_observed_upstream_events_and_persist(
             )
 
 
+@pytest.mark.asyncio
+async def test_http_stream_tunnels_outbound_wss_through_configured_proxy(
+    async_client: AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Capture CONNECT before TLS. The origin is deliberately unresolvable.
+    connections: list[bytes] = []
+
+    async def proxy(reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        try:
+            connections.append(await reader.readuntil(b"\r\n\r\n"))
+            writer.write(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+            await writer.drain()
+        finally:
+            writer.close()
+            await writer.wait_closed()
+
+    async with await asyncio.start_server(proxy, "127.0.0.1", 0) as server:
+        port = server.sockets[0].getsockname()[1]
+        for name in ("no_proxy", "NO_PROXY", "https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"):
+            monkeypatch.delenv(name, raising=False)
+        for name in ("WSS_PROXY", "wss_proxy"):
+            monkeypatch.setenv(name, f"http://127.0.0.1:{port}")
+        settings = await proxy_module.get_settings_cache().get()
+        monkeypatch.setattr(settings, "upstream_stream_transport", "websocket")
+        stream = proxy_client_module.stream_responses(
+            ResponsesRequest(model="gpt-5.2", instructions="", input="probe", stream=True),
+            {"originator": "codex_cli_rs"},
+            "test-bearer",
+            "test-account",
+            base_url="https://origin.invalid/backend-api",
+            upstream_stream_transport_override=settings.upstream_stream_transport,
+            suppress_live_usage=True,
+        )
+        async with asyncio.timeout(5):
+            events = [event async for event in stream]
+    assert len(connections) == 1
+    assert connections[0].startswith(b"CONNECT origin.invalid:443 HTTP/1.1\r\n")
+    assert b"test-bearer" not in connections[0]
+    assert any("response.failed" in event for event in events)
+
+
 def _encode_jwt(payload: dict) -> str:
     raw = json.dumps(payload, separators=(",", ":")).encode("utf-8")
     body = base64.urlsafe_b64encode(raw).rstrip(b"=").decode("ascii")
@@ -1334,6 +1375,90 @@ async def test_proxy_responses_visible_token_revocation_does_not_replay(async_cl
     assert events[-1]["type"] == "response.failed"
     assert events[-1]["response"]["error"]["code"] == "token_revoked"
     assert len(dispatches) == 1
+
+
+@pytest.mark.asyncio
+async def test_proxy_responses_http_401_token_revoked_after_refresh_invalidation_blocks_routing(
+    async_client, monkeypatch
+):
+    account_ids: list[str] = []
+    for suffix in ("a", "b"):
+        raw_account_id = f"acc_http_revoked_refresh_{suffix}"
+        email = f"http-revoked-refresh-{suffix}@example.com"
+        auth_json = _make_auth_json(raw_account_id, email)
+        response = await async_client.post(
+            "/api/accounts/import",
+            files={"auth_json": (f"auth-{suffix}.json", json.dumps(auth_json), "application/json")},
+        )
+        assert response.status_code == 200
+        account_ids.append(generate_unique_account_id(raw_account_id, email))
+
+    revoked_upstream_account_id: str | None = None
+    dispatched_upstream_account_ids: list[str | None] = []
+
+    async def reject_refresh(*args, **kwargs):
+        del args, kwargs
+        raise RefreshError("refresh_token_invalidated", "Refresh token was revoked", True)
+
+    async def fake_stream(payload, headers, access_token, account_id, base_url=None, raise_for_status=False, **kwargs):
+        del payload, headers, access_token, base_url, raise_for_status, kwargs
+        nonlocal revoked_upstream_account_id
+        if revoked_upstream_account_id is None:
+            revoked_upstream_account_id = account_id
+        dispatched_upstream_account_ids.append(account_id)
+        if account_id == revoked_upstream_account_id:
+            async with SessionLocal() as session:
+                db_account = (
+                    await session.execute(select(Account).where(Account.chatgpt_account_id == account_id))
+                ).scalar_one()
+                db_account.status = AccountStatus.REAUTH_REQUIRED
+                db_account.deactivation_reason = "Refresh token was revoked - re-login required"
+                await session.commit()
+            raise proxy_module.ProxyResponseError(
+                401,
+                {
+                    "error": {
+                        "code": "token_revoked",
+                        "type": "authentication_error",
+                        "message": "Encountered invalidated oauth token for user, failing request",
+                    }
+                },
+            )
+        yield (
+            'data: {"type":"response.completed","response":{"id":"resp_http_revoked_ok",'
+            '"object":"response","status":"completed","usage":{"input_tokens":2,"output_tokens":1}}}\n\n'
+        )
+
+    monkeypatch.setattr(auth_manager_module, "refresh_access_token", reject_refresh)
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+
+    async with async_client.stream(
+        "POST",
+        "/backend-api/codex/responses",
+        json={"model": "gpt-5.6-sol", "instructions": "hi", "input": "first", "stream": True},
+    ) as resp:
+        assert resp.status_code == 200
+        events = list(_iter_sse_events([line async for line in resp.aiter_lines() if line]))
+    assert events[-1]["type"] == "response.completed"
+
+    async with async_client.stream(
+        "POST",
+        "/backend-api/codex/responses",
+        json={"model": "gpt-5.6-sol", "instructions": "hi", "input": "second", "stream": True},
+    ) as resp2:
+        assert resp2.status_code == 200
+        events2 = list(_iter_sse_events([line async for line in resp2.aiter_lines() if line]))
+    assert events2[-1]["type"] == "response.completed"
+    assert dispatched_upstream_account_ids.count(revoked_upstream_account_id) == 1
+
+    async with SessionLocal() as session:
+        accounts = {account.id: account for account in (await session.execute(select(Account))).scalars().all()}
+    revoked_account = next(
+        account for account in accounts.values() if account.chatgpt_account_id == revoked_upstream_account_id
+    )
+    assert revoked_account.id in account_ids
+    assert revoked_account.status == AccountStatus.REAUTH_REQUIRED
+    assert revoked_account.deactivation_reason == "Authentication token revoked - re-login required"
 
 
 @pytest.mark.asyncio

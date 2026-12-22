@@ -234,6 +234,7 @@ from app.modules.proxy._service.support import (
     _signal_propagated_capacity_startup_ready,
     _signal_propagated_capacity_startup_wait,
     _signal_propagated_responses_service_cleanup_ready,
+    _trim_replayed_completed_output_prefix,
     _ttft_event_visible_at,
     _WebSocketRequestState,
     configured_upstream_stream_transport,
@@ -562,6 +563,7 @@ class _VerifiedDurableFullResend:
             replay_projection = project_responses_input_for_account_neutral_fresh_replay(
                 input_items,
                 stored_count=stored_count,
+                strip_encrypted_client_tool_calls=True,
                 # Classification only, mirroring classify_durable_full_resend:
                 # inline Responses-Lite developer IDs must remain visible until
                 # the exact-manifest check rejects response-owned messages.
@@ -2122,6 +2124,7 @@ class _HTTPBridgeStreamingMixin:
             replay_projection = project_responses_input_for_account_neutral_fresh_replay(
                 raw_input_items,
                 stored_count=stored_count,
+                strip_encrypted_client_tool_calls=True,
                 # Classification only: inline Responses-Lite developer IDs
                 # must remain visible until the exact-manifest check rejects
                 # response-owned messages. Cross-account replay uses the
@@ -2150,6 +2153,7 @@ class _HTTPBridgeStreamingMixin:
             replay_projection = project_responses_input_for_account_neutral_fresh_replay(
                 cast(list[JsonValue], payload.input),
                 stored_count=durable_full_resend_anchor_count,
+                strip_encrypted_client_tool_calls=True,
             )
             if replay_projection is not None:
                 durable_full_resend_fresh_payload = _http_bridge_payload_without_previous_response_id(
@@ -2822,6 +2826,7 @@ class _HTTPBridgeStreamingMixin:
                 eligibility_projection = project_responses_input_for_account_neutral_fresh_replay(
                     cast(list[JsonValue], payload.input),
                     stored_count=durable_full_resend_anchor_count,
+                    strip_encrypted_client_tool_calls=True,
                     preserve_developer_message_ids=True,
                     hoisted_instruction_positions=payload._codex_lb_hoisted_instruction_positions,
                 )
@@ -2863,6 +2868,7 @@ class _HTTPBridgeStreamingMixin:
                 replay_projection = project_responses_input_for_account_neutral_fresh_replay(
                     cast(list[JsonValue], payload.input),
                     stored_count=durable_full_resend_anchor_count,
+                    strip_encrypted_client_tool_calls=True,
                 )
                 if replay_projection is None:
                     return "account_scoped_input"
@@ -3063,30 +3069,7 @@ class _HTTPBridgeStreamingMixin:
             return True
 
         async def retire_dead_client_anchor(exc: ProxyResponseError) -> ProxyResponseError | None:
-            """Tell the client its anchor is gone instead of asking it to retry forever.
-
-            ``retire_unavailable_continuity_owner`` handles the anchor the proxy
-            injected: it can drop that anchor itself and rebind. A
-            client-supplied ``previous_response_id`` is different — it names
-            upstream state that lived on the unavailable account, and when the
-            body also carries account-scoped state there is no replacement that
-            can serve this turn. Today that returns 502 "retry later", which is
-            untrue for an owner that is not coming back, and production shows
-            clients answering it with a retry burst (nine in five seconds on one
-            thread) that can never succeed.
-
-            So retire the owner and report the anchor as explicitly rejected,
-            reusing ``bridge_previous_response_not_found`` — the code this
-            module already uses for a proven-dead anchor that will not be
-            retried. The bare ``previous_response_not_found`` is deliberately
-            masked into a retryable ``stream_incomplete`` by the API layer,
-            because an anonymous stale anchor is usually the proxy's own
-            bookkeeping and must not be blamed on the client; this rejection is
-            attributable to the anchor the client itself sent, which is exactly
-            the case that code exists for. Its message tells the client to
-            resend the history or start fresh, and an anchor-free resend is
-            what the retirement above lets bind to a healthy account.
-            """
+            """Retire a dead client anchor when the request lacks a verified owner-bound resend."""
             nonlocal owner_retirement_attempted
 
             if owner_retirement_attempted:
@@ -3101,6 +3084,10 @@ class _HTTPBridgeStreamingMixin:
             if anchor_lookup is None or retiring_account_id is None:
                 return None
             if anchor_lookup.account_id != retiring_account_id:
+                return None
+            if classify_account_neutral_replay_rejection() == "account_scoped_input":
+                # This verified resend can only continue on its original owner.
+                # Keep the anchor usable when that account becomes available.
                 return None
             owner_retirement_attempted = True
             # Same horizon rule as the proxy-injected path: an owner returning
@@ -3133,6 +3120,18 @@ class _HTTPBridgeStreamingMixin:
             if rejection is None:
                 return True
             record_account_neutral_replay_rejection(rejection)
+            anchor_lookup = durable_lookup or durable_model_transition_lookup
+            if (
+                rejection == "account_scoped_input"
+                and anchor_lookup is not None
+                and anchor_lookup.account_id is not None
+                and anchor_lookup.account_id == request_state.preferred_account_id
+            ):
+                exc.payload["error"]["message"] = (
+                    "The previous response owner is unavailable and this turn cannot be moved. "
+                    "Wait for the owner to become available (for example, after a quota reset), "
+                    "or start a new thread by forking the conversation."
+                )
             return False
 
         def switch_to_account_neutral_replay(
@@ -4009,10 +4008,20 @@ class _HTTPBridgeStreamingMixin:
                         recovery_input = cast(list[JsonValue], recovery_payload.input)
                         recovery_anchor_input_count = len(recovery_input)
                         recovery_anchor_input_fingerprint = _fingerprint_input_items(recovery_input)
+                        recovery_suffix = recovery_input[durable_full_resend_anchor_count:]
+                        if (
+                            session.last_completed_output_items
+                            and session.last_completed_output_response_id == durable_lookup.latest_response_id
+                            and durable_lookup.latest_response_id == session.last_completed_response_id
+                        ):
+                            recovery_suffix = _trim_replayed_completed_output_prefix(
+                                recovery_suffix,
+                                session.last_completed_output_items,
+                            )
                         recovery_payload = recovery_payload.model_copy(
                             update={
                                 "previous_response_id": durable_lookup.latest_response_id,
-                                "input": recovery_input[durable_full_resend_anchor_count:],
+                                "input": recovery_suffix,
                             }
                         )
                         recovery_anchor_fence_response_id = durable_lookup.latest_response_id
@@ -4027,6 +4036,8 @@ class _HTTPBridgeStreamingMixin:
                         )
                         if durable_lookup.latest_response_id != session.last_completed_response_id:
                             session.last_pending_tool_calls = {}
+                            session.last_completed_output_items = ()
+                            session.last_completed_output_response_id = None
                         session.last_completed_response_id = durable_lookup.latest_response_id
                         session.last_completed_response_account_id = durable_lookup.account_id
                         session.last_completed_input_count = durable_full_resend_anchor_count
@@ -4385,6 +4396,26 @@ class _HTTPBridgeStreamingMixin:
                     store_context_original_count - stored_count,
                     effective_payload.previous_response_id,
                 )
+                if isinstance(submit_payload.input, list):
+                    trimmed_suffix = cast(list[JsonValue], submit_payload.input)
+                    if (
+                        session.last_completed_output_items
+                        and session.last_completed_output_response_id == effective_payload.previous_response_id
+                        and effective_payload.previous_response_id == session.last_completed_response_id
+                    ):
+                        trimmed_suffix = _trim_replayed_completed_output_prefix(
+                            trimmed_suffix,
+                            session.last_completed_output_items,
+                        )
+                    if trimmed_suffix != submit_payload.input:
+                        submit_payload = submit_payload.model_copy(update={"input": trimmed_suffix})
+                        logger.info(
+                            "store_context_replayed_outputs_trimmed request_id=%s "
+                            "trimmed_to=%s previous_response_id=%s",
+                            request_id,
+                            len(trimmed_suffix),
+                            effective_payload.previous_response_id,
+                        )
             else:
                 logger.warning(
                     "store_context_input_trim_skipped_prefix_mismatch request_id=%s incoming_items=%s "

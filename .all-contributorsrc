@@ -590,6 +590,17 @@
       ]
     },
     {
+      "login": "mikomiel",
+      "name": "Mikołaj Mielczarek",
+      "avatar_url": "https://avatars.githubusercontent.com/u/86711023?v=4",
+      "profile": "https://mikomiel.pl/",
+      "contributions": [
+        "code",
+        "test",
+        "doc"
+      ]
+    },
+    {
       "login": "tobwen",
       "name": "tobwen",
       "avatar_url": "https://avatars.githubusercontent.com/u/1864057?v=4",
@@ -2121,6 +2132,26 @@
       "name": "Cheng-Hsi Chao",
       "avatar_url": "https://avatars.githubusercontent.com/u/5295608?v=4",
       "profile": "https://github.com/0x932b",
+      "contributions": [
+        "code",
+        "test"
+      ]
+    },
+    {
+      "login": "gimgiwer",
+      "name": "gimgiwer",
+      "avatar_url": "https://avatars.githubusercontent.com/u/80977714?v=4",
+      "profile": "https://github.com/gimgiwer",
+      "contributions": [
+        "code",
+        "test"
+      ]
+    },
+    {
+      "login": "zeroicey",
+      "name": "happpy",
+      "avatar_url": "https://avatars.githubusercontent.com/u/59323300?v=4",
+      "profile": "https://github.com/zeroicey",
       "contributions": [
         "code",
         "test"

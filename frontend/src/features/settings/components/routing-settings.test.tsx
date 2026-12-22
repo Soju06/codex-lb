@@ -1012,4 +1012,46 @@ describe("RoutingSettings", () => {
       ),
     );
   });
+
+  it("preserves leading whitespace in the warm-up prompt when saving another warm-up field", async () => {
+    const user = userEvent.setup();
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    const settings = {
+      ...BASE_SETTINGS,
+      limitWarmupEnabled: true,
+      limitWarmupPrompt: "  choices:Say OK.|Reply OK.",
+    };
+    render(<RoutingSettings settings={settings} busy={false} onSave={onSave} />);
+
+    expect(screen.getByLabelText("Warm-up prompt")).toHaveValue("  choices:Say OK.|Reply OK.");
+    const cooldown = screen.getByLabelText("Warm-up cooldown");
+    await user.clear(cooldown);
+    await user.type(cooldown, "600");
+    await user.click(screen.getByRole("button", { name: "Save warm-up settings" }));
+
+    expect(onSave).toHaveBeenCalledOnce();
+    expect(onSave.mock.calls[0]?.[0]?.limitWarmupPrompt).toBe("  choices:Say OK.|Reply OK.");
+  });
+
+  it("treats significant leading whitespace in the warm-up prompt as a change", async () => {
+    const user = userEvent.setup();
+    const onSave = vi.fn().mockResolvedValue(undefined);
+    render(
+      <RoutingSettings
+        settings={{ ...BASE_SETTINGS, limitWarmupEnabled: true }}
+        busy={false}
+        onSave={onSave}
+      />,
+    );
+
+    const prompt = screen.getByLabelText("Warm-up prompt");
+    await user.clear(prompt);
+    await user.type(prompt, "  choices:Say OK.|Reply OK.");
+    const save = screen.getByRole("button", { name: "Save warm-up settings" });
+    expect(save).toBeEnabled();
+    await user.click(save);
+
+    expect(onSave).toHaveBeenCalledOnce();
+    expect(onSave.mock.calls[0]?.[0]?.limitWarmupPrompt).toBe("  choices:Say OK.|Reply OK.");
+  });
 });

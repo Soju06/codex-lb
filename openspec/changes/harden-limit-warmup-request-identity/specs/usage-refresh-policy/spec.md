@@ -42,6 +42,12 @@ Existing `limit_warmup_prompt` SHALL accept a choice list beginning with `choice
 - **WHEN** a warm-up attempt is planned
 - **THEN** the value is sent verbatim as one prompt without choice parsing
 
+#### Scenario: Dashboard preserves significant prompt whitespace
+
+- **GIVEN** dashboard settings contain a prompt beginning with leading whitespace, such as `  choices:Say OK.|Reply OK.`
+- **WHEN** the operator saves another warm-up field from the dashboard
+- **THEN** the saved prompt retains the exact original text and is not trimmed into a `choices:` list
+
 #### Scenario: Single or empty prefixed choice configuration remains compatible
 
 - **GIVEN** `limit_warmup_prompt` is `choices:  Say OK.  `

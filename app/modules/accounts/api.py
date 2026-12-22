@@ -39,7 +39,11 @@ from app.modules.accounts.account_bundle import (
     AccountBundleTooLargeError,
     UnsupportedAccountBundleError,
 )
-from app.modules.accounts.repository import AccountBundleIdentityError, AccountIdentityConflictError
+from app.modules.accounts.repository import (
+    AccountBundleIdentityError,
+    AccountIdentityConflictError,
+    InvalidAccountUsageLimitError,
+)
 from app.modules.accounts.schemas import (
     AccountAliasRequest,
     AccountAliasResponse,
@@ -64,6 +68,8 @@ from app.modules.accounts.schemas import (
     AccountTrendsResponse,
     AccountUpdateRequest,
     AccountUpdateResponse,
+    AccountUsageLimitUpdateRequest,
+    AccountUsageLimitUpdateResponse,
     AccountUsageResetConsumeRequest,
     AccountUsageResetConsumeResponse,
     AccountUsageResetCreditsResponse,
@@ -699,6 +705,49 @@ async def update_account_routing_policy(
     if not success:
         raise DashboardNotFoundError("Account not found", code="account_not_found")
     return AccountRoutingPolicyUpdateResponse(account_id=account_id, routing_policy=payload.routing_policy)
+
+
+@router.put("/{account_id}/usage-limit", response_model=AccountUsageLimitUpdateResponse)
+async def update_account_usage_limit(
+    request: Request,
+    account_id: str,
+    payload: AccountUsageLimitUpdateRequest,
+    principal: DashboardPrincipal = Depends(require_dashboard_permission(Permission.ACCOUNTS_WRITE)),
+    context: AccountsContext = Depends(get_accounts_context),
+) -> AccountUsageLimitUpdateResponse:
+    # Omitted thresholds keep their stored values; explicit nulls clear them.
+    thresholds = payload.model_dump(include={"percent", "percent_5h", "percent_weekly"}, exclude_unset=True)
+    try:
+        configuration = await context.service.set_usage_limit(
+            account_id,
+            enabled=payload.enabled,
+            thresholds=thresholds,
+        )
+    except InvalidAccountUsageLimitError as exc:
+        raise DashboardValidationError(str(exc)) from exc
+    if configuration is None:
+        raise DashboardNotFoundError("Account not found", code="account_not_found")
+    AuditService.log_async(
+        "account_usage_limit_updated",
+        actor_ip=request.client.host if request.client else None,
+        actor=AuditActor.from_principal(principal),
+        target=AuditTarget("account", account_id),
+        details={
+            "account_id": account_id,
+            "enabled": configuration.enabled,
+            "percent": configuration.percent,
+            "percent_5h": configuration.percent_5h,
+            "percent_weekly": configuration.percent_weekly,
+            "percent_was_provided": "percent" in thresholds,
+        },
+    )
+    return AccountUsageLimitUpdateResponse(
+        account_id=account_id,
+        enabled=configuration.enabled,
+        percent=configuration.percent,
+        percent_5h=configuration.percent_5h,
+        percent_weekly=configuration.percent_weekly,
+    )
 
 
 @router.delete("/{account_id}", response_model=AccountDeleteResponse)

@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 from app.core.usage import capacity_for_plan
 from app.core.usage.refresh_policy import usage_freshness_horizon_seconds
 from app.db.models import Account, AdditionalUsageHistory, UsageHistory
+from app.modules.usage.mappers import usage_history_to_window_row
 
 _UsageWindowEntry = UsageHistory | AdditionalUsageHistory
 
@@ -29,7 +30,7 @@ def _rate_limited_freshness_entry(
         and capacity_for_plan(account.plan_type, "monthly") is None
     ):
         long_window_entry = None
-    if long_window_entry is not None and long_window_entry.used_percent is None:
+    if long_window_entry is not None and usage_history_to_window_row(long_window_entry).used_percent is None:
         return None
     if capacity_for_plan(account.plan_type, "primary") == 0.0:
         # A synthetic primary row is not an applicable quota window for these
@@ -50,9 +51,10 @@ def _rate_limited_freshness_entry(
         and long_window_entry.recorded_at > primary_entry.recorded_at
     ):
         return long_window_entry
-    if primary_entry.used_percent is None:
+    primary_used = usage_history_to_window_row(primary_entry).used_percent
+    if primary_used is None:
         return None
-    if primary_window_expired and float(primary_entry.used_percent) >= 100.0:
+    if primary_window_expired and float(primary_used) >= 100.0:
         return None
     return primary_entry
 

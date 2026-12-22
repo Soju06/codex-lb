@@ -88,6 +88,7 @@ function mockAccountsQuery(accounts: AccountSummary[]) {
     subscriptionInfoMutation: idleMutation(),
     limitWarmupMutation: idleMutation(),
     routingPolicyMutation: idleMutation(),
+    usageLimitMutation: idleMutation(),
     updateMutation: idleMutation(),
     redeemAllResetCreditsMutation: idleMutation(),
   } as unknown as ReturnType<typeof useAccounts>);
@@ -97,6 +98,7 @@ function idleMutation() {
   return {
     isPending: false,
     error: null,
+    mutate: vi.fn(),
     mutateAsync: vi.fn(),
   };
 }
@@ -108,6 +110,9 @@ function account(overrides: Partial<AccountSummary>): AccountSummary {
     displayName: "Default",
     planType: "plus",
     status: "active",
+    usageLimitEnabled: false,
+    usageLimitPercent: null,
+    usageLimitState: "disabled",
     additionalQuotas: [],
     limitWarmupEnabled: false,
     ...overrides,
@@ -298,6 +303,7 @@ describe("AccountsPage", () => {
       setAliasMutation: idleMutation(),
     subscriptionInfoMutation: idleMutation(),
       limitWarmupMutation: idleMutation(),
+      usageLimitMutation: idleMutation(),
       routingPolicyMutation: idleMutation(),
       updateMutation: idleMutation(),
     } as unknown as ReturnType<typeof useAccounts>);
@@ -341,6 +347,7 @@ describe("AccountsPage", () => {
       setAliasMutation: idleMutation(),
     subscriptionInfoMutation: idleMutation(),
       limitWarmupMutation: idleMutation(),
+      usageLimitMutation: idleMutation(),
       routingPolicyMutation: idleMutation(),
       updateMutation: idleMutation(),
     } as unknown as ReturnType<typeof useAccounts>);
@@ -388,6 +395,7 @@ describe("AccountsPage", () => {
       setAliasMutation: idleMutation(),
     subscriptionInfoMutation: idleMutation(),
       limitWarmupMutation: idleMutation(),
+      usageLimitMutation: idleMutation(),
       routingPolicyMutation: idleMutation(),
       updateMutation: idleMutation(),
     } as unknown as ReturnType<typeof useAccounts>);
@@ -446,6 +454,7 @@ describe("AccountsPage", () => {
       setAliasMutation: idleMutation(),
     subscriptionInfoMutation: idleMutation(),
       limitWarmupMutation: idleMutation(),
+      usageLimitMutation: idleMutation(),
       routingPolicyMutation: idleMutation(),
       updateMutation: idleMutation(),
     } as unknown as ReturnType<typeof useAccounts>);
@@ -513,6 +522,7 @@ describe("AccountsPage", () => {
       setAliasMutation: idleMutation(),
     subscriptionInfoMutation: idleMutation(),
       limitWarmupMutation: idleMutation(),
+      usageLimitMutation: idleMutation(),
       routingPolicyMutation: idleMutation(),
       updateMutation: idleMutation(),
     } as unknown as ReturnType<typeof useAccounts>);

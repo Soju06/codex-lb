@@ -43,7 +43,7 @@ from app.modules.proxy._load_balancer.sticky_selection import (
     SelectionInputsProtocol,
     _account_cap_error_code,
     _clone_account,
-    _filter_states_for_account_caps,
+    _filter_states_for_usage_limit_and_account_caps,
     _select_account_preferring_budget_safe,
 )
 from app.modules.proxy._load_balancer.tunables import RoutingTunables
@@ -260,15 +260,19 @@ def _observe_selection_states(
 def _account_cap_closed(
     request: OpportunisticAdmissionRequest,
     states: list[AccountState],
+    *,
+    now: float,
 ) -> tuple[list[AccountState], OpportunisticAdmissionOutcome | None]:
     lease_kind = request.lease_kind
-    selection_states = _filter_states_for_account_caps(
+    selection_states, account_caps_exhausted = _filter_states_for_usage_limit_and_account_caps(
         states,
         lease_kind=lease_kind,
         caps=request.concurrency_caps,
         stream_reserve_slots=request.stream_reserve_slots,
+        traffic_class=TRAFFIC_CLASS_OPPORTUNISTIC,
+        now=now,
     )
-    if selection_states or not states:
+    if not account_caps_exhausted:
         return selection_states, None
     logger.warning(
         "Account cap exhausted during opportunistic admission lease_kind=%s reason=%s candidates=%s",
@@ -367,7 +371,7 @@ async def run_opportunistic_admission(
             soft_drain_enabled=request.soft_drain_enabled,
             model=request.model,
         )
-        selection_states, cap_closed = _account_cap_closed(request, states)
+        selection_states, cap_closed = _account_cap_closed(request, states, now=owner._clock.time())
         if cap_closed is not None:
             return cap_closed
     else:
@@ -381,7 +385,7 @@ async def run_opportunistic_admission(
                     soft_drain_enabled=request.soft_drain_enabled,
                     model=request.model,
                 )
-                selection_states, cap_closed = _account_cap_closed(request, states)
+                selection_states, cap_closed = _account_cap_closed(request, states, now=owner._clock.time())
             if cap_closed is None:
                 break
             if weekly_quota_discovery is not None and await weekly_quota_discovery.refresh():
@@ -415,7 +419,7 @@ async def run_opportunistic_admission(
         return OpportunisticAdmissionOutcome(
             account=None,
             error_message=result.error_message,
-            error_code=OPPORTUNISTIC_BURN_WINDOW_CLOSED,
+            error_code=result.error_code or OPPORTUNISTIC_BURN_WINDOW_CLOSED,
         )
     account = account_map.get(result.account.account_id)
     if account is None:

@@ -8,10 +8,12 @@ from unittest.mock import AsyncMock
 import pytest
 from fastapi.testclient import TestClient
 
+from app.core.usage.account_limits import AccountUsageLimitState
 from app.dependencies import get_proxy_service_for_app
 from app.modules.proxy import api as proxy_api
 from app.modules.proxy import service as proxy_service
 from app.modules.proxy._service.websocket import mixin as websocket_mixin_module
+from app.modules.usage.authorization import OwnerAuthorization, OwnerAuthorizationKind
 from tests.integration.test_proxy_websocket_responses import (
     _FakeUpstreamMessage,
     _SequencedUpstreamWebSocket,
@@ -67,6 +69,9 @@ def test_direct_close_1009_is_terminal_without_replay_or_account_penalty(
             request_state.error_param_override = "account"
         return SimpleNamespace(id="only-account"), upstream
 
+    async def authorize_account_fresh(_self: object, _account_id: str) -> OwnerAuthorization:
+        return OwnerAuthorization(OwnerAuthorizationKind.ALLOWED, AccountUsageLimitState.DISABLED)
+
     connect = AsyncMock(side_effect=connect_upstream)
     health = AsyncMock()
     logs = AsyncMock()
@@ -75,6 +80,7 @@ def test_direct_close_1009_is_terminal_without_replay_or_account_penalty(
     monkeypatch.setattr(
         proxy_service, "get_settings_cache", lambda: SimpleNamespace(get=AsyncMock(return_value=_websocket_settings()))
     )
+    monkeypatch.setattr(proxy_service.LoadBalancer, "authorize_account_fresh", authorize_account_fresh)
     monkeypatch.setattr(proxy_service.ProxyService, "_connect_proxy_websocket", connect)
     monkeypatch.setattr(proxy_service.ProxyService, "_handle_stream_error", health)
     monkeypatch.setattr(proxy_service.ProxyService, "_write_request_log", logs)
@@ -152,6 +158,11 @@ def test_direct_send_close_1009_clears_security_work_authorization_override(
     monkeypatch.setattr(proxy_service.ProxyService, "_handle_stream_error", health)
     monkeypatch.setattr(proxy_service.ProxyService, "_write_request_log", logs)
     monkeypatch.setattr(websocket_mixin_module, "is_account_routing_unavailable", lambda _account_id: False)
+
+    async def authorize_account_fresh(_self: object, _account_id: str) -> OwnerAuthorization:
+        return OwnerAuthorization(OwnerAuthorizationKind.ALLOWED, AccountUsageLimitState.DISABLED)
+
+    monkeypatch.setattr(proxy_service.LoadBalancer, "authorize_account_fresh", authorize_account_fresh)
     body = {
         "type": "response.create",
         "model": "gpt-5.4",

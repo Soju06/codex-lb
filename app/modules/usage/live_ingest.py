@@ -78,11 +78,12 @@ class _QueuedSnapshot:
     recorded_at: datetime
 
 
-def _fingerprint(snapshot: LiveRateLimitSnapshot) -> tuple[object, ...]:
+def _fingerprint(snapshot: LiveRateLimitSnapshot, *, exact_usage: bool) -> tuple[object, ...]:
     def window_key(window: LiveUsageWindow | None) -> tuple[object, ...] | None:
         if window is None:
             return None
-        return (round(window.used_percent, 2), window.window_minutes, window.reset_at)
+        used_percent = window.used_percent if exact_usage else round(window.used_percent, 2)
+        return (used_percent, window.window_minutes, window.reset_at)
 
     return (
         window_key(snapshot.primary),
@@ -110,7 +111,7 @@ class LiveUsageIngestor:
         self._queue: asyncio.Queue[_QueuedSnapshot] = asyncio.Queue(maxsize=max(1, queue_size))
         self._queue_tail: _QueuedSnapshot | None = None
         self._write_min_interval_seconds = write_min_interval_seconds
-        self._last_write: dict[str, tuple[tuple[object, ...], float, datetime]] = {}
+        self._last_write: dict[str, tuple[LiveRateLimitSnapshot, float, datetime]] = {}
         self._consumer: asyncio.Task[None] | None = None
         self._dropped = 0
         self._last_cache_invalidation = 0.0
@@ -177,12 +178,18 @@ class LiveUsageIngestor:
                 except asyncio.CancelledError:
                     pass
 
-    def _coalesce_since(self, account_id: str, snapshot: LiveRateLimitSnapshot) -> datetime | None:
+    def _coalesce_since(
+        self, account_id: str, snapshot: LiveRateLimitSnapshot, *, exact_usage: bool
+    ) -> datetime | None:
+        # An enabled usage policy compares exact percentages so a change that
+        # crosses a fractional cap is never coalesced away.
         last = self._last_write.get(account_id)
         if last is None:
             return None
-        fingerprint, written_at, observed_at = last
-        if fingerprint != _fingerprint(snapshot) or time.monotonic() - written_at >= self._write_min_interval_seconds:
+        previous_snapshot, written_at, observed_at = last
+        if _fingerprint(previous_snapshot, exact_usage=exact_usage) != _fingerprint(snapshot, exact_usage=exact_usage):
+            return None
+        if time.monotonic() - written_at >= self._write_min_interval_seconds:
             return None
         return observed_at
 
@@ -260,24 +267,29 @@ class LiveUsageIngestor:
             )
 
         async with get_background_session() as session:
-            account_id = await UsageRepository(session).settle_live_account_snapshot(
+            settlement = await UsageRepository(session).settle_live_account_snapshot(
                 account_id=item.account_id,
                 chatgpt_account_id=item.chatgpt_account_id,
                 windows=windows,
                 recorded_at=item.recorded_at,
-                coalesce_since=lambda resolved: self._coalesce_since(resolved, snapshot),
+                exact_coalesce_since=lambda resolved, usage_limit_enabled: self._coalesce_since(
+                    resolved, snapshot, exact_usage=usage_limit_enabled
+                ),
             )
-        if account_id is None:
+        if settlement is None:
             return
-        self._last_write[account_id] = (_fingerprint(snapshot), time.monotonic(), item.recorded_at)
+        self._last_write[settlement.account_id] = (snapshot, time.monotonic(), item.recorded_at)
+        if settlement.usage_limit_enabled:
+            # Hard policy admission must observe committed telemetry before
+            # the ordinary selection/header refresh throttle expires.
+            get_account_selection_cache().invalidate()
         await self._invalidate_caches_throttled()
 
     async def _invalidate_caches_throttled(self) -> None:
         # Invalidations are throttled, but every write must still be covered:
         # a write inside the throttle window schedules one trailing
-        # invalidation at window expiry, so cached selection inputs and
-        # downstream x-codex-* headers are stale for at most the throttle
-        # interval rather than the header cache TTL.
+        # invalidation at window expiry, so selection and header caches lag a
+        # committed observation by at most this fixed bound.
         now = time.monotonic()
         remaining = _CACHE_INVALIDATION_MIN_INTERVAL_SECONDS - (now - self._last_cache_invalidation)
         if remaining <= 0:

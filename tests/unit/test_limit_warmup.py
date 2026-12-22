@@ -9,7 +9,7 @@ from uuid import UUID
 
 import pytest
 
-from app.core.clients.proxy import UpstreamProxyRouteTrace
+from app.core.clients.proxy import UpstreamProxyRouteTrace, _build_upstream_headers
 from app.core.openai.models import ResponseUsage
 from app.core.upstream_proxy import ResolvedProxyEndpoint, ResolvedUpstreamRoute, UpstreamProxyRouteError
 from app.core.usage.types import UsageWindowRow
@@ -513,6 +513,18 @@ async def test_streaming_limit_warmup_sender_passes_resolved_route(monkeypatch: 
     assert calls["headers"] == {"x-request-id": result.request_id}
 
 
+def test_warmup_inbound_shape_gets_canonical_codex_fingerprint() -> None:
+    headers = _build_upstream_headers(
+        {"x-request-id": "11111111-1111-4111-8111-111111111111"},
+        "access",
+        None,
+    )
+
+    assert headers["User-Agent"].startswith("codex_cli_rs/")
+    assert headers["originator"] == "codex_cli_rs"
+    assert "x-codex-lb-limit-warmup" not in {key.lower() for key in headers}
+
+
 @pytest.mark.asyncio
 async def test_streaming_limit_warmup_sender_rejects_ineligible_account_before_auth(
     monkeypatch: pytest.MonkeyPatch,
@@ -745,9 +757,10 @@ async def test_streaming_limit_warmup_sender_fails_closed_when_route_unavailable
     ("configured", "choices", "expected"),
     [
         ("Say OK.", (), "Say OK."),
-        # Legacy literal prompts stay verbatim, including separators and line breaks.
+        # Legacy literal prompts stay verbatim, including separators, line breaks, and leading whitespace.
         ("Say OK.|Reply OK.", (), "Say OK.|Reply OK."),
         ("Say OK.\nReply OK.", (), "Say OK.\nReply OK."),
+        ("  choices:Say OK.|Reply OK.", (), "  choices:Say OK.|Reply OK."),
         ("choices:Say OK.", ("Say OK.",), "Say OK."),
         ("choices:  Say OK.  ", ("Say OK.",), "Say OK."),
         ("choices:Say OK.|Reply OK.| Respond OK. ", ("Say OK.", "Reply OK.", "Respond OK."), "Respond OK."),

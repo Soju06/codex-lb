@@ -15,7 +15,7 @@ Limit warm-up outbound requests MUST NOT attach a dedicated codex-lb identificat
 
 ### Requirement: Limit warm-up prompt choices rotate within the existing setting
 
-Existing `limit_warmup_prompt` SHALL accept a choice list prefixed with `choices:`, with choices separated by `|` or newlines. The service MUST trim entries and ignore blanks. With multiple choices, each attempt MUST select one at random; a single choice SHALL be used after trimming, and an empty list MUST fall back to `Say OK.`. Unprefixed values MUST be sent verbatim as one prompt. This MUST use existing validation with no new setting, API field, migration, or dashboard control.
+Existing `limit_warmup_prompt` SHALL accept a choice list beginning with `choices:`, separated by `|` or newlines. The service MUST trim entries and ignore blanks. With multiple choices, each attempt MUST select one at random; a single choice SHALL be used after trimming, and an empty list MUST fall back to `Say OK.`. Values not beginning with `choices:` MUST be sent verbatim as one prompt. No new setting, API field, migration, or dashboard control is required.
 
 #### Scenario: Prefixed prompt choices rotate per attempt
 
@@ -35,6 +35,12 @@ Existing `limit_warmup_prompt` SHALL accept a choice list prefixed with `choices
 - **GIVEN** `limit_warmup_prompt` was saved before choice lists existed and contains pipes or line breaks without the `choices:` prefix
 - **WHEN** a warm-up attempt is planned
 - **THEN** the configured value is sent verbatim as one prompt
+
+#### Scenario: Leading whitespace keeps a literal prompt verbatim
+
+- **GIVEN** `limit_warmup_prompt` is `  choices:Say OK.|Reply OK.`
+- **WHEN** a warm-up attempt is planned
+- **THEN** the value is sent verbatim as one prompt without choice parsing
 
 #### Scenario: Single or empty prefixed choice configuration remains compatible
 

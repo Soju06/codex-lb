@@ -1240,14 +1240,13 @@ def _elapsed_ms(started: float) -> int:
 
 
 def _select_warmup_prompt(configured: str) -> str:
-    trimmed = configured.strip()
-    if not trimmed.startswith(_WARMUP_PROMPT_CHOICES_PREFIX):
+    if not configured.startswith(_WARMUP_PROMPT_CHOICES_PREFIX):
         # Prompt values stored before choice lists existed remain a single verbatim prompt,
-        # even when they contain pipes or line breaks.
+        # even when they contain pipes, line breaks, or leading whitespace.
         return configured
     choices = [
         prompt.strip()
-        for line in trimmed[len(_WARMUP_PROMPT_CHOICES_PREFIX) :].splitlines()
+        for line in configured[len(_WARMUP_PROMPT_CHOICES_PREFIX) :].splitlines()
         for prompt in line.split("|")
     ]
     choices = [prompt for prompt in choices if prompt]

@@ -12,8 +12,10 @@ from starlette.testclient import WebSocketTestSession
 
 import app.modules.proxy.api as proxy_api_module
 import app.modules.proxy.service as proxy_module
+from app.core.usage.account_limits import AccountUsageLimitState
 from app.modules.proxy._service.websocket import mixin as websocket_mixin_module
 from app.modules.proxy.load_balancer import SECURITY_WORK_AUTHORIZED_ACCOUNTS_EXHAUSTED
+from app.modules.usage.authorization import OwnerAuthorization, OwnerAuthorizationKind
 from tests.integration.test_proxy_websocket_responses import (
     _FakeUpstreamMessage,
     _SequencedUpstreamWebSocket,
@@ -168,6 +170,11 @@ def test_websocket_security_retry_exhaustion_preserves_original_error(
     monkeypatch.setattr(proxy_module.ProxyService, "_try_open_websocket_connect_attempt", open_upstream)
     monkeypatch.setattr(proxy_module.ProxyService, "_handle_proxy_error", AsyncMock())
     monkeypatch.setattr(proxy_module.ProxyService, "_write_request_log", AsyncMock())
+
+    async def authorize_account_fresh(_self: object, _account_id: str) -> OwnerAuthorization:
+        return OwnerAuthorization(OwnerAuthorizationKind.ALLOWED, AccountUsageLimitState.DISABLED)
+
+    monkeypatch.setattr(proxy_module.LoadBalancer, "authorize_account_fresh", authorize_account_fresh)
     if replay_guard == "previous_response":
         monkeypatch.setattr(
             proxy_module.ProxyService, "_resolve_websocket_previous_response_owner", AsyncMock(return_value="ordinary")

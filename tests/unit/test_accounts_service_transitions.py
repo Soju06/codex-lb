@@ -2,13 +2,14 @@ from __future__ import annotations
 
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
 import app.modules.accounts.service as accounts_service_module
 from app.core.usage.models import UsagePayload
 from app.db.models import AccountStatus
+from app.modules.accounts.repository import AccountUsageLimitConfiguration
 from app.modules.accounts.service import AccountsService, AccountStateTransitionError
 from app.modules.rate_limit_reset_credits.store import RateLimitResetCreditsStore
 
@@ -82,6 +83,28 @@ async def test_reactivate_account_rejects_reauth_required_account() -> None:
         await service.reactivate_account(_ACCOUNT_ID)
 
     repo.update_status_if_current.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_set_usage_limit_invalidates_local_and_peer_selection_caches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo = AsyncMock()
+    configuration = AccountUsageLimitConfiguration(enabled=True, percent=10.0, percent_5h=70.0)
+    repo.update_usage_limit.return_value = configuration
+    cache = Mock()
+    bump = AsyncMock()
+    monkeypatch.setattr("app.modules.accounts.service.get_account_selection_cache", lambda: cache)
+    monkeypatch.setattr("app.modules.accounts.service.bump_cache_invalidation_local", bump)
+    service = AccountsService(repo=repo)
+
+    thresholds = {"percent": 10.0, "percent_5h": 70.0}
+    result = await service.set_usage_limit(_ACCOUNT_ID, enabled=True, thresholds=thresholds)
+
+    assert result == configuration
+    repo.update_usage_limit.assert_awaited_once_with(_ACCOUNT_ID, enabled=True, thresholds=thresholds)
+    cache.invalidate.assert_called_once_with(propagate=False)
+    bump.assert_awaited_once_with("account_selection")
 
 
 @pytest.mark.asyncio

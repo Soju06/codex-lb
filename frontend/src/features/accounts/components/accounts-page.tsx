@@ -78,6 +78,7 @@ export function AccountsPage() {
     updateMutation,
     deleteMutation,
     routingPolicyMutation,
+    usageLimitMutation,
     exportAuthMutation,
     invalidateAccounts,
     redeemAllResetCreditsMutation,
@@ -163,6 +164,7 @@ export function AccountsPage() {
     limitWarmupMutation.isPending ||
     deleteMutation.isPending ||
     routingPolicyMutation.isPending ||
+    usageLimitMutation.isPending ||
     exportAuthMutation.isPending ||
     updateMutation.isPending ||
     accountBindingMutation.isPending ||
@@ -178,8 +180,10 @@ export function AccountsPage() {
     getErrorMessageOrNull(limitWarmupMutation.error) ||
     getErrorMessageOrNull(deleteMutation.error) ||
     getErrorMessageOrNull(routingPolicyMutation.error) ||
+    getErrorMessageOrNull(usageLimitMutation.error) ||
     getErrorMessageOrNull(exportAuthMutation.error) ||
     getErrorMessageOrNull(updateMutation.error) ||
+    getErrorMessageOrNull(accountsQuery.error) ||
     getErrorMessageOrNull(settingsQuery.error) ||
     getErrorMessageOrNull(upstreamProxyQuery.error) ||
     getErrorMessageOrNull(accountBindingMutation.error) ||
@@ -286,6 +290,9 @@ export function AccountsPage() {
                 accountId,
                 routingPolicy,
               })
+            }
+            onUsageLimitChange={(accountId, update) =>
+              usageLimitMutation.mutate({ accountId, update })
             }
             onSecurityWorkAuthorizedChange={(accountId, enabled) =>
               void updateMutation.mutateAsync({

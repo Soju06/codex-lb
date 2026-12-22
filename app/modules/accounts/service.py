@@ -4,7 +4,7 @@ import asyncio
 import json
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, timedelta
 from functools import partial
@@ -25,7 +25,12 @@ from app.core.auth import (
 )
 from app.core.auth.api_key_cache import get_api_key_cache
 from app.core.auth.refresh import RefreshError
-from app.core.cache.invalidation import NAMESPACE_API_KEY, get_cache_invalidation_poller
+from app.core.cache.invalidation import (
+    NAMESPACE_ACCOUNT_SELECTION,
+    NAMESPACE_API_KEY,
+    bump_cache_invalidation_local,
+    get_cache_invalidation_poller,
+)
 from app.core.clients.usage import (
     ConsumeRateLimitResetCreditResponse,
     UsageFetchError,
@@ -64,6 +69,7 @@ from app.modules.accounts.probe_sender import send_completion_probe
 from app.modules.accounts.repository import (
     BUNDLE_IMPORT_VALIDATION_PAUSE_REASON,
     AccountsRepository,
+    AccountUsageLimitConfiguration,
     BundlePersistenceResult,
 )
 from app.modules.accounts.schemas import (
@@ -105,6 +111,7 @@ from app.modules.usage.additional_quota_keys import (
     get_additional_quota_routing_policy,
 )
 from app.modules.usage.background_repository import BackgroundAdditionalUsageRepository, BackgroundUsageRepository
+from app.modules.usage.mappers import usage_history_to_window_row
 from app.modules.usage.repository import AdditionalUsageRepository, UsageRepository
 from app.modules.usage.updater import (
     AdditionalUsageRepositoryPort,
@@ -1089,6 +1096,19 @@ class AccountsService:
             get_account_selection_cache().invalidate()
         return result
 
+    async def set_usage_limit(
+        self,
+        account_id: str,
+        *,
+        enabled: bool,
+        thresholds: Mapping[str, float | None],
+    ) -> AccountUsageLimitConfiguration | None:
+        result = await self._repo.update_usage_limit(account_id, enabled=enabled, thresholds=thresholds)
+        if result is not None:
+            get_account_selection_cache().invalidate(propagate=False)
+            await bump_cache_invalidation_local(NAMESPACE_ACCOUNT_SELECTION)
+        return result
+
     async def delete_account(self, account_id: str, *, delete_history: bool = False) -> bool:
         # Fast path: stamp the pending-deletion marker (terminal status, hidden
         # from listings, sticky/bridge cleanup) and return in milliseconds; the
@@ -1210,8 +1230,8 @@ class AccountsService:
         primary_entry = await self._usage_repo.latest_entry_for_account(account_id, window="primary")
         secondary_entry = await self._usage_repo.latest_entry_for_account(account_id, window="secondary")
         return (
-            primary_entry.used_percent if primary_entry is not None else None,
-            secondary_entry.used_percent if secondary_entry is not None else None,
+            usage_history_to_window_row(primary_entry).used_percent if primary_entry is not None else None,
+            usage_history_to_window_row(secondary_entry).used_percent if secondary_entry is not None else None,
         )
 
     async def _send_probe_request(

@@ -1,7 +1,7 @@
 ## 1. Implement
 
 - [x] 1.1 Remove warm-up-only outbound headers, custom User-Agent, and request-ID prefix from the limit warm-up sender.
-- [x] 1.2 Parse and randomly select prompt choices from the existing `limit_warmup_prompt` setting while preserving single-prompt behavior and fallback.
+- [x] 1.2 Parse and randomly select prompt choices from the existing `limit_warmup_prompt` setting behind an explicit `choices:` prefix while preserving legacy literal prompts, single-choice behavior, and fallback.
 - [x] 1.3 Document prompt choices and upstream header behavior in `docs/routing.md`.
 
 ## 2. Verify

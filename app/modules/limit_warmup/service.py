@@ -38,6 +38,7 @@ LIMIT_WARMUP_SOURCE = "limit_warmup"
 LIMIT_WARMUP_REQUEST_KIND = "warmup"
 _DEFAULT_WARMUP_INSTRUCTIONS = "Reply with OK only."
 _DEFAULT_WARMUP_PROMPT = "Say OK."
+_WARMUP_PROMPT_CHOICES_PREFIX = "choices:"
 _TERMINAL_ERROR_EVENTS = {"response.failed", "response.incomplete", "error"}
 _QUOTA_ERROR_CODES = {"insufficient_quota", "quota_exceeded", "rate_limit_exceeded", "usage_limit_reached"}
 _MAX_CONCURRENT_WARMUP_SENDS = 4
@@ -1239,7 +1240,16 @@ def _elapsed_ms(started: float) -> int:
 
 
 def _select_warmup_prompt(configured: str) -> str:
-    choices = [prompt.strip() for line in configured.splitlines() for prompt in line.split("|")]
+    trimmed = configured.strip()
+    if not trimmed.startswith(_WARMUP_PROMPT_CHOICES_PREFIX):
+        # Prompt values stored before choice lists existed remain a single verbatim prompt,
+        # even when they contain pipes or line breaks.
+        return configured
+    choices = [
+        prompt.strip()
+        for line in trimmed[len(_WARMUP_PROMPT_CHOICES_PREFIX) :].splitlines()
+        for prompt in line.split("|")
+    ]
     choices = [prompt for prompt in choices if prompt]
     if not choices:
         return _DEFAULT_WARMUP_PROMPT

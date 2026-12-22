@@ -24,9 +24,9 @@ Warm-up provenance is already persisted locally through the request-log `source`
 
 Remove the `x-codex-lb-limit-warmup` header and `user-agent` override from the warm-up sender's header block. The existing `_build_upstream_headers` path supplies the canonical Codex client fingerprint for a non-native request. The sender keeps a plain generated `x-request-id` without a warm-up-specific prefix. No new header filter entry is needed because the marker is never constructed.
 
-### Encode prompt choices in the existing setting
+### Encode prompt choices in the existing setting behind an explicit prefix
 
-Parse `limit_warmup_prompt` into trimmed non-empty choices split on `|` or line breaks. When multiple choices exist, select one uniformly at random for each attempt. A single choice is sent unchanged, and an empty/separator-only value falls back to `Say OK.`. This preserves the existing API schema and 512-character bound, requires no migration, and works with the existing single-line dashboard input.
+Require the `choices:` prefix before interpreting `limit_warmup_prompt` as a choice list. Parse the prefixed value into trimmed non-empty choices split on `|` or line breaks; select one at random per attempt when multiple exist, use a single choice unchanged, and fall back to `Say OK.` for an empty prefixed list. Unprefixed values are sent verbatim as one prompt, so configurations saved before this feature—including values containing pipes or line breaks—keep their exact meaning. This preserves the existing API schema and 512-character bound, requires no migration, and works with the existing single-line dashboard input.
 
 ### Keep local provenance in request logs
 

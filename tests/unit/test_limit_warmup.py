@@ -744,11 +744,15 @@ async def test_streaming_limit_warmup_sender_fails_closed_when_route_unavailable
 @pytest.mark.parametrize(
     ("configured", "choices", "expected"),
     [
-        ("Say OK.", ("Say OK.",), "Say OK."),
-        ("Say OK.|Reply OK.| Respond OK. ", ("Say OK.", "Reply OK.", "Respond OK."), "Respond OK."),
-        ("Say OK.\nReply OK.\n\n", ("Say OK.", "Reply OK."), "Reply OK."),
-        (" | \n ", ("Say OK.",), "Say OK."),
-        ("", ("Say OK.",), "Say OK."),
+        ("Say OK.", (), "Say OK."),
+        # Legacy literal prompts stay verbatim, including separators and line breaks.
+        ("Say OK.|Reply OK.", (), "Say OK.|Reply OK."),
+        ("Say OK.\nReply OK.", (), "Say OK.\nReply OK."),
+        ("choices:Say OK.", ("Say OK.",), "Say OK."),
+        ("choices:Say OK.|Reply OK.| Respond OK. ", ("Say OK.", "Reply OK.", "Respond OK."), "Respond OK."),
+        ("choices:Say OK.\nReply OK.\n\n", ("Say OK.", "Reply OK."), "Reply OK."),
+        ("choices: | \n ", ("Say OK.",), "Say OK."),
+        ("choices:", ("Say OK.",), "Say OK."),
     ],
 )
 def test_select_warmup_prompt_parses_and_chooses(
@@ -767,6 +771,8 @@ def test_select_warmup_prompt_parses_and_chooses(
 
     assert limit_warmup_service._select_warmup_prompt(configured) == expected
     assert drawn == ([list(choices)] if len(choices) > 1 else [])
+    if not choices:
+        assert limit_warmup_service._select_warmup_prompt(configured) == configured
 
 
 @pytest.mark.asyncio
@@ -780,7 +786,7 @@ async def test_reset_confirmed_warmup_uses_configured_prompt_choice(monkeypatch:
     await _run_after_usage_refresh(
         service,
         accounts=[account],
-        settings=_settings(limit_warmup_prompt="Say OK.|Reply OK."),
+        settings=_settings(limit_warmup_prompt="choices:Say OK.|Reply OK."),
         before_primary={account.id: _usage(account.id, used_percent=100, reset_at=1000)},
         before_secondary={},
         after_primary={account.id: _usage(account.id, used_percent=0, reset_at=2000)},

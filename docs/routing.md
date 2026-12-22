@@ -76,6 +76,8 @@ Each signal needs at least eight samples on at least three accounts (per model, 
 
 Limit warm-up sends **one small real request** (using the configured warm-up model and prompt) to an opted-in account when one of its quota windows is confirmed to have newly reset, verifying that the account responds. It consumes a small amount of quota. The optional staggered idle mode additionally pre-starts the 5h window of idle opted-in accounts before traffic arrives; the configured cooldown applies to these staggered idle probes, while ordinary reset-confirmed probes fire once per confirmed reset. Accounts opt in individually (`Enable warm-up` in account actions); the last attempt's result, model, and time are shown on the account list entry.
 
+The prompt field also accepts multiple prompt choices separated by `|` or newlines (for example `Say OK.|Reply OK.|Respond OK.`). When more than one choice is configured, each warm-up attempt picks one at random; surrounding whitespace and empty choices are ignored, and a single prompt is sent unchanged. Warm-up requests carry no codex-lb-specific upstream headers and use the same canonical Codex client fingerprint as other upstream requests; local request logs still classify them as `source = limit_warmup` and `request_kind = warmup`.
+
 ## Reserve quota on individual accounts
 
 On the **Accounts** page, **Keep quota for yourself** sets how much of each

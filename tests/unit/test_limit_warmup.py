@@ -5,6 +5,7 @@ from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any, cast
 from unittest.mock import AsyncMock
+from uuid import UUID
 
 import pytest
 
@@ -299,7 +300,7 @@ async def test_fake_request_logs_repo_accepts_request_log_metadata_fields() -> N
         latency_ms=3,
         status="success",
         error_code=None,
-        useragent="codex-lb-limit-warmup",
+        useragent="codex_cli_rs/0.179.0",
         useragent_group="internal",
         client_ip="203.0.113.9",
     )
@@ -329,7 +330,7 @@ async def test_fake_request_logs_repo_accepts_request_log_metadata_fields() -> N
             "session_id": None,
             "plan_type": None,
             "source": None,
-            "useragent": "codex-lb-limit-warmup",
+            "useragent": "codex_cli_rs/0.179.0",
             "useragent_group": "internal",
             "client_ip": "203.0.113.9",
             "failure_phase": None,
@@ -351,11 +352,13 @@ async def test_fake_request_logs_repo_accepts_request_log_metadata_fields() -> N
 class FakeSender:
     def __init__(self, *, success: bool = True, error_code: str | None = None) -> None:
         self.calls: list[tuple[str, str]] = []
+        self.prompts: list[str] = []
         self.success = success
         self.error_code = error_code
 
     async def send(self, account: Account, *, model: str, prompt: str) -> LimitWarmupSendResult:
         self.calls.append((account.id, model))
+        self.prompts.append(prompt)
         return LimitWarmupSendResult(
             request_id=f"warmup-{len(self.calls)}",
             success=self.success,
@@ -488,7 +491,8 @@ async def test_streaming_limit_warmup_sender_passes_resolved_route(monkeypatch: 
         calls["resolve_kwargs"] = kwargs
         return route
 
-    async def stream(*args: object, **kwargs: object):
+    async def stream(_payload: object, headers: dict[str, str], *_args: object, **kwargs: object):
+        calls["headers"] = headers
         calls["stream_kwargs"] = kwargs
         yield 'data: {"type":"response.completed","response":{"id":"resp_1"}}\n\n'
 
@@ -505,6 +509,8 @@ async def test_streaming_limit_warmup_sender_passes_resolved_route(monkeypatch: 
     assert calls["resolve_kwargs"]["operation"] == "limit_warmup"
     assert calls["stream_kwargs"]["route"] is route
     assert calls["stream_kwargs"]["route_trace"].endpoint_id is None
+    assert UUID(result.request_id).version == 4
+    assert calls["headers"] == {"x-request-id": result.request_id}
 
 
 @pytest.mark.asyncio
@@ -733,6 +739,55 @@ async def test_streaming_limit_warmup_sender_fails_closed_when_route_unavailable
     assert result.error_code == "upstream_proxy_unavailable"
     assert "default_pool_unconfigured" in (result.error_message or "")
     assert result.upstream_proxy_fail_closed_reason == "default_pool_unconfigured"
+
+
+@pytest.mark.parametrize(
+    ("configured", "choices", "expected"),
+    [
+        ("Say OK.", ("Say OK.",), "Say OK."),
+        ("Say OK.|Reply OK.| Respond OK. ", ("Say OK.", "Reply OK.", "Respond OK."), "Respond OK."),
+        ("Say OK.\nReply OK.\n\n", ("Say OK.", "Reply OK."), "Reply OK."),
+        (" | \n ", ("Say OK.",), "Say OK."),
+        ("", ("Say OK.",), "Say OK."),
+    ],
+)
+def test_select_warmup_prompt_parses_and_chooses(
+    configured: str,
+    choices: tuple[str, ...],
+    expected: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    drawn: list[list[str]] = []
+
+    def choose(options: list[str]) -> str:
+        drawn.append(options)
+        return options[-1]
+
+    monkeypatch.setattr(limit_warmup_service.random, "choice", choose)
+
+    assert limit_warmup_service._select_warmup_prompt(configured) == expected
+    assert drawn == ([list(choices)] if len(choices) > 1 else [])
+
+
+@pytest.mark.asyncio
+async def test_reset_confirmed_warmup_uses_configured_prompt_choice(monkeypatch: pytest.MonkeyPatch) -> None:
+    repo = FakeWarmupRepo()
+    sender = FakeSender()
+    service = LimitWarmupService(repo, FakeRequestLogsRepo(), sender=sender)
+    account = _account()
+    monkeypatch.setattr(limit_warmup_service.random, "choice", lambda options: options[-1])
+
+    await _run_after_usage_refresh(
+        service,
+        accounts=[account],
+        settings=_settings(limit_warmup_prompt="Say OK.|Reply OK."),
+        before_primary={account.id: _usage(account.id, used_percent=100, reset_at=1000)},
+        before_secondary={},
+        after_primary={account.id: _usage(account.id, used_percent=0, reset_at=2000)},
+        after_secondary={},
+    )
+
+    assert sender.prompts == ["Reply OK."]
 
 
 @pytest.mark.asyncio

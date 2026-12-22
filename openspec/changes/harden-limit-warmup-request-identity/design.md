@@ -1,0 +1,33 @@
+## Context
+
+The limit warm-up sender calls `stream_responses` with an explicit header block. That block sets `x-codex-lb-limit-warmup: 1` and a custom User-Agent. The downstream upstream header builder normalizes non-native requests to the canonical `codex_cli_rs` fingerprint, replacing the User-Agent, but it does not drop `x-codex-lb-limit-warmup` because the header is not an internal proxy header. The sender also prefixes its generated `x-request-id` with `limit-warmup-` and passes the configured prompt verbatim.
+
+Warm-up provenance is already persisted locally through the request-log `source` and `request_kind` fields, so the outbound marker is redundant.
+
+## Goals / Non-Goals
+
+**Goals:**
+
+- Remove warm-up-specific identifying markers from outbound upstream requests.
+- Allow operators to vary warm-up prompts without adding a new setting, schema column, or dashboard control.
+- Preserve existing single-prompt configurations and local request-log classification.
+
+**Non-Goals:**
+
+- Changing warm-up eligibility, scheduling, deduplication, or accounting behavior.
+- Reworking the global outbound transport or fingerprint policy from issue #1208.
+- Adding virtualization, model selection, or prompt-scheduling features.
+
+## Decisions
+
+### Rely on existing header normalization
+
+Remove the `x-codex-lb-limit-warmup` header and `user-agent` override from the warm-up sender's header block. The existing `_build_upstream_headers` path supplies the canonical Codex client fingerprint for a non-native request. The sender keeps a plain generated `x-request-id` without a warm-up-specific prefix. No new header filter entry is needed because the marker is never constructed.
+
+### Encode prompt choices in the existing setting
+
+Parse `limit_warmup_prompt` into trimmed non-empty choices split on `|` or line breaks. When multiple choices exist, select one uniformly at random for each attempt. A single choice is sent unchanged, and an empty/separator-only value falls back to `Say OK.`. This preserves the existing API schema and 512-character bound, requires no migration, and works with the existing single-line dashboard input.
+
+### Keep local provenance in request logs
+
+The request-log writer continues to record `source = limit_warmup` and `request_kind = warmup`; only the outbound fingerprint changes.

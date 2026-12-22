@@ -115,7 +115,7 @@ _PROCESS_ENV_CONVENTIONS: tuple[tuple[str, str], ...] = (
         "Uvicorn launch defaults read once by the `codex-lb` CLI (`app/cli.py`); host runs only.",
     ),
     (
-        "`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `WS_PROXY`, `NO_PROXY` (and lowercase)",
+        "`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `WS_PROXY`, `WSS_PROXY`, `NO_PROXY` (and lowercase)",
         "Outbound proxy conventions honored by httpx/aiohttp/websockets for upstream egress.",
     ),
     (

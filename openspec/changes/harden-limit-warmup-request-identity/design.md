@@ -26,7 +26,7 @@ Remove the `x-codex-lb-limit-warmup` header and `user-agent` override from the w
 
 ### Encode prompt choices in the existing setting behind an explicit prefix
 
-Require the `choices:` prefix before interpreting `limit_warmup_prompt` as a choice list. Parse the prefixed value into trimmed non-empty choices split on `|` or line breaks; select one at random per attempt when multiple exist, use a single choice unchanged, and fall back to `Say OK.` for an empty prefixed list. Unprefixed values are sent verbatim as one prompt, so configurations saved before this feature—including values containing pipes or line breaks—keep their exact meaning. This preserves the existing API schema and 512-character bound, requires no migration, and works with the existing single-line dashboard input.
+Require the `choices:` prefix before interpreting `limit_warmup_prompt` as a choice list. Parse the prefixed value into trimmed non-empty choices split on `|` or line breaks; select one at random per attempt when multiple exist, use a single choice after trimming, and fall back to `Say OK.` for an empty prefixed list. Unprefixed values are sent verbatim as one prompt, so configurations saved before this feature—including values containing pipes or line breaks—keep their exact meaning. This preserves the existing API schema and 512-character bound, requires no migration, and works with the existing single-line dashboard input.
 
 ### Keep local provenance in request logs
 

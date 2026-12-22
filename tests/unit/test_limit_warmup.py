@@ -749,6 +749,7 @@ async def test_streaming_limit_warmup_sender_fails_closed_when_route_unavailable
         ("Say OK.|Reply OK.", (), "Say OK.|Reply OK."),
         ("Say OK.\nReply OK.", (), "Say OK.\nReply OK."),
         ("choices:Say OK.", ("Say OK.",), "Say OK."),
+        ("choices:  Say OK.  ", ("Say OK.",), "Say OK."),
         ("choices:Say OK.|Reply OK.| Respond OK. ", ("Say OK.", "Reply OK.", "Respond OK."), "Respond OK."),
         ("choices:Say OK.\nReply OK.\n\n", ("Say OK.", "Reply OK."), "Reply OK."),
         ("choices: | \n ", ("Say OK.",), "Say OK."),

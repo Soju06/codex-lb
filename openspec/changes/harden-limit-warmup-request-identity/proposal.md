@@ -5,7 +5,7 @@ Limit warm-up currently marks its synthetic upstream requests with a dedicated `
 ## What Changes
 
 - Stop attaching the warm-up-specific upstream header, User-Agent override, and request-ID prefix while preserving local warm-up provenance in request logs.
-- Reuse the existing `limit_warmup_prompt` setting as a list of prompt choices when prefixed with `choices:` and separated by `|` or newlines. Trim entries, ignore blanks, choose randomly per attempt when multiple choices exist, keep a single choice unchanged, and fall back to `Say OK.` when no non-empty choice remains. Unprefixed values remain verbatim single prompts for backward compatibility.
+- Reuse the existing `limit_warmup_prompt` setting as a list of prompt choices when prefixed with `choices:` and separated by `|` or newlines. Trim entries, ignore blanks, choose randomly per attempt when multiple choices exist, keep a single choice after trimming, and fall back to `Say OK.` when no non-empty choice remains. Unprefixed values remain verbatim single prompts for backward compatibility.
 - Add regression coverage for generated request headers, request-ID shape, prompt parsing/selection, and warm-up request-log classification.
 - Document prompt choices in `docs/routing.md` and update the `usage-refresh-policy` capability spec.
 

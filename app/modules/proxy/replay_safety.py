@@ -228,6 +228,7 @@ def project_responses_input_for_account_neutral_fresh_replay(
     *,
     stored_count: int,
     preserve_developer_message_ids: bool = False,
+    strip_encrypted_client_tool_calls: bool = False,
     hoisted_instruction_positions: Sequence[int] = (),
 ) -> AccountNeutralReplayProjection | None:
     """Remove known response-owned bookkeeping after durable prefix proof.
@@ -235,6 +236,8 @@ def project_responses_input_for_account_neutral_fresh_replay(
     ``preserve_developer_message_ids`` is classification-only evidence for
     inline Responses-Lite messages. A projection created with that option must
     not be serialized as an account-neutral replay payload.
+    ``strip_encrypted_client_tool_calls`` is for the verified HTTP bridge resend.
+    Its caller still has to validate the projected history and output pairs.
     """
 
     if stored_count <= 0 or stored_count > len(input_items):
@@ -252,6 +255,7 @@ def project_responses_input_for_account_neutral_fresh_replay(
         projected_item = _project_account_neutral_replay_item(
             item,
             preserve_developer_message_ids=preserve_developer_message_ids,
+            strip_encrypted_client_tool_calls=strip_encrypted_client_tool_calls,
         )
         if index >= stored_count and isinstance(item, dict):
             if projected_item is None and item.get("type") != "reasoning":
@@ -324,6 +328,7 @@ def _project_account_neutral_replay_item(
     item: JsonValue,
     *,
     preserve_developer_message_ids: bool,
+    strip_encrypted_client_tool_calls: bool = False,
 ) -> JsonValue | None:
     if not isinstance(item, dict):
         return item
@@ -346,10 +351,22 @@ def _project_account_neutral_replay_item(
     ):
         return None
 
-    if "id" not in item:
+    omit_encrypted_call_copy = (
+        strip_encrypted_client_tool_calls
+        and item_type in ("function_call", "custom_tool_call")
+        and item.get("status") == "completed"
+        and _is_nonblank_string(item.get("encrypted_content"))
+        and _is_nonblank_string(item.get("call_id"))
+        and _is_nonblank_string(item.get("arguments" if item_type == "function_call" else "input"))
+        and _caller_is_self_contained(item)
+        and _tool_call_is_self_contained(item_type, item)
+    )
+    if "id" not in item and not omit_encrypted_call_copy:
         return item
     projected_item = dict(item)
-    projected_item.pop("id")
+    projected_item.pop("id", None)
+    if omit_encrypted_call_copy:
+        projected_item.pop("encrypted_content")
     return projected_item
 
 

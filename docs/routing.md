@@ -50,7 +50,7 @@ These are two different mechanisms:
 - **Soft sticky routing** (the `Sticky threads` toggle and session/thread locality) is a *preference*: keep requests for the same session on the same account when possible, mostly to preserve warm upstream prompt caches. When the preferred account is unavailable or over the sticky thresholds, traffic can move.
 - **Hard Codex continuation affinity** binds a request to the account that owns its continuation state — an explicit Codex turn state, a stored `previous_response_id`/conversation, or uploaded file ids. This binding is **not controlled by `Sticky threads`**: turning the toggle off does not make owner-bound requests portable. codex-lb releases the binding only when it can prove the request is a safe, account-neutral replay (or the continuation is migrated).
 
-If a thread's owner account becomes unavailable, requests that still require that owner can fail with `No available accounts` even though the rest of the pool is healthy. Starting a fresh thread (no continuation state) routes normally.
+If a thread's owner account becomes unavailable, the HTTP bridge can continue on another allowed account using a verified, portable full resend. It preserves plaintext client tool calls and their results even when the previous account supplied encrypted copies of the calls. If the history still depends on the owner, wait for the owner to become available or start a new thread by forking the conversation. See the [Responses API recovery contract](https://github.com/Soju06/codex-lb/blob/main/openspec/specs/responses-api-compat/spec.md#requirement-verified-full-resend-can-recover-from-selection-time-owner-loss).
 
 ### Primary vs secondary quota, used vs remaining
 
@@ -75,6 +75,43 @@ Each signal needs at least eight samples on at least three accounts (per model, 
 ### Limit warm-up
 
 Limit warm-up sends **one small real request** (using the configured warm-up model and prompt) to an opted-in account when one of its quota windows is confirmed to have newly reset, verifying that the account responds. It consumes a small amount of quota. The optional staggered idle mode additionally pre-starts the 5h window of idle opted-in accounts before traffic arrives; the configured cooldown applies to these staggered idle probes, while ordinary reset-confirmed probes fire once per confirmed reset. Accounts opt in individually (`Enable warm-up` in account actions); the last attempt's result, model, and time are shown on the account list entry.
+
+## Reserve quota on individual accounts
+
+On the **Accounts** page, **Keep quota for yourself** sets how much of each
+quota window to keep for direct use. There is one row per window the account
+reports (for example **5-hour** and **Weekly**). Each row shows the remaining
+quota and how much of it Codex LB could use with the value you are typing, so a
+reserve that would block the account right away shows as reached before you
+save. A reserve of `90%` stores a maximum-used limit of `10%`, and a blank row
+keeps nothing back. Monthly-only accounts get a single **Monthly** row, accounts
+whose windows are not known yet get a single **All windows** row, and monthly
+windows never use the weekly reserve. The switch turns a saved reserve off
+without forgetting it; clear every row and save to remove it.
+
+Quota bars keep provider remaining visible and hatch the reserved part. At 54%
+used with an 80% cap, the provider has 46% remaining: 20% is reserved and 26% is
+usable by Codex LB.
+
+An enabled reserve is a hard routing gate for every strategy, including sticky
+and single-account routing, new turns on existing HTTP and WebSocket
+connections, and public, limit-reset, and quota-planner warmups. Codex LB stops
+using the account once a current standard window reports usage at or above the
+limit, or when current usage data is missing or stale, until a fresh
+observation arrives. A continuation pinned to a blocked account is rejected
+rather than moved to another account. The account's upstream status does not
+change, and work already sent upstream is not cancelled. Because usage is
+reported after requests finish, in-flight work can move usage past the limit
+before the gate sees it.
+
+An enabled `100%` limit is **not** the same as turning the reserve off: it still
+requires current usage data.
+
+`account_usage_limit_reached` (HTTP 429, type `rate_limit_error`, no reset
+deadline) means the local policy blocks the account.
+`account_usage_limit_authorization_failed` (HTTP 503) means Codex LB could not
+read the policy; retry once the database recovers. Neither is an upstream
+response.
 
 ## Direct model-source compaction
 

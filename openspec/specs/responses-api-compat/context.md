@@ -322,6 +322,15 @@ use normal failover. A verified nonneutral replacement, including a
 Responses-Lite full resend, may replay only on the same owner and preserves the
 fence.
 
+For verified HTTP bridge full resends, completed direct function and custom tool
+calls can carry both their plaintext invocation and an encrypted copy of the
+call. The cross-account projection discards the encrypted copy and keeps the
+plaintext call and paired output. A call without plaintext or its matching
+result, an opaque agent message, or an unsupported historical control can still
+keep the resend on its original owner. The `502` for a verified resend rejected
+as account-scoped offers waiting for owner availability or starting a separate
+thread from a conversation fork. See [the replay requirements](spec.md).
+
 HTTP bridge tracing archive IDs do not pin neutral requests. A real durable
 `operation_id` does pin the request until an explicit operation-rebind path
 replaces that identity. Existing file pins and API-key settlement-before-health

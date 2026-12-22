@@ -12,6 +12,7 @@ import aiohttp
 
 from app.core.auth.refresh import RefreshError, is_transient_refresh_contention, refresh_contention_kind
 from app.core.balancer import (
+    ACCOUNT_USAGE_LIMIT_REACHED_ERROR_CODE,
     effective_forced_refresh_permanent_code,
     failover_decision,
     permanent_failure_code_blocks_routing,
@@ -2180,12 +2181,14 @@ class _StreamingRetryMixin:
                         and last_retryable_stream_error.status_code == 500
                     ) or (last_transient_exc is not None and last_transient_exc.status_code == 500)
                     if (
-                        selection.error_code == USAGE_LIMIT_REACHED
+                        selection.error_code in {USAGE_LIMIT_REACHED, ACCOUNT_USAGE_LIMIT_REACHED_ERROR_CODE}
                         and _retained_model_rejection() is None
                         and not has_retained_http_500
                     ):
                         await _drain_pending_post_refresh_penalty_on_terminal(settlement)
                         no_accounts_msg = selection.error_message or "Usage limit reached"
+                        error_code = selection.error_code
+                        assert error_code is not None
                         status_code, error_payload = selection_failure_response(selection)
                         await proxy._write_request_log(
                             affinity_observation=affinity_observation,
@@ -2195,7 +2198,7 @@ class _StreamingRetryMixin:
                             model=payload.model,
                             latency_ms=int((clock.monotonic() - start) * 1000),
                             status="error",
-                            error_code=USAGE_LIMIT_REACHED,
+                            error_code=error_code,
                             error_message=no_accounts_msg,
                             reasoning_effort=client_reasoning_effort_for_log(payload),
                             transport=request_transport,
@@ -2206,15 +2209,15 @@ class _StreamingRetryMixin:
                             useragent_group=useragent_group,
                             client_ip=client_ip,
                         )
-                        if propagate_http_errors:
+                        if propagate_http_errors and (error_code == USAGE_LIMIT_REACHED or enforce_openai_sdk_contract):
                             raise (UnattemptedSelectorError if selector_proof_unattempted else ProxyResponseError)(
                                 status_code, error_payload
                             )
                         event = format_sse_event(
                             response_failed_event(
-                                USAGE_LIMIT_REACHED,
+                                error_code,
                                 no_accounts_msg,
-                                error_type=USAGE_LIMIT_REACHED,
+                                error_type=error_payload["error"]["type"],
                                 response_id=request_id,
                                 resets_at=selection.resets_at,
                             )

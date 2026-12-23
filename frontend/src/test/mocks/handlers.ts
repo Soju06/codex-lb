@@ -1517,6 +1517,167 @@ export const handlers = [
     });
   }),
 
+  http.get("/api/settings/upstream-proxy/nordvpn/detection", () =>
+    HttpResponse.json({
+      credentialsSource: "saved",
+      proxyScheme: "https",
+      proxyPort: 89,
+    }),
+  ),
+
+  http.get("/api/settings/upstream-proxy/nordvpn/catalog", () =>
+    HttpResponse.json({
+      countries: [
+        {
+          code: "NL",
+          name: "Netherlands",
+          serverCount: 1,
+          servers: [
+            {
+              id: "201",
+              name: "NL 201",
+              server: "nl201",
+              hostname: "nl201.nordvpn.com",
+              proxyHost: "nl201.proxy.nordvpn.com",
+              countryCode: "NL",
+              country: "Netherlands",
+              city: "Amsterdam",
+              load: 7,
+            },
+          ],
+        },
+        {
+          code: "US",
+          name: "United States",
+          serverCount: 2,
+          servers: [
+            {
+              id: "102",
+              name: "US 102",
+              server: "us102",
+              hostname: "us102.nordvpn.com",
+              proxyHost: "us102.proxy.nordvpn.com",
+              countryCode: "US",
+              country: "United States",
+              city: "New York",
+              load: 12,
+            },
+            {
+              id: "101",
+              name: "US 101",
+              server: "us101",
+              hostname: "us101.nordvpn.com",
+              proxyHost: "us101.proxy.nordvpn.com",
+              countryCode: "US",
+              country: "United States",
+              city: "New York",
+              load: 30,
+            },
+          ],
+        },
+      ],
+      totalServers: 3,
+    }),
+  ),
+
+  http.post("/api/settings/upstream-proxy/nordvpn/test", async ({ request }) => {
+    const payload = await parseJsonBody(
+      request,
+      z.looseObject({
+        username: z.string().nullable().optional(),
+        password: z.string().nullable().optional(),
+        proxyHost: z.string().nullable().optional(),
+      }),
+    );
+    if (!payload) {
+      return HttpResponse.json(
+        { error: { code: "nordvpn_credentials_required", message: "Credentials required" } },
+        { status: 400 },
+      );
+    }
+    const host = payload.proxyHost ?? "nl201.proxy.nordvpn.com";
+    return HttpResponse.json({
+      server: host.replace(/\.proxy\.nordvpn\.com$/, ""),
+      ip: "203.0.113.10",
+      elapsedMs: 24,
+    });
+  }),
+
+  http.post("/api/settings/upstream-proxy/nordvpn/import", async ({ request }) => {
+    const payload = await parseJsonBody(
+      request,
+      z.looseObject({
+        username: z.string().nullable().optional(),
+        password: z.string().nullable().optional(),
+        servers: z
+          .array(
+            z.looseObject({
+              proxyHost: z.string(),
+              countryCode: z.string().nullable().optional(),
+              city: z.string().nullable().optional(),
+            }),
+          )
+          .min(1),
+        poolName: z.string().nullable().optional(),
+      }),
+    );
+    if (!payload) {
+      return HttpResponse.json(
+        { error: { code: "nordvpn_credentials_required", message: "Credentials required" } },
+        { status: 400 },
+      );
+    }
+    const existingHosts = new Set(
+      state.upstreamProxyAdmin.endpoints.map((endpoint) => endpoint.host.toLowerCase()),
+    );
+    const imported: UpstreamProxyAdmin["endpoints"] = [];
+    let skippedCount = 0;
+    for (const server of payload.servers) {
+      const host = server.proxyHost.toLowerCase();
+      if (existingHosts.has(host)) {
+        skippedCount += 1;
+        continue;
+      }
+      existingHosts.add(host);
+      const endpoint = {
+        id: `ep_nordvpn_${state.upstreamProxyAdmin.endpoints.length + imported.length + 1}`,
+        name: `NordVPN ${host.replace(/\.proxy\.nordvpn\.com$/, "")}`,
+        scheme: "https" as const,
+        host,
+        port: 89,
+        username: payload.username ?? "saved-user",
+        isActive: true,
+        plaintextCredentials: false,
+      };
+      imported.push(endpoint);
+    }
+    let poolId: string | null = null;
+    if (payload.poolName && imported.length > 0) {
+      poolId = `pool_nordvpn_${state.upstreamProxyAdmin.pools.length + 1}`;
+      state.upstreamProxyAdmin = {
+        ...state.upstreamProxyAdmin,
+        pools: [
+          ...state.upstreamProxyAdmin.pools,
+          {
+            id: poolId,
+            name: payload.poolName,
+            isActive: true,
+            endpointIds: imported.map((endpoint) => endpoint.id),
+          },
+        ],
+      };
+    }
+    state.upstreamProxyAdmin = {
+      ...state.upstreamProxyAdmin,
+      endpoints: [...state.upstreamProxyAdmin.endpoints, ...imported],
+    };
+    return HttpResponse.json({
+      imported,
+      skippedCount,
+      poolId,
+    });
+  }),
+
   http.post("/api/settings/upstream-proxy/pools", async ({ request }) => {
     const payload = await parseJsonBody(
       request,

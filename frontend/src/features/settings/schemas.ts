@@ -499,6 +499,67 @@ export const UpstreamProxyAdminSchema = z.object({
   bindings: z.array(AccountProxyBindingSchema),
 });
 
+export const NordVpnDetectionSchema = z.object({
+  credentialsSource: z.enum(["saved", "none"]),
+  proxyScheme: z.literal("https"),
+  proxyPort: z.literal(89),
+});
+
+export const NordVpnServerSchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  server: z.string(),
+  hostname: z.string(),
+  proxyHost: z.string(),
+  countryCode: z.string(),
+  country: z.string(),
+  city: z.string().nullable(),
+  load: z.number().int().min(0).max(100),
+});
+
+export const NordVpnCountrySchema = z.object({
+  code: z.string(),
+  name: z.string(),
+  serverCount: z.number().int().positive(),
+  servers: z.array(NordVpnServerSchema),
+});
+
+export const NordVpnCatalogSchema = z.object({
+  countries: z.array(NordVpnCountrySchema),
+  totalServers: z.number().int().nonnegative(),
+});
+
+export const NordVpnTestRequestSchema = z.object({
+  username: z.string().trim().max(255).nullable().optional(),
+  password: z.string().trim().max(1024).nullable().optional(),
+  proxyHost: z.string().trim().min(1).max(253).nullable().optional(),
+});
+
+export const NordVpnTestResponseSchema = z.object({
+  server: z.string(),
+  ip: z.string(),
+  elapsedMs: z.number().int().nonnegative(),
+});
+
+export const NordVpnImportServerSchema = z.object({
+  proxyHost: z.string().trim().min(1).max(253),
+  countryCode: z.string().trim().max(8).nullable().optional(),
+  city: z.string().trim().max(96).nullable().optional(),
+});
+
+export const NordVpnImportRequestSchema = z.object({
+  username: z.string().trim().max(255).nullable().optional(),
+  password: z.string().trim().max(1024).nullable().optional(),
+  servers: z.array(NordVpnImportServerSchema).min(1).max(10000),
+  poolName: z.string().trim().min(1).max(128).nullable().optional(),
+});
+
+export const NordVpnImportResponseSchema = z.object({
+  imported: z.array(UpstreamProxyEndpointSchema),
+  skippedCount: z.number().int().nonnegative(),
+  poolId: z.string().nullable().optional(),
+});
+
 // M4 model catalogue: per-model context window overrides. `source` is
 // "dashboard" when a dashboard row exists for the slug and "env" when only the
 // CODEX_LB_MODEL_CONTEXT_WINDOW_OVERRIDES entry applies; `envValue` is that
@@ -723,6 +784,15 @@ export type UpstreamProxyPoolMemberRequest = z.infer<typeof UpstreamProxyPoolMem
 export type AccountProxyBinding = z.infer<typeof AccountProxyBindingSchema>;
 export type AccountProxyBindingRequest = z.infer<typeof AccountProxyBindingRequestSchema>;
 export type UpstreamProxyAdmin = z.infer<typeof UpstreamProxyAdminSchema>;
+export type NordVpnDetection = z.infer<typeof NordVpnDetectionSchema>;
+export type NordVpnServer = z.infer<typeof NordVpnServerSchema>;
+export type NordVpnCountry = z.infer<typeof NordVpnCountrySchema>;
+export type NordVpnCatalog = z.infer<typeof NordVpnCatalogSchema>;
+export type NordVpnTestRequest = z.infer<typeof NordVpnTestRequestSchema>;
+export type NordVpnTestResponse = z.infer<typeof NordVpnTestResponseSchema>;
+export type NordVpnImportServer = z.infer<typeof NordVpnImportServerSchema>;
+export type NordVpnImportRequest = z.infer<typeof NordVpnImportRequestSchema>;
+export type NordVpnImportResponse = z.infer<typeof NordVpnImportResponseSchema>;
 export type ModelContextWindowOverride = z.infer<typeof ModelContextWindowOverrideSchema>;
 export type ModelContextWindowOverrides = z.infer<typeof ModelContextWindowOverridesSchema>;
 export type ModelContextWindowOverrideUpsertRequest = z.infer<typeof ModelContextWindowOverrideUpsertRequestSchema>;

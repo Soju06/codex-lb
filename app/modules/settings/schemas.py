@@ -463,6 +463,67 @@ class UpstreamProxyEndpointTestResponse(DashboardModel):
     error: str | None = None
 
 
+class NordVpnDetectionResponse(DashboardModel):
+    credentials_source: Literal["saved", "none"]
+    proxy_scheme: str = "https"
+    proxy_port: int = 89
+
+
+class NordVpnServerResponse(DashboardModel):
+    id: str
+    name: str
+    server: str
+    hostname: str
+    proxy_host: str
+    country_code: str
+    country: str
+    city: str | None = None
+    load: int = Field(ge=0, le=100)
+
+
+class NordVpnCountryResponse(DashboardModel):
+    code: str
+    name: str
+    server_count: int = Field(ge=1)
+    servers: list[NordVpnServerResponse]
+
+
+class NordVpnCatalogResponse(DashboardModel):
+    countries: list[NordVpnCountryResponse]
+    total_servers: int = Field(ge=0)
+
+
+class NordVpnTestRequest(DashboardModel):
+    username: str | None = Field(default=None, max_length=255)
+    password: str | None = Field(default=None, max_length=1024)
+    proxy_host: str | None = Field(default=None, max_length=253)
+
+
+class NordVpnTestResponse(DashboardModel):
+    server: str
+    ip: str
+    elapsed_ms: int = Field(ge=0)
+
+
+class NordVpnImportServerRequest(DashboardModel):
+    proxy_host: str = Field(min_length=1, max_length=253)
+    country_code: str | None = Field(default=None, max_length=8)
+    city: str | None = Field(default=None, max_length=96)
+
+
+class NordVpnImportRequest(DashboardModel):
+    username: str | None = Field(default=None, max_length=255)
+    password: str | None = Field(default=None, max_length=1024)
+    servers: list[NordVpnImportServerRequest] = Field(min_length=1, max_length=10000)
+    pool_name: str | None = Field(default=None, max_length=128)
+
+
+class NordVpnImportResponse(DashboardModel):
+    imported: list[UpstreamProxyEndpointResponse]
+    skipped_count: int = Field(ge=0)
+    pool_id: str | None = None
+
+
 class UpstreamProxyPoolCreateRequest(DashboardModel):
     name: str = Field(min_length=1, max_length=128)
     endpoint_ids: list[str] = Field(default_factory=list)

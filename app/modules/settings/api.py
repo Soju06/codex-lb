@@ -9,6 +9,7 @@ from typing import Any, cast
 import aiohttp
 import httpx
 from aiohttp_socks import ProxyConnector
+from cryptography.fernet import InvalidToken
 from fastapi import APIRouter, Body, Depends, Request
 from python_socks import ProxyType
 from sqlalchemy import select
@@ -48,6 +49,7 @@ from app.core.exceptions import (
     DashboardConflictError,
     DashboardNotFoundError,
     DashboardSettingsConflictError,
+    DashboardUpstreamError,
 )
 from app.core.resilience.toggles import RESILIENCE_TOGGLE_SETTINGS
 from app.core.timeout_invariants import find_timeout_invariant_violations
@@ -61,6 +63,20 @@ from app.modules.proxy.account_cache import (
     get_account_selection_cache,
     propagate_account_routing_change,
 )
+from app.modules.settings.nordvpn import (
+    NORDVPN_PROXY_HOST_SUFFIX,
+    NORDVPN_PROXY_PORT,
+    NORDVPN_PROXY_SCHEME,
+    NordVpnCatalogUnavailableError,
+    NordVpnProxyAuthError,
+    NordVpnProxyUnreachableError,
+    fetch_nordvpn_catalog,
+    lowest_load_server,
+    normalize_proxy_host,
+    probe_nordvpn_proxy,
+    proxy_display_name,
+    unique_proxy_name,
+)
 from app.modules.settings.repository import ModelContextWindowOverridesRepository
 from app.modules.settings.schemas import (
     SECURITY_SETTINGS_FIELDS,
@@ -73,6 +89,12 @@ from app.modules.settings.schemas import (
     ModelContextWindowOverrideResponse,
     ModelContextWindowOverridesResponse,
     ModelContextWindowOverrideUpsertRequest,
+    NordVpnCatalogResponse,
+    NordVpnDetectionResponse,
+    NordVpnImportRequest,
+    NordVpnImportResponse,
+    NordVpnTestRequest,
+    NordVpnTestResponse,
     RuntimeConnectAddressResponse,
     SettingProvenance,
     UpstreamProxyAdminResponse,
@@ -464,6 +486,216 @@ async def test_upstream_proxy_endpoint(
         status_code=status_code,
         elapsed_ms=_elapsed_ms(started),
         error=None if ok else "upstream_probe_failed",
+    )
+
+
+async def _find_saved_nordvpn_credentials(context: SettingsContext) -> tuple[str, str] | None:
+    rows = (
+        (
+            await context.session.execute(
+                select(ProxyEndpoint)
+                .where(
+                    ProxyEndpoint.scheme == NORDVPN_PROXY_SCHEME,
+                    ProxyEndpoint.port == NORDVPN_PROXY_PORT,
+                    ProxyEndpoint.username.is_not(None),
+                    ProxyEndpoint.password_encrypted.is_not(None),
+                    ProxyEndpoint.host.ilike(f"%{NORDVPN_PROXY_HOST_SUFFIX}"),
+                )
+                .order_by(ProxyEndpoint.is_active.desc(), ProxyEndpoint.created_at.asc())
+            )
+        )
+        .scalars()
+        .all()
+    )
+    encryptor = TokenEncryptor()
+    for row in rows:
+        if normalize_proxy_host(row.host) is None or row.username is None or row.password_encrypted is None:
+            continue
+        username = row.username.strip()
+        if not username or ":" in username:
+            continue
+        try:
+            password = encryptor.decrypt(row.password_encrypted)
+        except (InvalidToken, UnicodeDecodeError):
+            continue
+        if not password.strip():
+            continue
+        return username, password
+    return None
+
+
+async def _resolve_nordvpn_credentials(
+    context: SettingsContext,
+    username: str | None,
+    password: str | None,
+) -> tuple[str, str]:
+    clean_username = username.strip() if username is not None else ""
+    clean_password = password.strip() if password is not None else ""
+    if clean_username and clean_password:
+        if ":" in clean_username:
+            raise DashboardBadRequestError('Proxy usernames cannot contain ":"', code="invalid_proxy_username")
+        return clean_username, clean_password
+    if clean_username or clean_password:
+        raise DashboardBadRequestError(
+            "Enter both the NordVPN service username and password",
+            code="nordvpn_credentials_required",
+        )
+    saved = await _find_saved_nordvpn_credentials(context)
+    if saved is None:
+        raise DashboardBadRequestError(
+            "Enter both the NordVPN service username and password",
+            code="nordvpn_credentials_required",
+        )
+    return saved
+
+
+async def _load_nordvpn_catalog() -> NordVpnCatalogResponse:
+    try:
+        return await fetch_nordvpn_catalog()
+    except NordVpnCatalogUnavailableError as exc:
+        raise DashboardUpstreamError(
+            "Could not load the NordVPN server list. Try again.",
+            code="nordvpn_catalog_unavailable",
+        ) from exc
+
+
+@router.get(
+    "/upstream-proxy/nordvpn/detection",
+    response_model=NordVpnDetectionResponse,
+    dependencies=[Depends(require_dashboard_permission(Permission.OPS_WRITE))],
+)
+async def get_nordvpn_detection(
+    context: SettingsContext = Depends(get_settings_context),
+) -> NordVpnDetectionResponse:
+    saved = await _find_saved_nordvpn_credentials(context)
+    return NordVpnDetectionResponse(
+        credentials_source="saved" if saved is not None else "none",
+        proxy_scheme=NORDVPN_PROXY_SCHEME,
+        proxy_port=NORDVPN_PROXY_PORT,
+    )
+
+
+@router.get(
+    "/upstream-proxy/nordvpn/catalog",
+    response_model=NordVpnCatalogResponse,
+    dependencies=[Depends(require_dashboard_permission(Permission.OPS_WRITE))],
+)
+async def get_nordvpn_catalog() -> NordVpnCatalogResponse:
+    return await _load_nordvpn_catalog()
+
+
+@router.post(
+    "/upstream-proxy/nordvpn/test",
+    response_model=NordVpnTestResponse,
+)
+async def test_nordvpn_proxy(
+    payload: NordVpnTestRequest,
+    _write_access=Depends(require_dashboard_write_access),
+    context: SettingsContext = Depends(get_settings_context),
+) -> NordVpnTestResponse:
+    username, password = await _resolve_nordvpn_credentials(context, payload.username, payload.password)
+    if payload.proxy_host is None:
+        server = lowest_load_server(await _load_nordvpn_catalog())
+        if server is None:
+            raise DashboardUpstreamError(
+                "Could not load the NordVPN server list. Try again.",
+                code="nordvpn_catalog_unavailable",
+            )
+        host = server.proxy_host
+    else:
+        host = normalize_proxy_host(payload.proxy_host)
+        if host is None:
+            raise DashboardBadRequestError(
+                "That server address is not a NordVPN proxy hostname",
+                code="nordvpn_invalid_proxy_host",
+            )
+    try:
+        return await probe_nordvpn_proxy(host, username, password)
+    except NordVpnProxyAuthError as exc:
+        raise DashboardUpstreamError(
+            "NordVPN rejected the service credentials. Check them and try again.",
+            code="nordvpn_proxy_auth_failed",
+        ) from exc
+    except NordVpnProxyUnreachableError as exc:
+        raise DashboardUpstreamError(
+            "Could not reach NordVPN through that server. Try another server.",
+            code="nordvpn_unreachable",
+        ) from exc
+
+
+@router.post(
+    "/upstream-proxy/nordvpn/import",
+    response_model=NordVpnImportResponse,
+    dependencies=[Depends(require_dashboard_permission(Permission.SECURITY_WRITE))],
+)
+async def import_nordvpn_proxies(
+    payload: NordVpnImportRequest,
+    context: SettingsContext = Depends(get_settings_context),
+) -> NordVpnImportResponse:
+    username, password = await _resolve_nordvpn_credentials(context, payload.username, payload.password)
+    pool_name = payload.pool_name.strip() if payload.pool_name is not None else None
+    if payload.pool_name is not None and not pool_name:
+        raise DashboardBadRequestError(
+            "Enter a pool name or turn off pool creation",
+            code="invalid_proxy_pool_name",
+        )
+    normalized_servers = []
+    for selection in payload.servers:
+        host = normalize_proxy_host(selection.proxy_host)
+        if host is None:
+            raise DashboardBadRequestError(
+                "Each selected server must be a NordVPN proxy hostname",
+                code="nordvpn_invalid_proxy_host",
+            )
+        normalized_servers.append((host, selection))
+
+    existing_rows = (
+        await context.session.execute(
+            select(ProxyEndpoint.host, ProxyEndpoint.scheme, ProxyEndpoint.port, ProxyEndpoint.name)
+        )
+    ).all()
+    existing_transports = {(host.lower(), scheme.lower(), port) for host, scheme, port, _ in existing_rows}
+    taken_names = {name.casefold() for _, _, _, name in existing_rows}
+    encrypted_password = TokenEncryptor().encrypt(password)
+    imported_rows: list[ProxyEndpoint] = []
+    skipped = 0
+    for host, selection in normalized_servers:
+        transport = (host, NORDVPN_PROXY_SCHEME, NORDVPN_PROXY_PORT)
+        if transport in existing_transports:
+            skipped += 1
+            continue
+        existing_transports.add(transport)
+        base_name = proxy_display_name(selection.country_code, selection.city, host)
+        row = ProxyEndpoint(
+            name=unique_proxy_name(base_name, taken_names),
+            scheme=NORDVPN_PROXY_SCHEME,
+            host=host,
+            port=NORDVPN_PROXY_PORT,
+            username=username,
+            password_encrypted=encrypted_password,
+            is_active=True,
+        )
+        context.session.add(row)
+        imported_rows.append(row)
+
+    pool_id: str | None = None
+    try:
+        await context.session.flush()
+        if pool_name is not None and imported_rows:
+            pool = ProxyPool(name=pool_name, is_active=True)
+            context.session.add(pool)
+            await context.session.flush()
+            for sort_order, endpoint in enumerate(imported_rows):
+                context.session.add(ProxyPoolMember(pool_id=pool.id, endpoint_id=endpoint.id, sort_order=sort_order))
+            pool_id = pool.id
+        await context.session.commit()
+    except Exception:
+        await context.session.rollback()
+        raise
+    return NordVpnImportResponse(
+        imported=[_proxy_endpoint_response(row) for row in imported_rows],
+        skipped_count=skipped,
+        pool_id=pool_id,
     )
 
 

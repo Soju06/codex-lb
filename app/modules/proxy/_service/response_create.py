@@ -31,6 +31,7 @@ from app.core.clients.proxy import (
     _normalize_responses_lite_websocket_client_metadata,
     _payload_has_responses_lite_websocket_marker,
     _payload_uses_responses_lite,
+    _response_create_allows_pass2_slimming,
     _response_create_inline_audio_notice_item,
     _response_create_inline_file_notice_item,
     _response_create_inline_image_notice_item,
@@ -447,7 +448,9 @@ def _slim_response_create_payload_for_upstream(
     candidate_payload = dict(payload)
     candidate_payload["input"] = slimmed_historical + recent
 
-    if len(recent) > _RESPONSE_CREATE_PASS2_PRESERVE_TAIL:
+    if len(recent) > _RESPONSE_CREATE_PASS2_PRESERVE_TAIL and _response_create_allows_pass2_slimming(
+        payload, input_items
+    ):
         candidate_bytes = len(json.dumps(candidate_payload, ensure_ascii=True, separators=(",", ":")).encode("utf-8"))
         if candidate_bytes > max_bytes:
             older_recent = recent[:-_RESPONSE_CREATE_PASS2_PRESERVE_TAIL]

@@ -3684,7 +3684,9 @@ def _slim_response_create_payload_for_upstream(
     candidate_payload = dict(payload)
     candidate_payload["input"] = slimmed_historical + recent
 
-    if len(recent) > _RESPONSE_CREATE_PASS2_PRESERVE_TAIL:
+    if len(recent) > _RESPONSE_CREATE_PASS2_PRESERVE_TAIL and _response_create_allows_pass2_slimming(
+        payload, input_items
+    ):
         candidate_bytes = len(json.dumps(candidate_payload, ensure_ascii=True, separators=(",", ":")).encode("utf-8"))
         if candidate_bytes > max_bytes:
             older_recent = recent[:-_RESPONSE_CREATE_PASS2_PRESERVE_TAIL]
@@ -3709,6 +3711,16 @@ def _slim_response_create_payload_for_upstream(
         "historical_tool_outputs_slimmed": tool_outputs_slimmed,
         "historical_images_slimmed": images_slimmed,
     }
+
+
+def _response_create_allows_pass2_slimming(
+    payload: Mapping[str, JsonValue],
+    input_items: list[JsonValue],
+) -> bool:
+    previous_response_id = payload.get("previous_response_id")
+    if isinstance(previous_response_id, str) and previous_response_id:
+        return False
+    return any(is_json_mapping(item) and item.get("role") == "user" for item in input_items)
 
 
 def _response_create_recent_suffix_start(input_items: list[JsonValue]) -> int:

@@ -36110,9 +36110,9 @@ def test_slim_response_create_slims_only_large_historical_inline_files(slimmer):
     ],
 )
 def test_slim_response_create_pass2_slims_older_turn_tool_outputs_only_over_budget(slimmer):
-    large_output_1 = "1" * (33 * 1024)
-    large_output_2 = "2" * (33 * 1024)
-    tail_output = "T" * (33 * 1024)
+    large_output_1 = "1" * (40 * 1024)
+    large_output_2 = "2" * (40 * 1024)
+    tail_output = "T" * 1024
     user_item: dict[str, JsonValue] = {
         "role": "user",
         "content": [
@@ -36141,13 +36141,15 @@ def test_slim_response_create_pass2_slims_older_turn_tool_outputs_only_over_budg
     assert fitting_summary is None
     assert fitting_payload == payload
 
-    slimmed_payload, summary = slimmer(payload, max_bytes=1024)
+    max_bytes = 90 * 1024
+    slimmed_payload, summary = slimmer(payload, max_bytes=max_bytes)
     slimmed_input = cast(list[JsonValue], slimmed_payload["input"])
 
     assert summary == {
         "historical_tool_outputs_slimmed": 2,
         "historical_images_slimmed": 0,
     }
+    assert len(json.dumps(slimmed_payload, ensure_ascii=True, separators=(",", ":")).encode("utf-8")) <= max_bytes
     assert slimmed_input[0] == user_item
     omission_notice = proxy_service._RESPONSE_CREATE_TOOL_OUTPUT_OMISSION_NOTICE
     assert cast(dict[str, JsonValue], slimmed_input[1])["output"] == omission_notice.format(
@@ -36157,6 +36159,156 @@ def test_slim_response_create_pass2_slims_older_turn_tool_outputs_only_over_budg
         bytes=len(large_output_2.encode("utf-8"))
     )
     assert slimmed_input[-4:] == payload["input"][-4:]
+
+
+@pytest.mark.parametrize(
+    "slimmer",
+    [
+        pytest.param(proxy_service._slim_response_create_payload_for_upstream, id="service-response-create"),
+        pytest.param(streaming_helpers_module._slim_response_create_payload_for_upstream, id="service-bridge"),
+        pytest.param(proxy_module._slim_response_create_payload_for_upstream, id="core-websocket"),
+    ],
+)
+@pytest.mark.parametrize(
+    "case",
+    ["anchored-delta", "output-only-batch"],
+)
+def test_slim_response_create_pass2_excludes_incremental_and_output_only_batches(slimmer, case):
+    items: list[JsonValue] = [
+        {"type": "function_call_output", "call_id": f"call_{i}", "output": "X" * (40 * 1024)} for i in range(5)
+    ]
+    payload: dict[str, JsonValue] = {
+        "type": "response.create",
+        "model": "gpt-5.1",
+        "input": [{"role": "user", "content": [{"type": "input_text", "text": "turn"}]}, *items]
+        if case == "anchored-delta"
+        else items,
+    }
+    if case == "anchored-delta":
+        payload["previous_response_id"] = "resp_anchor"
+
+    slimmed_payload, summary = slimmer(payload, max_bytes=90 * 1024)
+    assert summary is None
+    assert slimmed_payload == payload
+
+
+def test_public_size_guards_slim_audio_files_and_unanchored_pass2_and_reject_deltas(monkeypatch):
+    budget = 90 * 1024
+    monkeypatch.setattr(proxy_module, "_UPSTREAM_RESPONSE_CREATE_MAX_BYTES", budget)
+    monkeypatch.setattr(proxy_module, "_UPSTREAM_RESPONSE_CREATE_WARN_BYTES", budget)
+    monkeypatch.setattr(proxy_service, "_UPSTREAM_RESPONSE_CREATE_MAX_BYTES", budget)
+    monkeypatch.setattr(proxy_service, "_UPSTREAM_RESPONSE_CREATE_WARN_BYTES", budget)
+    request_state = proxy_service._WebSocketRequestState(
+        request_id="req-size-guard-salvage",
+        response_id="resp-size-guard-salvage",
+        model="gpt-5.1",
+        service_tier=None,
+        reasoning_effort=None,
+        api_key_reservation=None,
+        started_at=time.monotonic(),
+        event_queue=asyncio.Queue(),
+        transport="websocket",
+        skip_request_log=True,
+    )
+
+    # 1. Historical inline audio and > 64 KiB file slim to fit through both public size guards.
+    historical_media_payload: dict[str, JsonValue] = {
+        "type": "response.create",
+        "model": "gpt-5.1",
+        "instructions": "",
+        "input": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "input_audio", "audio_url": "data:audio/wav;base64," + ("A" * (40 * 1024))},
+                    {"type": "input_file", "filename": "old.bin", "file_data": "F" * (70 * 1024)},
+                ],
+            },
+            {"role": "user", "content": [{"type": "input_text", "text": "latest"}]},
+        ],
+    }
+    prepared_media, prepared_media_size = proxy_module._prepare_websocket_response_create_payload(
+        historical_media_payload
+    )
+    assert prepared_media_size <= budget
+    assert proxy_module._RESPONSE_CREATE_AUDIO_OMISSION_NOTICE in json.dumps(prepared_media)
+    assert proxy_module._RESPONSE_CREATE_FILE_OMISSION_NOTICE in json.dumps(prepared_media)
+    guarded_media_text = proxy_service._response_create_text_with_size_guard(
+        ResponsesRequest.model_validate({k: v for k, v in historical_media_payload.items() if k != "type"}),
+        include_type_field=True,
+        client_metadata=None,
+        request_state=request_state,
+        transport="websocket",
+    )
+    assert guarded_media_text is not None
+    assert len(guarded_media_text.encode("utf-8")) <= budget
+
+    # 2. Unanchored long single-turn loop slims older tool outputs in Pass 2 and becomes sendable.
+    unanchored_loop_payload: dict[str, JsonValue] = {
+        "type": "response.create",
+        "model": "gpt-5.1",
+        "instructions": "",
+        "input": [
+            {"role": "user", "content": [{"type": "input_text", "text": "analyze"}]},
+            {"type": "function_call_output", "call_id": "call_old_1", "output": "1" * (50 * 1024)},
+            {"type": "function_call_output", "call_id": "call_old_2", "output": "2" * (50 * 1024)},
+            {"role": "assistant", "content": "tail-1"},
+            {"role": "assistant", "content": "tail-2"},
+            {"type": "function_call_output", "call_id": "call_tail", "output": "T" * 1024},
+            {"role": "assistant", "content": "tail-4"},
+        ],
+    }
+    prepared_loop, prepared_loop_size = proxy_module._prepare_websocket_response_create_payload(unanchored_loop_payload)
+    assert prepared_loop_size <= budget
+    assert cast(dict[str, JsonValue], cast(list[JsonValue], prepared_loop["input"])[1])["output"] == (
+        proxy_module._RESPONSE_CREATE_TOOL_OUTPUT_OMISSION_NOTICE.format(bytes=50 * 1024)
+    )
+    guarded_loop_text = proxy_service._response_create_text_with_size_guard(
+        ResponsesRequest.model_validate({k: v for k, v in unanchored_loop_payload.items() if k != "type"}),
+        include_type_field=True,
+        client_metadata=None,
+        request_state=request_state,
+        transport="websocket",
+    )
+    assert guarded_loop_text is not None
+    assert len(guarded_loop_text.encode("utf-8")) <= budget
+
+    # 3. Anchored incremental delta and output-only batch are rejected with 400 payload_too_large.
+    fresh_outputs: list[JsonValue] = [
+        {"type": "function_call_output", "call_id": f"call_{i}", "output": "X" * (40 * 1024)} for i in range(5)
+    ]
+    for rejected_payload in (
+        {
+            "type": "response.create",
+            "model": "gpt-5.1",
+            "instructions": "",
+            "previous_response_id": "resp_anchor",
+            "input": fresh_outputs,
+        },
+        {
+            "type": "response.create",
+            "model": "gpt-5.1",
+            "instructions": "",
+            "input": fresh_outputs,
+        },
+    ):
+        with pytest.raises(proxy_module.ProxyResponseError) as exc_info:
+            proxy_module._prepare_websocket_response_create_payload(rejected_payload)
+        assert exc_info.value.status_code == 400
+        error = exc_info.value.payload["error"]
+        assert isinstance(error, dict)
+        assert error["code"] == "payload_too_large"
+        assert error["param"] == "input"
+        assert (
+            proxy_service._response_create_text_with_size_guard(
+                ResponsesRequest.model_validate({k: v for k, v in rejected_payload.items() if k != "type"}),
+                include_type_field=True,
+                client_metadata=None,
+                request_state=request_state,
+                transport="websocket",
+            )
+            is None
+        )
 
 
 @pytest.mark.parametrize(

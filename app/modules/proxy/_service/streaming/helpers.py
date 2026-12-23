@@ -27,6 +27,7 @@ from app.core.clients.proxy import (  # noqa: F401  # noqa: F401
     _as_image_fetch_session,
     _inline_content_images,
     _inline_input_image_urls,
+    _response_create_allows_pass2_slimming,
     _ws_transport_payload_budget_bytes,
     filter_inbound_headers,
     pop_compact_timeout_overrides,
@@ -1110,7 +1111,9 @@ def _slim_response_create_payload_for_upstream(
     candidate_payload = dict(payload)
     candidate_payload["input"] = slimmed_historical + recent
 
-    if len(recent) > _RESPONSE_CREATE_PASS2_PRESERVE_TAIL:
+    if len(recent) > _RESPONSE_CREATE_PASS2_PRESERVE_TAIL and _response_create_allows_pass2_slimming(
+        payload, input_items
+    ):
         candidate_bytes = len(json.dumps(candidate_payload, ensure_ascii=True, separators=(",", ":")).encode("utf-8"))
         if candidate_bytes > max_bytes:
             older_recent = recent[:-_RESPONSE_CREATE_PASS2_PRESERVE_TAIL]

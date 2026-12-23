@@ -26,7 +26,7 @@ On an HTTP bridge session, the proxy MUST assign `response.created` only to the 
 
 ### Requirement: HTTP bridge sockets with an unanswered request are not reused
 
-When a request leaves pending ownership before upstream sent a terminal event naming its response, the proxy MUST NOT send further requests on that socket. Submitters waiting for it MUST receive a retryable pre-dispatch error. An error that identifies the refused request by its input (`previous_response_not_found` or missing tool output) is final and MUST NOT retire the socket.
+When a request leaves pending ownership before upstream sent a terminal event naming its response, the proxy MUST NOT send further requests on that socket. Submitters waiting for it MUST receive a retryable pre-dispatch error. An error that identifies the refused request by its input (`previous_response_not_found`, missing tool output, or an `invalid_request_error` before `response.created` with a code other than `invalid_response`) is final and MUST NOT retire the socket.
 
 #### Scenario: A reconnect clears the fence
 

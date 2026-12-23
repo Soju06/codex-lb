@@ -13,7 +13,7 @@ Seen on 1.24.0: two `invalid_response` errors on one bridge session were followe
 - `response.created` goes only to the request recorded as sent. If that request is gone, the reader fails and closes the socket.
 - Output without a response id goes to the response created last on that socket, or before any `response.created` to the request just sent. This relies on upstream running the creates on one socket in turn.
 - A terminal event whose response id was already created on the socket no longer falls back to a request that is still waiting for its own.
-- An error that identifies the refused request by its input (`previous_response_not_found`, missing tool output) is final and keeps the socket usable. A request ended by any other event that does not name its response fences the socket: running streams finish, new requests use a new socket.
+- An error that identifies the refused request by its input (`previous_response_not_found`, missing tool output, or an `invalid_request_error` before `response.created` with a code other than `invalid_response`) is final and keeps the socket usable. A request ended by any other event that does not name its response fences the socket: running streams finish, new requests use a new socket.
 
 No new setting and no schema change. The direct WebSocket surface is unchanged.
 

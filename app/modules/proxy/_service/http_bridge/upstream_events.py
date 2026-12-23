@@ -2073,6 +2073,20 @@ async def _retire_denied_http_bridge_anchor(
         logger.warning("Failed to retire a denied proxy-injected HTTP bridge anchor", exc_info=True)
 
 
+def _is_request_input_error(event_type: str | None, payload: dict[str, JsonValue] | None) -> bool:
+    """True when upstream refused the create for its input, so no reply follows.
+
+    ``invalid_response`` is about the reply, not the input: upstream has been
+    seen to answer the request after it.
+    """
+    code = _websocket_event_error_code(event_type, payload)
+    return (
+        _websocket_event_error_type(event_type, payload) == "invalid_request_error"
+        and code is not None
+        and code != "invalid_response"
+    )
+
+
 class _HTTPBridgeUpstreamEventsMixin:
     def _spawn_http_bridge_upstream_reader(self: Any, session: "_HTTPBridgeSession") -> asyncio.Task[None]:
         """Start the per-session upstream reader on the owner's scheduler."""
@@ -3649,7 +3663,14 @@ class _HTTPBridgeUpstreamEventsMixin:
                     session.note_terminal(
                         claimed_request_state,
                         response_id,
-                        rejected=is_previous_response_not_found_event or is_missing_tool_output_event,
+                        rejected=(
+                            is_previous_response_not_found_event
+                            or is_missing_tool_output_event
+                            or (
+                                claimed_request_state.response_id is None
+                                and _is_request_input_error(event_type, payload)
+                            )
+                        ),
                     )
                     claimed_request_state.terminal_settlement_phase = "claimed"
                     if claimed_request_state not in claimed_terminal_request_states:

@@ -323,3 +323,21 @@ async def test_reader_stops_on_ownerless_response_after_the_socket_was_replaced(
     await asyncio.wait_for(service._relay_http_bridge_upstream_messages(session), 5)
     assert "for-second" not in _drain(first)
     assert session.closed
+
+
+@pytest.mark.asyncio
+async def test_input_rejection_keeps_the_socket_usable(bridge: Any) -> None:
+    service, session, sent = bridge
+    first, second = _request("first"), _request("second")
+    await _submit(service, session, first)
+    await _upstream(
+        service,
+        session,
+        {
+            "type": "error",
+            "status": 400,
+            "error": {"type": "invalid_request_error", "code": "invalid_image", "message": "bad image"},
+        },
+    )
+    await _submit(service, session, second)
+    assert sent == ["first", "second"]

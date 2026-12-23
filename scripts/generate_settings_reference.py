@@ -120,7 +120,8 @@ _PROCESS_ENV_CONVENTIONS: tuple[tuple[str, str], ...] = (
         "Use an HTTP proxy URL in `WSS_PROXY` for aiohttp HTTP-to-WSS streaming. "
         "When environment proxy lookup is enabled, direct `websockets` connections to `wss://` targets "
         "outside `NO_PROXY` prefer `WSS_PROXY` (HTTP or SOCKS) over `SOCKS_PROXY`. "
-        "When configured, the default aiohttp session uses a separate SOCKS connector (for example, via `SOCKS_PROXY`).",
+        "When configured, the default aiohttp session uses a separate SOCKS connector "
+        "(for example, via `SOCKS_PROXY`).",
     ),
     (
         "`REQUEST_METHOD`",

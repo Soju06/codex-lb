@@ -369,6 +369,7 @@ class HttpBridgeOperationEventBatcher:
         expected_recovery_dispatch_count: int | None = None,
         response_id: str | None = None,
         await_handoff: Callable[[], Awaitable[None]] | None = None,
+        on_spool_finalized: Callable[[int], Awaitable[None]] | None = None,
     ) -> TerminalOperationEventAppendResult:
         """Drain queued events and atomically append the terminal outcome."""
         async with self._lock:
@@ -439,6 +440,7 @@ class HttpBridgeOperationEventBatcher:
                     ),
                     expected_state=state,
                     await_handoff=await_handoff,
+                    on_spool_finalized=on_spool_finalized,
                 )
             return append_result
 
@@ -582,6 +584,7 @@ class HttpBridgeOperationEventBatcher:
         owner_epoch: int,
         expected_state: str,
         await_handoff: Callable[[], Awaitable[None]] | None = None,
+        on_spool_finalized: Callable[[int], Awaitable[None]] | None = None,
     ) -> None:
         session_key = (session_id, instance_id)
         self._active_session_refs[session_key] = self._active_session_refs.get(session_key, 0) + 1
@@ -593,6 +596,7 @@ class HttpBridgeOperationEventBatcher:
                 owner_epoch=owner_epoch,
                 expected_state=expected_state,
                 await_handoff=await_handoff,
+                on_spool_finalized=on_spool_finalized,
             ),
             name=f"http-bridge-terminal-spool-finalize-{operation_id}",
         )
@@ -608,8 +612,10 @@ class HttpBridgeOperationEventBatcher:
         owner_epoch: int,
         expected_state: str,
         await_handoff: Callable[[], Awaitable[None]] | None = None,
+        on_spool_finalized: Callable[[int], Awaitable[None]] | None = None,
     ) -> None:
         session_key = (session_id, instance_id)
+        finalized_epoch = owner_epoch
         try:
             finalized = await self._durable_bridge.finalize_operation_event_spool(
                 operation_id=operation_id,
@@ -624,12 +630,22 @@ class HttpBridgeOperationEventBatcher:
                 async with self._lock:
                     advanced_epoch = self._advanced_session_epochs.get(session_key)
                 if isinstance(advanced_epoch, int) and advanced_epoch > owner_epoch:
+                    finalized_epoch = advanced_epoch
                     finalized = await self._durable_bridge.finalize_operation_event_spool(
                         operation_id=operation_id,
                         session_id=session_id,
                         instance_id=instance_id,
                         owner_epoch=advanced_epoch,
                         expected_state=expected_state,
+                    )
+            if finalized and callable(on_spool_finalized):
+                try:
+                    await on_spool_finalized(finalized_epoch)
+                except Exception:
+                    logger.debug(
+                        "Failed post-finalization HTTP bridge callback operation_id=%s",
+                        operation_id,
+                        exc_info=True,
                     )
             if not finalized:
                 logger.debug("Terminal HTTP bridge spool finalization was fenced operation_id=%s", operation_id)

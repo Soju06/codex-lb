@@ -19,7 +19,8 @@ export function useDashboard(timeframe: OverviewTimeframe = DEFAULT_OVERVIEW_TIM
     queryKey: ["dashboard", "overview", timeframe],
     queryFn: () => getDashboardOverview({ timeframe }),
     refetchInterval: (query) => isSnapshotWarming(query.state.error) ? 2_000 : refreshSeconds * 1_000,
-    refetchIntervalInBackground: false,
+    // Keep quota cards current when the dashboard is left open in another tab.
+    refetchIntervalInBackground: true,
     refetchOnWindowFocus: true,
     retry: (count, error) => !isSnapshotWarming(error) && count < 3,
   });
@@ -32,7 +33,7 @@ export function useDashboardProjections(enabled = true) {
     queryFn: getDashboardProjections,
     enabled,
     refetchInterval: (query) => isSnapshotWarming(query.state.error) ? 2_000 : refreshSeconds * 1_000,
-    refetchIntervalInBackground: false,
+    refetchIntervalInBackground: true,
     refetchOnWindowFocus: true,
     retry: (count, error) => !isSnapshotWarming(error) && count < 3,
   });

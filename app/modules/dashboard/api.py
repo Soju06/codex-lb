@@ -19,6 +19,8 @@ from app.modules.dashboard.schemas import (
     DashboardProjectionsResponse,
     DashboardRequestActivityResponse,
 )
+from app.modules.dashboard.repository import DashboardRepository
+from app.modules.dashboard.service import DashboardService
 from app.modules.model_sources.catalog import source_models_to_upstream_models
 from app.modules.model_sources.repository import ModelSourcesRepository
 from app.modules.read_snapshots.service import SnapshotReader
@@ -41,10 +43,13 @@ async def get_overview(
     principal: DashboardPrincipal = Depends(validate_dashboard_session),
     context: DashboardContext = Depends(get_dashboard_context),
 ) -> DashboardOverviewResponse:
-    payload = await SnapshotReader(context.session).dashboard(
-        timeframe=timeframe,
-        redact_identity=not principal.has(Permission.ACCOUNTS_WRITE),
-        timezone_hint=timezone_hint,
+    # Account quota windows are operational state and must reflect the latest
+    # usage observation. Read the overview directly so a stalled analytical
+    # snapshot worker cannot leave the dashboard's 5h cards frozen.
+    payload = (await DashboardService(DashboardRepository(context.session)).get_overview(
+        timeframe, redact_identity=not principal.has(Permission.ACCOUNTS_WRITE)
+    )).model_dump(
+        mode="json", by_alias=True
     )
     return DashboardOverviewResponse.model_validate(payload)
 

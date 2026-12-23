@@ -30,7 +30,11 @@ MAX_PARAMETERS_BYTES = 16 * 1024
 MAX_PAYLOAD_BYTES = 2 * 1024 * 1024
 REGISTRY_KEY = "0" * 64
 SCHEMA_VERSION = 2
-DASHBOARD_INTERVAL_SECONDS = 300
+# Quota observations are refreshed frequently by the usage scheduler. Keeping
+# the dashboard snapshot at five minutes made its account cards visibly lag
+# behind the Accounts view, especially around a 5h reset. A one-minute window
+# keeps the analytical snapshot cheap while matching the UI polling cadence.
+DASHBOARD_INTERVAL_SECONDS = 60
 REPORT_INTERVAL_SECONDS = 300
 REFRESH_TIMEOUT_SECONDS = 90
 # Start replacements while the previous generation is still fresh, allowing

@@ -101,12 +101,12 @@ export function StatusBar({ onHeightChange }: StatusBarProps = {}) {
     refetchIntervalInBackground: false,
     retry: false,
   });
-  const { data: lastSyncAt = null } = useQuery({
+  const { data: overview } = useQuery({
     queryKey: ["dashboard", "overview", DEFAULT_OVERVIEW_TIMEFRAME],
     queryFn: () => getDashboardOverview({ timeframe: DEFAULT_OVERVIEW_TIMEFRAME }),
     refetchInterval: STATUS_REFRESH_INTERVAL_MS,
-    refetchIntervalInBackground: false,
-    select: (data) => data.lastSyncAt,
+    // Usage freshness matters while the dashboard is in a background tab too.
+    refetchIntervalInBackground: true,
   });
 
   const { data: settings } = useQuery({
@@ -120,20 +120,25 @@ export function StatusBar({ onHeightChange }: StatusBarProps = {}) {
     staleTime: 6 * 60 * 60 * 1000,
   });
   const dateDisplayFormat = useDateDisplayFormatStore((state) => state.dateDisplayFormat);
+  const lastSyncAt = overview?.snapshot?.generatedAt ?? overview?.lastSyncAt ?? null;
   const lastSync = formatTimeLong(lastSyncAt, dateDisplayFormat);
   const [isUsageSynced, setIsUsageSynced] = useState(false);
   useEffect(() => {
     function check() {
       setIsUsageSynced(
         lastSyncAt
-          ? Date.now() - new Date(lastSyncAt).getTime() < USAGE_FRESHNESS_THRESHOLD_MS
+          ? Date.now() - new Date(lastSyncAt).getTime() <
+            Math.max(
+              USAGE_FRESHNESS_THRESHOLD_MS,
+              (overview?.snapshot?.refreshIntervalSeconds ?? 0) * 1000 + 90_000,
+            )
           : false,
       );
     }
     check();
     const id = setInterval(check, 10_000);
     return () => clearInterval(id);
-  }, [lastSyncAt]);
+  }, [lastSyncAt, overview?.snapshot?.refreshIntervalSeconds]);
   const serviceReadiness = readinessQuery.isPending
     ? "checking"
     : !readinessQuery.isError && readinessQuery.data?.status === "ok"

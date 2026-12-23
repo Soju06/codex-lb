@@ -376,7 +376,10 @@ export function useAccounts() {
     queryFn: listAccounts,
     select: (data) => data.accounts,
     refetchInterval: 30_000,
-    refetchIntervalInBackground: false,
+    // Quota windows can roll over while the dashboard is backgrounded. Keep
+    // the account list live so a newly observed 5h window is rendered without
+    // requiring a tab switch or a manual reload.
+    refetchIntervalInBackground: true,
   });
   const accountsQuery = { data, error, isFetching, isLoading, isPending, isSuccess, refetch };
 

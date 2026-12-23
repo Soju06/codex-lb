@@ -36112,7 +36112,7 @@ def test_slim_response_create_slims_only_large_historical_inline_files(slimmer):
 def test_slim_response_create_pass2_slims_older_turn_tool_outputs_only_over_budget(slimmer):
     large_output_1 = "1" * (40 * 1024)
     large_output_2 = "2" * (40 * 1024)
-    tail_output = "T" * 1024
+    tail_output = "T" * (33 * 1024)
     user_item: dict[str, JsonValue] = {
         "role": "user",
         "content": [
@@ -36141,7 +36141,7 @@ def test_slim_response_create_pass2_slims_older_turn_tool_outputs_only_over_budg
     assert fitting_summary is None
     assert fitting_payload == payload
 
-    max_bytes = 90 * 1024
+    max_bytes = 110 * 1024
     slimmed_payload, summary = slimmer(payload, max_bytes=max_bytes)
     slimmed_input = cast(list[JsonValue], slimmed_payload["input"])
 
@@ -36244,6 +36244,7 @@ def test_public_size_guards_slim_audio_files_and_unanchored_pass2_and_reject_del
     assert len(guarded_media_text.encode("utf-8")) <= budget
 
     # 2. Unanchored long single-turn loop slims older tool outputs in Pass 2 and becomes sendable.
+    tail_output = "T" * (33 * 1024)
     unanchored_loop_payload: dict[str, JsonValue] = {
         "type": "response.create",
         "model": "gpt-5.1",
@@ -36254,15 +36255,17 @@ def test_public_size_guards_slim_audio_files_and_unanchored_pass2_and_reject_del
             {"type": "function_call_output", "call_id": "call_old_2", "output": "2" * (50 * 1024)},
             {"role": "assistant", "content": "tail-1"},
             {"role": "assistant", "content": "tail-2"},
-            {"type": "function_call_output", "call_id": "call_tail", "output": "T" * 1024},
+            {"type": "function_call_output", "call_id": "call_tail", "output": tail_output},
             {"role": "assistant", "content": "tail-4"},
         ],
     }
     prepared_loop, prepared_loop_size = proxy_module._prepare_websocket_response_create_payload(unanchored_loop_payload)
     assert prepared_loop_size <= budget
-    assert cast(dict[str, JsonValue], cast(list[JsonValue], prepared_loop["input"])[1])["output"] == (
+    prepared_loop_input = cast(list[JsonValue], prepared_loop["input"])
+    assert cast(dict[str, JsonValue], prepared_loop_input[1])["output"] == (
         proxy_module._RESPONSE_CREATE_TOOL_OUTPUT_OMISSION_NOTICE.format(bytes=50 * 1024)
     )
+    assert cast(dict[str, JsonValue], prepared_loop_input[-2])["output"] == tail_output
     guarded_loop_text = proxy_service._response_create_text_with_size_guard(
         ResponsesRequest.model_validate({k: v for k, v in unanchored_loop_payload.items() if k != "type"}),
         include_type_field=True,
@@ -36272,6 +36275,7 @@ def test_public_size_guards_slim_audio_files_and_unanchored_pass2_and_reject_del
     )
     assert guarded_loop_text is not None
     assert len(guarded_loop_text.encode("utf-8")) <= budget
+    assert cast(dict[str, JsonValue], json.loads(guarded_loop_text)["input"][-2])["output"] == tail_output
 
     # 3. Anchored incremental delta and output-only batch are rejected with 400 payload_too_large.
     fresh_outputs: list[JsonValue] = [

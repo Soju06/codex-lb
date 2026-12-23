@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import logging
 from collections.abc import Awaitable, Callable, Iterable
+from copy import deepcopy
 from dataclasses import replace
 from typing import Any, Final, TypeVar, cast
 
@@ -438,7 +440,7 @@ def _record_http_bridge_response_output(
         ):
             request_state.response_output_items_event_invalid = True
             return
-        request_state.response_output_items_by_index[output_index] = cast(JsonValue, item)
+        request_state.response_output_items_by_index[output_index] = cast(JsonValue, deepcopy(item))
         return
     if event_type != "response.completed":
         return
@@ -511,7 +513,7 @@ def _record_http_bridge_response_output(
         request_state.response_output_items = []
         request_state.response_output_items_complete = False
         return
-    request_state.response_output_items = cast(list[JsonValue], output)
+    request_state.response_output_items = cast(list[JsonValue], deepcopy(output))
     request_state.response_output_items_complete = True
 
 
@@ -563,65 +565,6 @@ async def _update_http_bridge_operation_state(
     if not operation_id or session_id is None or owner_epoch is None or not callable(update_operation):
         return
     try:
-        response_output_items_json: str | None = None
-        response_output_items_complete = False
-        if state == "completed" and _http_bridge_transcript_capture_enabled():
-            response_output_items = list(getattr(request_state, "response_output_items", None) or [])
-            response_output_items_complete = bool(getattr(request_state, "response_output_items_complete", False))
-            request_model = getattr(request_state, "model", None)
-            request_model_class = _extract_model_class(request_model) if isinstance(request_model, str) else None
-            # The spool is the completeness fence for both capture paths.
-            # A live collector may hold items even when a durable event write
-            # failed, so the persisted payload must never be marked complete
-            # unless the durable spool itself committed every event.
-            operation = await _get_http_bridge_operation_snapshot(service, operation_id)
-            if operation is not None and not operation.event_spool_complete:
-                response_output_items = []
-                response_output_items_complete = False
-            elif not response_output_items and not getattr(request_state, "response_output_items_event_invalid", False):
-                # Some streams leave the terminal output empty and carry the
-                # canonical items in the spooled output_item.done events.
-                # Materialize that representation before persisting.
-                event_spool = await _get_http_bridge_operation_event_spool(service, operation_id)
-                if event_spool:
-                    materialized_output = materialize_output_items_from_events(event_spool)
-                    if materialized_output is not None:
-                        response_output_items = materialized_output
-                        response_output_items_complete = True
-                        _log_http_bridge_event(
-                            "complete_transcript_output_materialized",
-                            session.key,
-                            account_id=session.account.id,
-                            model=request_model,
-                            detail=f"items={len(materialized_output)}",
-                            cache_key_family=session.key.affinity_kind,
-                            model_class=request_model_class,
-                        )
-            if response_output_items_complete and response_output_items:
-                serialized = json.dumps(response_output_items, ensure_ascii=True, separators=(",", ":"))
-                if len(serialized.encode("utf-8")) <= _HTTP_BRIDGE_COMPLETE_TRANSCRIPT_MAX_BYTES:
-                    response_output_items_json = serialized
-                    _log_http_bridge_event(
-                        "complete_transcript_output_captured",
-                        session.key,
-                        account_id=session.account.id,
-                        model=request_model,
-                        detail=f"items={len(response_output_items)}",
-                        cache_key_family=session.key.affinity_kind,
-                        model_class=request_model_class,
-                    )
-                else:
-                    response_output_items_json = None
-                    response_output_items_complete = False
-                    _log_http_bridge_event(
-                        "complete_transcript_output_dropped",
-                        session.key,
-                        account_id=session.account.id,
-                        model=request_model,
-                        detail=f"bytes={len(serialized.encode('utf-8'))}",
-                        cache_key_family=session.key.affinity_kind,
-                        model_class=request_model_class,
-                    )
         marked = await update_operation(
             operation_id=operation_id,
             session_id=session_id,
@@ -629,8 +572,6 @@ async def _update_http_bridge_operation_state(
             owner_epoch=owner_epoch,
             state=state,
             response_id=response_id,
-            response_output_items_json=response_output_items_json,
-            response_output_items_complete=response_output_items_complete,
         )
         if not marked:
             remaining_budget = _remaining_http_bridge_handoff_wait_seconds(service, request_state)
@@ -650,8 +591,6 @@ async def _update_http_bridge_operation_state(
                         owner_epoch=owner_epoch,
                         state=state,
                         response_id=response_id,
-                        response_output_items_json=response_output_items_json,
-                        response_output_items_complete=response_output_items_complete,
                     )
         if marked and response_id is not None:
             request_state.operation_persisted_response_id = response_id
@@ -669,6 +608,174 @@ async def _update_http_bridge_operation_state(
             state,
             exc_info=True,
         )
+
+
+async def _persist_http_bridge_complete_transcript(
+    service: Any,
+    session: "_HTTPBridgeSession",
+    request_state: Any,
+    *,
+    operation_id: str,
+    session_id: str,
+    owner_epoch: int,
+    response_id: str | None = None,
+) -> None:
+    """Persist complete transcript output after spool finalization commits.
+
+    This helper is strictly best-effort and runs outside terminal delivery.
+    It requires a readable operation snapshot whose ``event_spool_complete`` is
+    ``True``; missing or unreadable snapshots are never treated as complete.
+    """
+    if not _http_bridge_transcript_capture_enabled():
+        return
+    update_operation = getattr(getattr(service, "_durable_bridge", None), "update_operation", None)
+    if not operation_id or not callable(update_operation):
+        return
+    try:
+        operation = await _get_http_bridge_operation_snapshot(service, operation_id)
+        if operation is None or not operation.event_spool_complete:
+            return
+        response_output_items = list(getattr(request_state, "response_output_items", None) or [])
+        response_output_items_complete = bool(getattr(request_state, "response_output_items_complete", False))
+        request_model = getattr(request_state, "model", None)
+        request_model_class = _extract_model_class(request_model) if isinstance(request_model, str) else None
+        if not response_output_items and not getattr(request_state, "response_output_items_event_invalid", False):
+            # Some streams leave the terminal output empty and carry the
+            # canonical items in the spooled output_item.done events.
+            # Materialize that representation before persisting.
+            event_spool = await _get_http_bridge_operation_event_spool(service, operation_id)
+            if event_spool:
+                materialized_output = materialize_output_items_from_events(event_spool)
+                if materialized_output is not None:
+                    response_output_items = materialized_output
+                    response_output_items_complete = True
+                    _log_http_bridge_event(
+                        "complete_transcript_output_materialized",
+                        session.key,
+                        account_id=session.account.id,
+                        model=request_model,
+                        detail=f"items={len(materialized_output)}",
+                        cache_key_family=session.key.affinity_kind,
+                        model_class=request_model_class,
+                    )
+        if not (response_output_items_complete and response_output_items):
+            return
+        serialized = json.dumps(response_output_items, ensure_ascii=True, separators=(",", ":"))
+        serialized_bytes = len(serialized.encode("utf-8"))
+        if serialized_bytes > _HTTP_BRIDGE_COMPLETE_TRANSCRIPT_MAX_BYTES:
+            _log_http_bridge_event(
+                "complete_transcript_output_dropped",
+                session.key,
+                account_id=session.account.id,
+                model=request_model,
+                detail=f"bytes={serialized_bytes}",
+                cache_key_family=session.key.affinity_kind,
+                model_class=request_model_class,
+            )
+            return
+        marked = await update_operation(
+            operation_id=operation_id,
+            session_id=session_id,
+            instance_id=_service_get_settings().http_responses_session_bridge_instance_id,
+            owner_epoch=owner_epoch,
+            state="completed",
+            response_id=response_id,
+            response_output_items_json=serialized,
+            response_output_items_complete=True,
+        )
+        if not marked:
+            remaining_budget = _remaining_http_bridge_handoff_wait_seconds(service, request_state)
+            if remaining_budget is None or remaining_budget > 0.0:
+                await _await_http_bridge_replacement_handoffs(
+                    session,
+                    timeout=remaining_budget,
+                    scheduler=scheduler_for(service),
+                )
+                refreshed_epoch = _http_bridge_operation_owner_epoch(session)
+                if isinstance(refreshed_epoch, int) and refreshed_epoch > owner_epoch:
+                    owner_epoch = refreshed_epoch
+                    marked = await update_operation(
+                        operation_id=operation_id,
+                        session_id=session_id,
+                        instance_id=_service_get_settings().http_responses_session_bridge_instance_id,
+                        owner_epoch=owner_epoch,
+                        state="completed",
+                        response_id=response_id,
+                        response_output_items_json=serialized,
+                        response_output_items_complete=True,
+                    )
+        if marked:
+            _log_http_bridge_event(
+                "complete_transcript_output_captured",
+                session.key,
+                account_id=session.account.id,
+                model=request_model,
+                detail=f"items={len(response_output_items)}",
+                cache_key_family=session.key.affinity_kind,
+                model_class=request_model_class,
+            )
+        else:
+            logger.info(
+                "HTTP bridge complete transcript capture rejected operation_id=%s",
+                operation_id,
+            )
+    except Exception:
+        logger.debug(
+            "Failed to persist HTTP bridge complete transcript operation_id=%s",
+            operation_id,
+            exc_info=True,
+        )
+
+
+def _schedule_http_bridge_complete_transcript_capture(
+    scheduler: Scheduler,
+    service: Any,
+    session: "_HTTPBridgeSession",
+    request_state: Any,
+    *,
+    operation_id: str,
+    session_id: str,
+    owner_epoch: int,
+    response_id: str | None = None,
+) -> None:
+    task = scheduler.create_task(
+        _persist_http_bridge_complete_transcript(
+            service,
+            session,
+            request_state,
+            operation_id=operation_id,
+            session_id=session_id,
+            owner_epoch=owner_epoch,
+            response_id=response_id,
+        ),
+        name=f"http-bridge-transcript-capture-{operation_id}",
+    )
+
+    def _consume_capture_task(completed: asyncio.Task[None]) -> None:
+        if completed.cancelled():
+            return
+        try:
+            completed.result()
+        except Exception:
+            logger.debug(
+                "Detached HTTP bridge transcript capture task failed operation_id=%s",
+                operation_id,
+                exc_info=True,
+            )
+
+    task.add_done_callback(_consume_capture_task)
+
+
+def _callable_accepts_kwarg(func: Callable[..., Any], name: str) -> bool:
+    try:
+        parameters = inspect.signature(func).parameters
+    except (TypeError, ValueError):
+        return False
+    parameter = parameters.get(name)
+    return parameter is not None and parameter.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+        inspect.Parameter.KEYWORD_ONLY,
+    )
 
 
 def _http_bridge_operation_state_for_event(event_type: str | None) -> str | None:
@@ -963,13 +1070,29 @@ async def _persist_http_bridge_operation_event(
             expected_response_id = expected_response_ids[0] if expected_response_ids else None
             alternate_expected_response_id = expected_response_ids[1] if len(expected_response_ids) > 1 else None
             response_id = _websocket_downstream_response_id(request_state)
+            capture_enabled = terminal_state == "completed" and _http_bridge_transcript_capture_enabled()
+            batcher_accepts_finalized_callback = _callable_accepts_kwarg(append_terminal_batch, "on_spool_finalized")
+
+            async def _capture_after_spool_finalized(finalized_owner_epoch: int) -> None:
+                await _persist_http_bridge_complete_transcript(
+                    service,
+                    session,
+                    request_state,
+                    operation_id=operation_id,
+                    session_id=session_id,
+                    owner_epoch=finalized_owner_epoch,
+                    response_id=response_id,
+                )
 
             async def _invoke_append_terminal_batch(epoch: int) -> Any:
+                optional_kwargs: dict[str, Any] = {
+                    "await_handoff": lambda: _await_http_bridge_replacement_handoffs(session),
+                }
+                if capture_enabled and batcher_accepts_finalized_callback:
+                    optional_kwargs["on_spool_finalized"] = _capture_after_spool_finalized
                 return await _call_with_supported_optional_kwargs(
                     append_terminal_batch,
-                    optional_kwargs={
-                        "await_handoff": lambda: _await_http_bridge_replacement_handoffs(session),
-                    },
+                    optional_kwargs=optional_kwargs,
                     operation_id=operation_id,
                     session_id=session_id,
                     instance_id=instance_id,
@@ -1057,18 +1180,6 @@ async def _persist_http_bridge_operation_event(
                     persisted = bool(append_result)
             if not persisted:
                 logger.info("HTTP bridge terminal event spool became incomplete operation_id=%s", operation_id)
-            if persisted and terminal_state is not None and _http_bridge_transcript_capture_enabled():
-                # The terminal append is the spool completeness fence. Only
-                # after it commits may the collected output be persisted as
-                # a complete transcript; a failed or dropped append never
-                # reaches the transcript columns.
-                await _update_http_bridge_operation_state(
-                    service,
-                    session,
-                    request_state,
-                    state=terminal_state,
-                    response_id=response_id,
-                )
             settlement_required = bool(getattr(append_result, "settlement_required", False))
             if settlement_required:
                 terminal_enqueued, delivery_cancellation = await enqueue_terminal_delivery_deferring_cancellation()
@@ -1079,6 +1190,17 @@ async def _persist_http_bridge_operation_event(
                     deferred_cancellation = deferred_cancellation or delivery_cancellation
                 barrier_cancellation = await release_terminal_delivery_barrier()
                 deferred_cancellation = deferred_cancellation or barrier_cancellation
+            if persisted and capture_enabled and not batcher_accepts_finalized_callback:
+                _schedule_http_bridge_complete_transcript_capture(
+                    scheduler,
+                    service,
+                    session,
+                    request_state,
+                    operation_id=operation_id,
+                    session_id=session_id,
+                    owner_epoch=owner_epoch,
+                    response_id=response_id,
+                )
             if settlement_required:
                 settle_terminal_batch = getattr(batcher, "settle_terminal_event", None)
 
@@ -1150,13 +1272,25 @@ async def _persist_http_bridge_operation_event(
         if not persisted:
             logger.info("HTTP bridge operation event spool became incomplete operation_id=%s", operation_id)
         if terminal and terminal_state is not None:
+            terminal_response_id = _websocket_downstream_response_id(request_state)
             await _update_http_bridge_operation_state(
                 service,
                 session,
                 request_state,
                 state=terminal_state,
-                response_id=_websocket_downstream_response_id(request_state),
+                response_id=terminal_response_id,
             )
+            if persisted and terminal_state == "completed" and _http_bridge_transcript_capture_enabled():
+                _schedule_http_bridge_complete_transcript_capture(
+                    scheduler,
+                    service,
+                    session,
+                    request_state,
+                    operation_id=operation_id,
+                    session_id=session_id,
+                    owner_epoch=owner_epoch,
+                    response_id=terminal_response_id,
+                )
         return False
     except Exception:
         # The upstream result is still delivered. A reconnect can only replay

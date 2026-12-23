@@ -17,6 +17,7 @@ from app.core.clients.proxy import ProxyResponseError
 from app.core.utils.time import utcnow
 from app.db.models import (
     Base,
+    HttpBridgeOperationRecord,
     HttpBridgeSessionAlias,
     HttpBridgeSessionRecord,
     HttpBridgeSessionState,
@@ -4229,3 +4230,73 @@ async def test_durable_bridge_latest_turn_state_fallback_fails_closed_on_ambiguo
         )
 
     assert exc_info.value.status_code == 502
+
+
+@pytest.mark.asyncio
+async def test_update_operation_refuses_transcript_capture_when_spool_incomplete(
+    coordinator: DurableBridgeSessionCoordinator,
+    async_session_factory,
+) -> None:
+    claim = await coordinator.claim_live_session(
+        session_key_kind="thread_header",
+        session_key_value="thread-spool-fence",
+        api_key_id="key-1",
+        instance_id="instance-a",
+        owner_process_epoch="test-process",
+        lease_ttl_seconds=120.0,
+        account_id="acc-spool-fence",
+        model="gpt-5.4",
+        service_tier=None,
+        latest_turn_state="turn-spool-fence",
+        latest_response_id=None,
+        allow_takeover=True,
+    )
+    async with async_session_factory() as db:
+        repo = DurableBridgeRepository(db)
+        await repo.record_operation(
+            operation_id="op-spool-fence",
+            session_id=claim.session_id,
+            instance_id="instance-a",
+            owner_epoch=claim.owner_epoch,
+            request_fingerprint="fp-spool-fence",
+            account_id="acc-spool-fence",
+            model="gpt-5.4",
+            parent_response_id=None,
+        )
+        # Spool starts incomplete; repository must refuse transcript writes.
+        refused = await repo.update_operation(
+            operation_id="op-spool-fence",
+            session_id=claim.session_id,
+            instance_id="instance-a",
+            owner_epoch=claim.owner_epoch,
+            state="completed",
+            response_id="resp-spool-fence",
+            response_output_items_json='[{"id":"msg_1","type":"message"}]',
+            response_output_items_complete=True,
+        )
+        assert refused is False
+        row = await db.get(HttpBridgeOperationRecord, "op-spool-fence", populate_existing=True)
+        assert row is not None
+        assert row.response_output_items_json is None
+        assert row.response_output_items_complete is False
+        assert row.transcript_version == 0
+
+        # Once the spool is finalized complete, the same write succeeds.
+        row.event_spool_complete = True
+        await db.commit()
+        accepted = await repo.update_operation(
+            operation_id="op-spool-fence",
+            session_id=claim.session_id,
+            instance_id="instance-a",
+            owner_epoch=claim.owner_epoch,
+            state="completed",
+            response_id="resp-spool-fence",
+            response_output_items_json='[{"id":"msg_1","type":"message"}]',
+            response_output_items_complete=True,
+        )
+        assert accepted is True
+        refreshed = await db.get(HttpBridgeOperationRecord, "op-spool-fence", populate_existing=True)
+        assert refreshed is not None
+        assert refreshed.response_output_items_json == '[{"id":"msg_1","type":"message"}]'
+        assert refreshed.response_output_items_complete is True
+        assert refreshed.transcript_version == 1

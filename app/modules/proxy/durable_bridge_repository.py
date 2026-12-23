@@ -3360,23 +3360,21 @@ class DurableBridgeRepository:
             values: dict[str, object] = {"state": state, "updated_at": utcnow()}
             if response_id is not None:
                 values["response_id"] = response_id
+            where_clauses = [
+                HttpBridgeOperationRecord.operation_id == operation_id,
+                HttpBridgeOperationRecord.session_id == session_id,
+                HttpBridgeOperationRecord.state != "abandoned",
+            ]
             if response_output_items_json is not None:
-                # The terminal append is the spool completeness fence: the
-                # gated capture writer only reaches this path after the
-                # terminal SSE block committed, so a persisted payload is
-                # always marked version 1 and carries its own completeness
-                # flag rather than an unconditional ``true``.
+                # The spool completeness fence is enforced at the database write
+                # boundary so a transcript payload can never be persisted onto a
+                # row whose event spool is not finalized and complete.
+                where_clauses.append(HttpBridgeOperationRecord.event_spool_complete.is_(True))
                 values["response_output_items_json"] = response_output_items_json
                 values["response_output_items_complete"] = response_output_items_complete
                 values["transcript_version"] = 1
             result = await self._session.execute(
-                update(HttpBridgeOperationRecord)
-                .where(
-                    HttpBridgeOperationRecord.operation_id == operation_id,
-                    HttpBridgeOperationRecord.session_id == session_id,
-                    HttpBridgeOperationRecord.state != "abandoned",
-                )
-                .values(**values)
+                update(HttpBridgeOperationRecord).where(*where_clauses).values(**values)
             )
             await self._session.commit()
         return bool(getattr(result, "rowcount", 0))

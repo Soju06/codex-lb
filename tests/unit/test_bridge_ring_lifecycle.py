@@ -5357,8 +5357,28 @@ async def test_update_operation_persists_gated_transcript_capture(
         assert row.response_output_items_json is None
         assert row.response_output_items_complete is False
 
-        # The gated capture write.
+        # The gated capture write is refused until the spool is finalized complete.
         items_json = json.dumps([{"id": "msg_1", "type": "message"}], ensure_ascii=True, separators=(",", ":"))
+        refused = await repository.update_operation(
+            operation_id=operation_id,
+            session_id=claim.id,
+            instance_id="inst-capture",
+            owner_epoch=claim.owner_epoch,
+            state="completed",
+            response_id="resp-capture",
+            response_output_items_json=items_json,
+            response_output_items_complete=True,
+        )
+        assert refused is False
+        row = await session.get(HttpBridgeOperationRecord, operation_id)
+        assert row is not None
+        assert row.transcript_version == 0
+        assert row.response_output_items_json is None
+        assert row.response_output_items_complete is False
+
+        # Once the spool is finalized complete, the gated capture write succeeds.
+        row.event_spool_complete = True
+        await session.commit()
         updated = await repository.update_operation(
             operation_id=operation_id,
             session_id=claim.id,

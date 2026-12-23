@@ -129,6 +129,7 @@ class _ApiKeyUsageMixin:
         request_model: str | None,
         request_service_tier: str | None,
         request_usage_budget: ApiKeyRequestUsageBudget | None = None,
+        request_model_priced: bool | None = None,
     ) -> ApiKeyUsageReservationData | None:
         if api_key is None:
             return None
@@ -143,6 +144,7 @@ class _ApiKeyUsageMixin:
                         request_model=request_model,
                         request_service_tier=request_service_tier,
                         request_usage_budget=request_usage_budget,
+                        request_model_priced=request_model_priced,
                     )
                 except ApiKeyRateLimitExceededError as exc:
                     message = f"{exc}. Usage resets at {exc.reset_at.isoformat()}Z."

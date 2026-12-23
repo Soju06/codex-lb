@@ -116,10 +116,12 @@ from app.modules.api_keys.service import (
     ApiKeyInvalidError,
     ApiKeysService,
 )
+from app.modules.model_sources.catalog import source_model_is_priced
 from app.modules.model_sources.selection import (
     ResponsesModelSourceOwnership,
     effective_model_for_api_key,
     resolve_responses_model_source_ownership,
+    select_responses_model_source,
 )
 from app.modules.proxy._service.api_key_usage import (
     _API_KEY_RESERVATION_HEARTBEAT_SECONDS as _API_KEY_RESERVATION_HEARTBEAT_SECONDS,
@@ -3915,13 +3917,31 @@ class _WebSocketMixin:
                 client_metadata=client_metadata,
             ),
         )
-        reservation = await proxy._reserve_websocket_api_key_usage(
-            refreshed_api_key,
-            request_model=responses_payload.model,
-            request_service_tier=_facade()._normalize_service_tier_value(
+        request_model_priced: bool | None = None
+        if refreshed_api_key is not None and not source_route_excluded and responses_payload.model:
+            try:
+                selected_source = await select_responses_model_source(
+                    responses_payload.model,
+                    refreshed_api_key,
+                    raw_model=raw_source_model,
+                    require_streaming=True,
+                )
+            except Exception:
+                selected_source = None
+            if selected_source is not None:
+                request_model_priced = source_model_is_priced(selected_source[0], selected_source[1])
+        reserve_kwargs: dict[str, Any] = {
+            "request_model": responses_payload.model,
+            "request_service_tier": _facade()._normalize_service_tier_value(
                 dict(responses_payload.to_payload()).get("service_tier")
             ),
-            request_usage_budget=estimate_api_key_request_usage(responses_payload),
+            "request_usage_budget": estimate_api_key_request_usage(responses_payload),
+        }
+        if request_model_priced is not None:
+            reserve_kwargs["request_model_priced"] = request_model_priced
+        reservation = await proxy._reserve_websocket_api_key_usage(
+            refreshed_api_key,
+            **reserve_kwargs,
         )
         try:
             request_state, text_data = proxy._prepare_response_bridge_request_state(

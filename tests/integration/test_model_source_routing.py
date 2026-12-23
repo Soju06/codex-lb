@@ -299,6 +299,88 @@ async def test_source_audio_transcription_bills_by_duration(async_client, source
 
 
 @pytest.mark.asyncio
+async def test_pool_share_audio_only_transcription_rejects_missing_duration(async_client, source_upstream):
+    await _enable_api_key_auth(async_client)
+    return_duration = True
+
+    async def transcribe(_request: web.Request) -> web.Response:
+        if return_duration:
+            return web.json_response({"text": "ok", "duration": 60.0})
+        return web.json_response(
+            {
+                "text": "no-duration",
+                "usage": {"type": "tokens", "input_tokens": 100, "output_tokens": 20},
+            }
+        )
+
+    base_url = await source_upstream(transcribe)
+    async with SessionLocal() as session:
+        session.add(
+            Account(
+                id="pool-audio-acc",
+                email="pool-audio@example.com",
+                plan_type="plus",
+                access_token_encrypted=b"enc-access",
+                refresh_token_encrypted=b"enc-refresh",
+                id_token_encrypted=b"enc-id",
+                last_refresh=utcnow(),
+                status=AccountStatus.ACTIVE,
+            )
+        )
+        await session.commit()
+    model = "whisper-audio-only"
+    source_id = await _create_model_source(
+        async_client,
+        name="asr-audio-only",
+        model=model,
+        base_url=base_url,
+        supports_audio_transcriptions=True,
+        audio_per_minute=0.30,
+    )
+    created = await async_client.post(
+        "/api/api-keys/",
+        json={
+            "name": "asr-pool-key",
+            "assignedSourceIds": [source_id],
+            "limits": [
+                {
+                    "limitType": "cost_usd",
+                    "limitWindow": "7d",
+                    "maxValue": 1_000_000,
+                    "poolShare": {"percent": 100, "capacityByPlan": {"plus": 1_000_000}},
+                },
+            ],
+        },
+    )
+    assert created.status_code == 200
+    key = created.json()["key"]
+    key_id = created.json()["id"]
+
+    ok_resp = await async_client.post(
+        "/v1/audio/transcriptions",
+        headers={"Authorization": f"Bearer {key}"},
+        data={"model": model},
+        files={"file": ("sample.wav", b"\x01\x02", "audio/wav")},
+    )
+    assert ok_resp.status_code == 200
+
+    return_duration = False
+    err_resp = await async_client.post(
+        "/v1/audio/transcriptions",
+        headers={"Authorization": f"Bearer {key}"},
+        data={"model": model},
+        files={"file": ("sample.wav", b"\x01\x02", "audio/wav")},
+    )
+    assert err_resp.status_code == 502
+    assert err_resp.json()["error"]["code"] == "usage_unavailable"
+
+    async with SessionLocal() as session:
+        limits = await ApiKeysRepository(session).get_limits_by_key(key_id)
+        assert len(limits) == 1
+        assert limits[0].current_value == 300_000
+
+
+@pytest.mark.asyncio
 async def test_source_audio_transcription_text_response_passes_through(async_client, source_upstream):
     async def transcribe_text(_request: web.Request) -> web.Response:
         return web.Response(status=200, text="hello plain text", content_type="text/plain")

@@ -5432,7 +5432,10 @@ async def _source_audio_transcription_response(
     else:
         settle_usage = result.usage
         cost_override = None
-        if result.usage is None and _reservation_requires_usage(reservation):
+        audio_only_without_token_pricing = not source_model_is_priced(
+            source, model, include_audio=False
+        ) and source_model_is_priced(source, model, include_audio=True)
+        if (result.usage is None or audio_only_without_token_pricing) and _reservation_requires_usage(reservation):
             await _release_reservation(reservation)
             error = openai_error(
                 "usage_unavailable",

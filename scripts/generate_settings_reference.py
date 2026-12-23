@@ -116,7 +116,10 @@ _PROCESS_ENV_CONVENTIONS: tuple[tuple[str, str], ...] = (
     ),
     (
         "`HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `WS_PROXY`, `WSS_PROXY`, `NO_PROXY` (and lowercase)",
-        "Outbound proxy conventions honored by httpx/aiohttp/websockets for upstream egress.",
+        "Outbound proxy conventions honored by httpx/aiohttp/websockets for upstream egress. "
+        "Use an HTTP proxy URL in `WSS_PROXY` for aiohttp HTTP-to-WSS streaming. "
+        "The direct `websockets` path also accepts a SOCKS URL in `WSS_PROXY`. "
+        "aiohttp uses a separate SOCKS connector when configured (for example, via `SOCKS_PROXY`).",
     ),
     (
         "`REQUEST_METHOD`",

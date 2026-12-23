@@ -10166,7 +10166,7 @@ async def test_http_bridge_batched_terminal_state_write_is_skipped_when_append_f
         del args
         order.append("state")
 
-    monkeypatch.setattr(http_bridge_upstream_events_module, "_update_http_bridge_operation_state", update_state)
+    monkeypatch.setattr(http_bridge_upstream_events_module, "_persist_http_bridge_complete_transcript", update_state)
     service._http_bridge_operation_event_batcher = cast(
         Any,
         SimpleNamespace(
@@ -10183,6 +10183,7 @@ async def test_http_bridge_batched_terminal_state_write_is_skipped_when_append_f
         terminal=True,
         terminal_state="completed",
     )
+    await asyncio.sleep(0)
 
     # A failed terminal append never reaches the transcript write.
     assert order == ["terminal"]
@@ -10645,6 +10646,29 @@ async def test_capture_deep_copies_canonical_output_item_before_mutation(
             "arguments": '{"tool_uses":[{"recipient_name":"functions.exec_command"}]}',
         }
     ]
+
+
+@pytest.mark.asyncio
+async def test_capture_rejects_terminal_only_assistant_message_missing_id(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _enable_capture(monkeypatch, enabled=True)
+    request_state = _make_capture_request_state("capture-terminal-missing-id")
+    http_bridge_upstream_events_module._record_http_bridge_response_output(
+        request_state,
+        event_type="response.completed",
+        payload={
+            "type": "response.completed",
+            "response": {
+                "id": "resp_1",
+                "output": [{"type": "message", "role": "assistant", "content": []}],
+            },
+        },
+    )
+
+    assert request_state.response_output_items == []
+    assert request_state.response_output_items_complete is False
+    assert request_state.response_output_items_event_invalid is True
 
 
 @pytest.mark.asyncio

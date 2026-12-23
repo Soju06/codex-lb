@@ -15,14 +15,38 @@ from app.modules.proxy.complete_transcript import (
 
 
 def test_terminal_output_is_valid_accepts_object_response_with_list_output() -> None:
-    assert terminal_output_is_valid({"id": "resp_1", "output": [{"type": "message"}]})
+    assert terminal_output_is_valid({"id": "resp_1", "output": [{"id": "msg_1", "type": "message"}]})
     assert terminal_output_is_valid({"id": "resp_1"})
     assert terminal_output_is_valid({})
+    assert not terminal_output_is_valid({"id": "resp_1", "output": [{"type": "message", "role": "assistant"}]})
     assert not terminal_output_is_valid(None)
     assert not terminal_output_is_valid([])
     assert not terminal_output_is_valid({"output": None})
     assert not terminal_output_is_valid({"output": {}})
     assert not terminal_output_is_valid({"output": ["not-an-object"]})
+
+
+def test_materialize_rejects_terminal_only_assistant_message_missing_id() -> None:
+    missing_id = _spool_event(
+        {
+            "type": "response.completed",
+            "response": {"id": "resp_1", "output": [{"type": "message", "role": "assistant", "content": []}]},
+        }
+    )
+    with_id = _spool_event(
+        {
+            "type": "response.completed",
+            "response": {
+                "id": "resp_1",
+                "output": [{"id": "msg_1", "type": "message", "role": "assistant", "content": []}],
+            },
+        }
+    )
+
+    assert materialize_output_items_from_events([missing_id]) is None
+    assert materialize_output_items_from_events([with_id]) == [
+        {"id": "msg_1", "type": "message", "role": "assistant", "content": []}
+    ]
 
 
 def _spool_event(payload: JsonValue) -> str:

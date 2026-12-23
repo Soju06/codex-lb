@@ -159,7 +159,9 @@ def terminal_output_is_valid(response: JsonValue) -> bool:
     if "output" not in response:
         return True
     output = response["output"]
-    return isinstance(output, list) and all(isinstance(item, dict) for item in output)
+    return isinstance(output, list) and all(
+        isinstance(item, dict) and output_item_identity_is_valid(output_item_identity(item)) for item in output
+    )
 
 
 def materialize_output_items_from_events(events: Iterable[str]) -> list[JsonValue] | None:

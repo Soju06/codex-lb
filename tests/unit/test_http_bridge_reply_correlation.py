@@ -20,7 +20,7 @@ from tests.unit.test_proxy_http_bridge import _make_bridge_session
 pytestmark = pytest.mark.unit
 
 
-def _request(name: str) -> proxy_service._WebSocketRequestState:
+def _request(name: str) -> Any:
     return proxy_service._WebSocketRequestState(
         request_id=name,
         model="gpt-6-luna",

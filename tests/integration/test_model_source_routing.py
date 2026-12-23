@@ -17,7 +17,7 @@ from app.core.clients import http as http_module
 from app.core.clients.http import get_http_client
 from app.core.utils.sse import parse_sse_data_json
 from app.core.utils.time import utcnow
-from app.db.models import ApiKeyUsageReservation, RequestLog
+from app.db.models import Account, AccountStatus, ApiKeyUsageReservation, RequestLog
 from app.db.session import SessionLocal
 from app.modules.api_keys.repository import ApiKeysRepository
 from app.modules.api_keys.service import ApiKeyData, ApiKeysService, ApiKeyUsageReservationData
@@ -1292,6 +1292,98 @@ async def test_source_usage_settles_cost_from_source_pricing(async_client, sourc
         assert latest_log is not None
         assert latest_log.model_source_id == source_id
         assert latest_log.cost_usd == pytest.approx(expected_cost_usd)
+
+
+@pytest.mark.asyncio
+async def test_pool_share_cost_honors_selected_source_pricing(async_client, source_upstream):
+    await _enable_api_key_auth(async_client)
+
+    async def completion(request: web.Request) -> web.Response:
+        body = await request.json()
+        return web.json_response(
+            {
+                "id": "chatcmpl_pool_source",
+                "object": "chat.completion",
+                "created": 1,
+                "model": body["model"],
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "ok"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 100,
+                    "completion_tokens": 50,
+                    "total_tokens": 150,
+                },
+            }
+        )
+
+    base_url = await source_upstream(completion)
+    async with SessionLocal() as session:
+        session.add(
+            Account(
+                id="pool-source-acc",
+                email="pool-source@example.com",
+                plan_type="plus",
+                access_token_encrypted=b"enc-access",
+                refresh_token_encrypted=b"enc-refresh",
+                id_token_encrypted=b"enc-id",
+                last_refresh=utcnow(),
+                status=AccountStatus.ACTIVE,
+            )
+        )
+        await session.commit()
+    priced_source_id = await _create_model_source(
+        async_client,
+        name="pool-priced",
+        model="priced-source-only",
+        base_url=base_url,
+        input_per_1m=2.0,
+        output_per_1m=10.0,
+    )
+    unpriced_source_id = await _create_model_source(
+        async_client,
+        name="pool-unpriced",
+        model="gpt-5",
+        base_url=base_url,
+    )
+    rule = {
+        "limitType": "cost_usd",
+        "limitWindow": "7d",
+        "maxValue": 1_000_000,
+        "poolShare": {"percent": 100, "capacityByPlan": {"plus": 1_000_000}},
+    }
+    priced_key = (
+        await async_client.post(
+            "/api/api-keys/",
+            json={"name": "pool-priced-key", "assignedSourceIds": [priced_source_id], "limits": [rule]},
+        )
+    ).json()["key"]
+    unpriced_key = (
+        await async_client.post(
+            "/api/api-keys/",
+            json={"name": "pool-unpriced-key", "assignedSourceIds": [unpriced_source_id], "limits": [rule]},
+        )
+    ).json()["key"]
+
+    priced_resp = await async_client.post(
+        "/v1/chat/completions",
+        headers={"Authorization": f"Bearer {priced_key}"},
+        json={"model": "priced-source-only", "messages": [{"role": "user", "content": "hi"}]},
+    )
+    assert priced_resp.status_code == 200
+
+    # Even though "gpt-5" exists in the global OpenAI catalog, the selected source has no rates.
+    unpriced_resp = await async_client.post(
+        "/v1/chat/completions",
+        headers={"Authorization": f"Bearer {unpriced_key}"},
+        json={"model": "gpt-5", "messages": [{"role": "user", "content": "hi"}]},
+    )
+    assert unpriced_resp.status_code == 429
+    assert "priced model" in unpriced_resp.text
 
 
 @pytest.mark.asyncio

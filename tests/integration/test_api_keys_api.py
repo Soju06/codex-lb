@@ -5796,6 +5796,59 @@ async def test_pool_share_cost_uses_eligible_plans_and_rejects_unpriced_models(a
 
 
 @pytest.mark.asyncio
+async def test_pool_share_cost_exempts_metadata_requests_and_honors_explicit_price_flag(async_client):
+    await _import_account(async_client, "meta-a", "meta-a@example.com")
+    rule = {
+        "limitType": "cost_usd",
+        "limitWindow": "7d",
+        "maxValue": 1000,
+        "poolShare": {"percent": 100, "capacityByPlan": {"plus": 100}},
+    }
+    key = (await async_client.post("/api/api-keys/", json={"name": "meta-cost", "limits": [rule]})).json()
+    async with SessionLocal() as session:
+        service = ApiKeysService(ApiKeysRepository(session))
+
+        # File metadata requests use synthetic unpriced model names and must pass while under ceiling.
+        for model in ("files-create", "files-finalize"):
+            meta_reservation = await service.enforce_limits_for_request(
+                key["id"],
+                request_model=model,
+                request_is_metadata=True,
+            )
+            assert meta_reservation is not None
+            await service.release_usage_reservation(meta_reservation.reservation_id)
+
+        # Explicit source-pricing authority overrides the global OpenAI catalog in both directions.
+        source_priced = await service.enforce_limits_for_request(
+            key["id"],
+            request_model="custom-source-model",
+            request_model_priced=True,
+        )
+        assert source_priced is not None
+        await service.release_usage_reservation(source_priced.reservation_id)
+
+        with pytest.raises(ApiKeyRateLimitExceededError, match="priced model"):
+            await service.enforce_limits_for_request(
+                key["id"],
+                request_model="gpt-5",
+                request_model_priced=False,
+            )
+
+        # Metadata requests remain blocked once the cost ceiling is exhausted.
+        spending = await service.enforce_limits_for_request(key["id"], request_model="gpt-5")
+        assert spending is not None
+        await service.finalize_usage_reservation(
+            spending.reservation_id, model="gpt-5", input_tokens=20, output_tokens=0, cost_microdollars=100
+        )
+        with pytest.raises(ApiKeyRateLimitExceededError):
+            await service.enforce_limits_for_request(
+                key["id"],
+                request_model="files-create",
+                request_is_metadata=True,
+            )
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("policy_mode", ["enforced", "allowed"])
 async def test_api_key_persistent_normalizes_configuration_update_to_disabled_on_wire(
     async_client,

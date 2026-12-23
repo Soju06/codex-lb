@@ -929,6 +929,7 @@ class ApiKeysService:
         request_service_tier: str | None = None,
         request_usage_budget: ApiKeyRequestUsageBudget | None = None,
         request_is_metadata: bool = False,
+        request_model_priced: bool | None = None,
     ) -> ApiKeyUsageReservationData | None:
         for attempt in range(_SQLITE_BUSY_RETRY_ATTEMPTS):
             try:
@@ -938,6 +939,7 @@ class ApiKeysService:
                     request_service_tier=request_service_tier,
                     request_usage_budget=request_usage_budget,
                     request_is_metadata=request_is_metadata,
+                    request_model_priced=request_model_priced,
                 )
             except OperationalError as exc:
                 await self._repository.rollback()
@@ -973,6 +975,7 @@ class ApiKeysService:
         request_service_tier: str | None,
         request_usage_budget: ApiKeyRequestUsageBudget | None,
         request_is_metadata: bool,
+        request_model_priced: bool | None,
     ) -> ApiKeyUsageReservationData | None:
         now = utcnow()
         async with sqlite_writer_section():
@@ -1000,12 +1003,18 @@ class ApiKeysService:
                     if (
                         limit.pool_share is not None
                         and limit.limit_type == LimitType.COST_USD
+                        and not request_is_metadata
                         and request_model
-                        and get_pricing_for_model(request_model) is None
                     ):
-                        raise ApiKeyRateLimitExceededError(
-                            message="Pool share requires a priced model", reset_at=limit.reset_at
+                        is_priced = (
+                            request_model_priced
+                            if request_model_priced is not None
+                            else get_pricing_for_model(request_model) is not None
                         )
+                        if not is_priced:
+                            raise ApiKeyRateLimitExceededError(
+                                message="Pool share requires a priced model", reset_at=limit.reset_at
+                            )
                     if limit.current_value >= ceiling:
                         raise _rate_limit_exceeded_error(limit)
                     reserve_delta = 0

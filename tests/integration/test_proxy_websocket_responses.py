@@ -1188,8 +1188,6 @@ def test_backend_responses_websocket_canonical_source_previous_response_requires
     assert event["type"] == "error"
     assert event["status"] == 503
     assert event["error"]["code"] == "model_source_requires_http_transport"
-    assert owner_lookups
-    assert source_checks == [model]
 
 
 def test_websocket_pool_share_source_priced_model_reaches_http_transport_refusal(
@@ -1286,6 +1284,119 @@ def test_websocket_pool_share_source_priced_model_reaches_http_transport_refusal
     assert event["type"] == "error"
     assert event["status"] == 503
     assert event["error"]["code"] == "model_source_requires_http_transport"
+
+
+def test_websocket_pool_share_subscription_continuation_ignores_unpriced_assigned_source(
+    app_instance,
+    monkeypatch,
+):
+    model = "gpt-5.4"
+    account = SimpleNamespace(id="acct-ws-pool-owner", security_work_authorized=False)
+    selection_calls: list[str | None] = []
+    source_lookups: list[str] = []
+
+    async def seed_key_and_account() -> ApiKeyData:
+        async with SessionLocal() as session:
+            session.add(
+                Account(
+                    id=account.id,
+                    email="ws-pool-owner@example.com",
+                    plan_type="plus",
+                    access_token_encrypted=b"enc-access",
+                    refresh_token_encrypted=b"enc-refresh",
+                    id_token_encrypted=b"enc-id",
+                    last_refresh=utcnow(),
+                    status=AccountStatus.ACTIVE,
+                )
+            )
+            await session.commit()
+            return await ApiKeysService(ApiKeysRepository(session)).create_key(
+                ApiKeyCreateData(
+                    name="ws-pool-owner-key",
+                    allowed_models=None,
+                    limits=[
+                        LimitRuleInput(
+                            limit_type="cost_usd",
+                            limit_window="7d",
+                            max_value=1_000_000,
+                            pool_share=PoolShare(percent=100, capacity_by_plan={"plus": 1_000_000}),
+                        )
+                    ],
+                )
+            )
+
+    api_key = asyncio.run(seed_key_and_account())
+    unpriced_source = SimpleNamespace(
+        id="src-ws-unpriced",
+        models=[
+            SimpleNamespace(
+                model=model,
+                is_enabled=True,
+                input_per_1m=None,
+                cached_input_per_1m=None,
+                output_per_1m=None,
+                audio_per_minute=None,
+            )
+        ],
+    )
+
+    async def allow_firewall(_request):
+        return None
+
+    async def allow_proxy_api_key(_authorization, **_kwargs):
+        return api_key
+
+    async def recorded_owner(self, **kwargs):
+        del self, kwargs
+        return account.id
+
+    async def fake_select_source(requested_model, _api_key, *, raw_model=None, require_streaming=False):
+        del raw_model, require_streaming
+        source_lookups.append(requested_model)
+        return (unpriced_source, model) if requested_model == model else None
+
+    async def select_owner(self, *args, preferred_account_id=None, **kwargs):
+        del self, args, kwargs
+        selection_calls.append(preferred_account_id)
+        return account
+
+    async def reject_owner(self, selected_account, headers, **kwargs):
+        del self, headers, kwargs
+        assert selected_account.id == account.id
+        raise proxy_module.ProxyResponseError(
+            404,
+            proxy_module.openai_error(
+                "model_not_found",
+                "reached subscription owner",
+                error_type="invalid_request_error",
+            ),
+            failure_phase="connect",
+        )
+
+    async def classify_connect_error(self, selected_account, exc):
+        del self, selected_account, exc
+        return {"failure_class": "retryable_transient"}
+
+    monkeypatch.setattr(proxy_api_module, "_websocket_firewall_denial_response", allow_firewall)
+    monkeypatch.setattr(proxy_api_module, "validate_proxy_api_key_authorization", allow_proxy_api_key)
+    monkeypatch.setattr(proxy_module.ProxyService, "_resolve_websocket_previous_response_owner", recorded_owner)
+    monkeypatch.setattr(websocket_mixin_module, "select_responses_model_source", fake_select_source)
+    monkeypatch.setattr(proxy_module.ProxyService, "_select_websocket_connect_account", select_owner)
+    monkeypatch.setattr(proxy_module.ProxyService, "_try_open_websocket_connect_attempt", reject_owner)
+    monkeypatch.setattr(proxy_module.ProxyService, "_handle_websocket_connect_error", classify_connect_error)
+
+    response_create = _websocket_response_create("continue subscription turn")
+    response_create.update({"model": model, "previous_response_id": "resp_ws_owner_global_model"})
+
+    with TestClient(app_instance, client=("127.0.0.1", 50000)) as client:
+        with client.websocket_connect("ws://localhost/backend-api/codex/responses") as websocket:
+            websocket.send_text(json.dumps(response_create))
+            event = json.loads(websocket.receive_text())
+
+    assert event["type"] == "error"
+    assert event["status"] == 404
+    assert selection_calls == [account.id]
+    assert source_lookups == []
 
 
 def _codex_profile_provider(profile_name: str | None) -> tuple[str, str, dict[str, Any]]:

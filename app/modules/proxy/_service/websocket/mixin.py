@@ -102,6 +102,7 @@ from app.core.resilience.toggles import bind_resilience_toggles, current_resilie
 from app.core.types import JsonValue
 from app.core.upstream_proxy import UpstreamProxyRouteError
 from app.core.usage.logs import CANCELLED_STATUS, CONTROLLED_INTERRUPTION_ERROR_CODE
+from app.core.usage.pricing import get_pricing_for_model
 from app.core.utils.request_id import get_request_id, reset_request_id, set_request_id
 from app.core.utils.sse import CODEX_KEEPALIVE_FRAME as CODEX_KEEPALIVE_FRAME  # noqa: F401
 from app.core.utils.sse import format_sse_event
@@ -3918,7 +3919,12 @@ class _WebSocketMixin:
             ),
         )
         request_model_priced: bool | None = None
-        if refreshed_api_key is not None and not source_route_excluded and responses_payload.model:
+        if (
+            refreshed_api_key is not None
+            and not source_route_excluded
+            and responses_payload.model
+            and get_pricing_for_model(responses_payload.model) is None
+        ):
             try:
                 selected_source = await select_responses_model_source(
                     responses_payload.model,
@@ -3928,8 +3934,8 @@ class _WebSocketMixin:
                 )
             except Exception:
                 selected_source = None
-            if selected_source is not None:
-                request_model_priced = source_model_is_priced(selected_source[0], selected_source[1])
+            if selected_source is not None and source_model_is_priced(selected_source[0], selected_source[1]):
+                request_model_priced = True
         reserve_kwargs: dict[str, Any] = {
             "request_model": responses_payload.model,
             "request_service_tier": _facade()._normalize_service_tier_value(

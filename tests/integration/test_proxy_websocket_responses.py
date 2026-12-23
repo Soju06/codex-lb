@@ -1500,6 +1500,157 @@ def test_websocket_pool_share_subscription_continuation_rejects_uncataloged_sour
     assert asyncio.run(reservation_statuses()) == ["released"]
 
 
+def test_websocket_pool_share_reused_subscription_socket_rejects_uncataloged_source_priced_model(
+    app_instance,
+    monkeypatch,
+):
+    model = "source-only-priced-ws-reused-model"
+    account = SimpleNamespace(
+        id="acct-ws-pool-reused-veto",
+        email="ws-pool-reused-veto@example.com",
+        plan_type="plus",
+        status=AccountStatus.ACTIVE,
+        security_work_authorized=False,
+    )
+    fake_upstream = _SequencedUpstreamWebSocket(
+        [],
+        deferred_message_batches=[
+            [
+                _ws_event({"type": "response.created", "response": {"id": "resp_reused_t1", "status": "in_progress"}}),
+                _ws_event(
+                    {
+                        "type": "response.completed",
+                        "response": {
+                            "id": "resp_reused_t1",
+                            "status": "completed",
+                            "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+                        },
+                    }
+                ),
+            ],
+            [
+                _ws_event({"type": "response.created", "response": {"id": "resp_reused_t3", "status": "in_progress"}}),
+                _ws_event(
+                    {
+                        "type": "response.completed",
+                        "response": {
+                            "id": "resp_reused_t3",
+                            "status": "completed",
+                            "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+                        },
+                    }
+                ),
+            ],
+        ],
+    )
+
+    async def seed_key_and_account() -> ApiKeyData:
+        async with SessionLocal() as session:
+            session.add(
+                Account(
+                    id=account.id,
+                    email=account.email,
+                    plan_type="plus",
+                    access_token_encrypted=b"enc-access",
+                    refresh_token_encrypted=b"enc-refresh",
+                    id_token_encrypted=b"enc-id",
+                    last_refresh=utcnow(),
+                    status=AccountStatus.ACTIVE,
+                )
+            )
+            await session.commit()
+            return await ApiKeysService(ApiKeysRepository(session)).create_key(
+                ApiKeyCreateData(
+                    name="ws-pool-reused-veto-key",
+                    allowed_models=None,
+                    limits=[
+                        LimitRuleInput(
+                            limit_type="cost_usd",
+                            limit_window="7d",
+                            max_value=1_000_000,
+                            pool_share=PoolShare(percent=100, capacity_by_plan={"plus": 1_000_000}),
+                        )
+                    ],
+                )
+            )
+
+    api_key = asyncio.run(seed_key_and_account())
+    priced_source = SimpleNamespace(
+        id="src-ws-priced-reused-veto",
+        models=[
+            SimpleNamespace(
+                model=model,
+                is_enabled=True,
+                input_per_1m=2.0,
+                cached_input_per_1m=1.0,
+                output_per_1m=10.0,
+                audio_per_minute=None,
+            )
+        ],
+    )
+
+    async def allow_firewall(_request):
+        return None
+
+    async def allow_proxy_api_key(_authorization, **_kwargs):
+        return api_key
+
+    async def fake_connect_proxy_websocket(self, *args, **kwargs):
+        del self, args, kwargs
+        return account, fake_upstream
+
+    async def recorded_owner(self, **kwargs):
+        del self, kwargs
+        return account.id
+
+    async def fake_select_source(requested_model, _api_key, *, raw_model=None, require_streaming=False):
+        del raw_model, require_streaming
+        return (priced_source, model) if requested_model == model else None
+
+    monkeypatch.setattr(proxy_api_module, "_websocket_firewall_denial_response", allow_firewall)
+    monkeypatch.setattr(proxy_api_module, "validate_proxy_api_key_authorization", allow_proxy_api_key)
+    monkeypatch.setattr(proxy_module.ProxyService, "_connect_proxy_websocket", fake_connect_proxy_websocket)
+    monkeypatch.setattr(proxy_module.ProxyService, "_resolve_websocket_previous_response_owner", recorded_owner)
+    monkeypatch.setattr(websocket_mixin_module, "select_responses_model_source", fake_select_source)
+
+    with TestClient(app_instance, client=("127.0.0.1", 50000)) as client:
+        with client.websocket_connect("ws://localhost/backend-api/codex/responses") as websocket:
+            turn1 = _websocket_response_create("first subscription turn")
+            turn1["model"] = "gpt-5.4"
+            websocket.send_text(json.dumps(turn1))
+            t1_events = [json.loads(websocket.receive_text()) for _ in range(2)]
+            assert [e["type"] for e in t1_events] == ["response.created", "response.completed"]
+            assert len(fake_upstream.sent_text) == 1
+
+            turn2 = _websocket_response_create("vetoed uncataloged source turn")
+            turn2.update({"model": model, "previous_response_id": "resp_reused_t1"})
+            websocket.send_text(json.dumps(turn2))
+            t2_event = json.loads(websocket.receive_text())
+            assert t2_event["type"] == "error"
+            assert t2_event["status"] == 429
+            assert t2_event["error"]["code"] == "rate_limit_exceeded"
+            assert "Pool share requires a priced model" in t2_event["error"]["message"]
+            assert len(fake_upstream.sent_text) == 1
+
+            turn3 = _websocket_response_create("socket remains healthy")
+            turn3.update({"model": "gpt-5.4", "previous_response_id": "resp_reused_t1"})
+            websocket.send_text(json.dumps(turn3))
+            t3_events = [json.loads(websocket.receive_text()) for _ in range(2)]
+            assert [e["type"] for e in t3_events] == ["response.created", "response.completed"]
+            assert len(fake_upstream.sent_text) == 2
+
+    async def reservation_statuses_for_model() -> list[str]:
+        async with SessionLocal() as session:
+            rows = (
+                (await session.execute(select(ApiKeyUsageReservation).where(ApiKeyUsageReservation.model == model)))
+                .scalars()
+                .all()
+            )
+            return [row.status for row in rows]
+
+    assert asyncio.run(reservation_statuses_for_model()) == ["released"]
+
+
 def _codex_profile_provider(profile_name: str | None) -> tuple[str, str, dict[str, Any]]:
     base_config = tomllib.loads(_CODEX_CLIENT_CONFIG.read_text(encoding="utf-8"))
     profile_config = (

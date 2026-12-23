@@ -2445,6 +2445,31 @@ class _WebSocketMixin:
                     )
                     continue
 
+                if (
+                    request_state is not None
+                    and upstream is not None
+                    and account is not None
+                    and request_state.source_priced_admission_override
+                ):
+                    pool_price_message = "Pool share requires a priced model"
+                    await proxy._emit_websocket_connect_failure(
+                        websocket,
+                        client_send_lock=client_send_lock,
+                        account_id=account.id,
+                        api_key=request_state.api_key or api_key,
+                        request_state=request_state,
+                        status_code=429,
+                        payload=openai_error(
+                            "rate_limit_exceeded",
+                            pool_price_message,
+                            error_type="rate_limit_error",
+                        ),
+                        error_code="rate_limit_exceeded",
+                        error_message=pool_price_message,
+                        downstream_activity=downstream_activity,
+                    )
+                    continue
+
                 if request_state is not None and await _websocket_full_resend_conflicts_with_visible_pending(
                     request_state,
                     pending_requests,

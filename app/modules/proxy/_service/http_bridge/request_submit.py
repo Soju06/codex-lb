@@ -1149,6 +1149,14 @@ async def _send_http_bridge_request_text_with_archive_id(
     await record_context_dispatch(
         request_state.context_dispatch, session.api_key, session.account.id, record_participant=False
     )
+    # Every send goes through here, retries and prewarms included. There is no
+    # await between this check and recording the send.
+    if session.replies_uncorrelated(request_state):
+        raise ProxyResponseError(
+            502,
+            openai_error("upstream_unavailable", "HTTP responses session bridge is closed"),
+            local_pre_dispatch_refusal=True,
+        )
     if on_send_started is not None:
         on_send_started()
     token = set_request_id(request_state.archive_request_id)
@@ -1157,6 +1165,7 @@ async def _send_http_bridge_request_text_with_archive_id(
         attempt = _HTTPBridgeResponseCreateAttempt(ordinal=request_state.response_create_attempt_count)
         request_state.response_create_attempt = attempt
         request_state.response_create_sent_at = clock.monotonic()
+        session.reply_ledger().record_send(request_state)
         session.upstream_reader_wakeup.set()
         request_state.last_dispatched_request_text = text_data
         try:
@@ -2965,7 +2974,14 @@ class _HTTPBridgeRequestSubmitMixin:
                     )
                     if recovered:
                         session.closed = False
-                if session.closed or ((session_unregistered or session_replaced) and not detached_handoff_can_submit):
+                replies_uncorrelated = session.replies_uncorrelated(request_state)
+                if (
+                    session.closed
+                    or replies_uncorrelated
+                    or ((session_unregistered or session_replaced) and not detached_handoff_can_submit)
+                ):
+                    if replies_uncorrelated:
+                        session.retire_uncorrelated_socket()
                     _log_http_bridge_event(
                         "submit_on_closed",
                         session.key,
@@ -2974,6 +2990,8 @@ class _HTTPBridgeRequestSubmitMixin:
                         detail=(
                             "session_retired_after_admission"
                             if session.closed
+                            else "replies_uncorrelated_after_admission"
+                            if replies_uncorrelated
                             else (
                                 "session_unregistered_after_admission"
                                 if session_unregistered
@@ -3802,7 +3820,10 @@ class _HTTPBridgeRequestSubmitMixin:
                     elif http_bridge_sessions is not None:
                         current_session = http_bridge_sessions.get(session.key)
                     session_replaced = current_session is not session
-                    if session.closed or session_replaced:
+                    replies_uncorrelated = session.replies_uncorrelated(warmup_state)
+                    if session.closed or session_replaced or replies_uncorrelated:
+                        if replies_uncorrelated:
+                            session.retire_uncorrelated_socket()
                         _log_http_bridge_event(
                             "submit_on_closed",
                             session.key,
@@ -3811,6 +3832,8 @@ class _HTTPBridgeRequestSubmitMixin:
                             detail=(
                                 "prewarm_session_retired_after_admission"
                                 if session.closed
+                                else "prewarm_replies_uncorrelated_after_admission"
+                                if replies_uncorrelated
                                 else "prewarm_session_replaced_after_admission"
                             ),
                             cache_key_family=session.key.affinity_kind,
@@ -4011,6 +4034,7 @@ class _HTTPBridgeRequestSubmitMixin:
             nonlocal retire_closed_session
             async with session.pending_lock:
                 if request_enqueued and request_state in session.pending_requests:
+                    session.note_unanswered_send(request_state)
                     session.pending_requests.remove(request_state)
                 if counted_in_queue:
                     session.queued_request_count = max(0, session.queued_request_count - 1)
@@ -4536,6 +4560,7 @@ class _HTTPBridgeRequestSubmitMixin:
                         or request_state.downstream_visible
                     ),
                 )
+                session.note_unanswered_send(request_state)
                 session.pending_requests.remove(request_state)
                 if _http_bridge_request_counts_against_queue(request_state):
                     session.queued_request_count = max(0, session.queued_request_count - 1)

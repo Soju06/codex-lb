@@ -36002,6 +36002,223 @@ def test_slim_response_create_counts_oversized_historical_tool_outputs(sizes):
     assert cast(list[JsonValue], slimmed_payload["input"])[-1] == latest
 
 
+@pytest.mark.parametrize(
+    "slimmer",
+    [
+        pytest.param(proxy_service._slim_response_create_payload_for_upstream, id="service-response-create"),
+        pytest.param(streaming_helpers_module._slim_response_create_payload_for_upstream, id="service-bridge"),
+        pytest.param(proxy_module._slim_response_create_payload_for_upstream, id="core-websocket"),
+    ],
+)
+def test_slim_response_create_slims_historical_inline_audio_and_keeps_remote_audio(slimmer):
+    inline_audio_tool_output = "transcript prefix data:audio/wav;base64,AAAA"
+    remote_audio_part: dict[str, JsonValue] = {
+        "type": "input_audio",
+        "audio_url": "https://example.com/clip.wav",
+    }
+    payload: dict[str, JsonValue] = {
+        "type": "response.create",
+        "model": "gpt-5.1",
+        "input": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "input_audio", "audio_url": "data:audio/mp3;base64,BBBB"},
+                    {"type": "input_audio", "input_audio": {"data": "CCCC", "format": "wav"}},
+                    remote_audio_part,
+                ],
+            },
+            {"type": "input_audio", "data": "DDDD", "format": "wav"},
+            {"type": "function_call_output", "call_id": "call_audio", "output": inline_audio_tool_output},
+            {"role": "user", "content": [{"type": "input_text", "text": "latest turn"}]},
+        ],
+    }
+
+    slimmed_payload, summary = slimmer(payload, max_bytes=256)
+    slimmed_input = cast(list[JsonValue], slimmed_payload["input"])
+
+    assert summary == {
+        "historical_tool_outputs_slimmed": 1,
+        "historical_images_slimmed": 3,
+    }
+    audio_notice_part = {"type": "input_text", "text": proxy_service._RESPONSE_CREATE_AUDIO_OMISSION_NOTICE}
+    first_item = cast(dict[str, JsonValue], slimmed_input[0])
+    assert first_item["content"] == [audio_notice_part, audio_notice_part, remote_audio_part]
+    assert slimmed_input[1] == {"role": "user", "content": [audio_notice_part]}
+    assert cast(dict[str, JsonValue], slimmed_input[2])["output"] == (
+        proxy_service._RESPONSE_CREATE_TOOL_OUTPUT_OMISSION_NOTICE.format(
+            bytes=len(inline_audio_tool_output.encode("utf-8"))
+        )
+    )
+    assert slimmed_input[-1] == {"role": "user", "content": [{"type": "input_text", "text": "latest turn"}]}
+
+
+@pytest.mark.parametrize(
+    "slimmer",
+    [
+        pytest.param(proxy_service._slim_response_create_payload_for_upstream, id="service-response-create"),
+        pytest.param(streaming_helpers_module._slim_response_create_payload_for_upstream, id="service-bridge"),
+        pytest.param(proxy_module._slim_response_create_payload_for_upstream, id="core-websocket"),
+    ],
+)
+def test_slim_response_create_slims_only_large_historical_inline_files(slimmer):
+    large_file_data = "F" * (64 * 1024 + 1)
+    boundary_file_data = "B" * (64 * 1024)
+    boundary_part: dict[str, JsonValue] = {
+        "type": "input_file",
+        "filename": "exact-64k.txt",
+        "file_data": boundary_file_data,
+    }
+    file_id_part: dict[str, JsonValue] = {"type": "input_file", "file_id": "file-123"}
+    payload: dict[str, JsonValue] = {
+        "type": "response.create",
+        "model": "gpt-5.1",
+        "input": [
+            {
+                "role": "user",
+                "content": [
+                    {"type": "input_file", "filename": "big.bin", "file_data": large_file_data},
+                    boundary_part,
+                    file_id_part,
+                ],
+            },
+            {"type": "input_file", "filename": "top-big.bin", "file_data": large_file_data},
+            {"role": "user", "content": [{"type": "input_text", "text": "latest turn"}]},
+        ],
+    }
+
+    slimmed_payload, summary = slimmer(payload, max_bytes=256)
+    slimmed_input = cast(list[JsonValue], slimmed_payload["input"])
+
+    assert summary == {
+        "historical_tool_outputs_slimmed": 0,
+        "historical_images_slimmed": 2,
+    }
+    file_notice_part = {"type": "input_text", "text": proxy_service._RESPONSE_CREATE_FILE_OMISSION_NOTICE}
+    first_item = cast(dict[str, JsonValue], slimmed_input[0])
+    assert first_item["content"] == [file_notice_part, boundary_part, file_id_part]
+    assert slimmed_input[1] == {"role": "user", "content": [file_notice_part]}
+    assert slimmed_input[-1] == {"role": "user", "content": [{"type": "input_text", "text": "latest turn"}]}
+
+
+@pytest.mark.parametrize(
+    "slimmer",
+    [
+        pytest.param(proxy_service._slim_response_create_payload_for_upstream, id="service-response-create"),
+        pytest.param(streaming_helpers_module._slim_response_create_payload_for_upstream, id="service-bridge"),
+        pytest.param(proxy_module._slim_response_create_payload_for_upstream, id="core-websocket"),
+    ],
+)
+def test_slim_response_create_pass2_slims_older_turn_tool_outputs_only_over_budget(slimmer):
+    large_output_1 = "1" * (33 * 1024)
+    large_output_2 = "2" * (33 * 1024)
+    tail_output = "T" * (33 * 1024)
+    user_item: dict[str, JsonValue] = {
+        "role": "user",
+        "content": [
+            {"type": "input_text", "text": "analyze attachments"},
+            {"type": "input_image", "image_url": "data:image/png;base64,AAAA"},
+            {"type": "input_audio", "input_audio": {"data": "BBBB", "format": "wav"}},
+            {"type": "input_file", "filename": "huge.pdf", "file_data": "F" * (64 * 1024 + 1)},
+        ],
+    }
+    payload: dict[str, JsonValue] = {
+        "type": "response.create",
+        "model": "gpt-5.1",
+        "input": [
+            user_item,
+            {"type": "function_call_output", "call_id": "call_1", "output": large_output_1},
+            {"type": "custom_tool_call_output", "call_id": "call_2", "output": large_output_2},
+            {"role": "assistant", "content": "tail-1"},
+            {"type": "function_call", "name": "exec_command", "call_id": "call_tail", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "call_tail", "output": tail_output},
+            {"role": "assistant", "content": "tail-4"},
+        ],
+    }
+
+    # Negative control: when Pass 1 already fits under max_bytes, Pass 2 does not run.
+    fitting_payload, fitting_summary = slimmer(payload, max_bytes=1024 * 1024)
+    assert fitting_summary is None
+    assert fitting_payload == payload
+
+    slimmed_payload, summary = slimmer(payload, max_bytes=1024)
+    slimmed_input = cast(list[JsonValue], slimmed_payload["input"])
+
+    assert summary == {
+        "historical_tool_outputs_slimmed": 2,
+        "historical_images_slimmed": 0,
+    }
+    assert slimmed_input[0] == user_item
+    omission_notice = proxy_service._RESPONSE_CREATE_TOOL_OUTPUT_OMISSION_NOTICE
+    assert cast(dict[str, JsonValue], slimmed_input[1])["output"] == omission_notice.format(
+        bytes=len(large_output_1.encode("utf-8"))
+    )
+    assert cast(dict[str, JsonValue], slimmed_input[2])["output"] == omission_notice.format(
+        bytes=len(large_output_2.encode("utf-8"))
+    )
+    assert slimmed_input[-4:] == payload["input"][-4:]
+
+
+@pytest.mark.parametrize(
+    "slimmer",
+    [
+        pytest.param(proxy_service._slim_response_create_payload_for_upstream, id="service-response-create"),
+        pytest.param(streaming_helpers_module._slim_response_create_payload_for_upstream, id="service-bridge"),
+        pytest.param(proxy_module._slim_response_create_payload_for_upstream, id="core-websocket"),
+    ],
+)
+def test_slim_response_create_pass2_preserves_namespaced_agent_control_output_after_strip(slimmer):
+    agent_wait_output = "agent-wait-result:" + ("a" * (33 * 1024))
+    shell_output = "shell-result:" + ("s" * (33 * 1024))
+    raw_input: list[JsonValue] = [
+        {"role": "user", "content": [{"type": "input_text", "text": "run agents"}]},
+        {
+            "type": "function_call",
+            "namespace": "multi_agent_v1",
+            "name": "wait_agent",
+            "call_id": "call_agent_wait",
+            "arguments": '{"timeout_ms":120000}',
+        },
+        {"type": "function_call_output", "call_id": "call_agent_wait", "output": agent_wait_output},
+        {
+            "type": "function_call",
+            "name": "exec_command",
+            "call_id": "call_shell",
+            "arguments": '{"cmd":"cat large-log"}',
+        },
+        {"type": "function_call_output", "call_id": "call_shell", "output": shell_output},
+        {"role": "assistant", "content": "tail-1"},
+        {"role": "assistant", "content": "tail-2"},
+        {"role": "assistant", "content": "tail-3"},
+        {"role": "assistant", "content": "tail-4"},
+    ]
+    protected = proxy_module._historical_agent_control_output_occurrences(raw_input)
+    stripped_input = [
+        {k: v for k, v in item.items() if k != "namespace"} if isinstance(item, dict) else item for item in raw_input
+    ]
+    payload: dict[str, JsonValue] = {
+        "type": "response.create",
+        "model": "gpt-5.1",
+        "input": stripped_input,
+    }
+
+    slimmed_payload, summary = slimmer(
+        payload,
+        max_bytes=1024,
+        protected_agent_control_output_occurrences=protected,
+    )
+    slimmed_input = cast(list[JsonValue], slimmed_payload["input"])
+
+    assert summary == {
+        "historical_tool_outputs_slimmed": 1,
+        "historical_images_slimmed": 0,
+    }
+    assert cast(dict[str, JsonValue], slimmed_input[2])["output"] == agent_wait_output
+    assert cast(dict[str, JsonValue], slimmed_input[4])["output"] == (
+        proxy_service._RESPONSE_CREATE_TOOL_OUTPUT_OMISSION_NOTICE.format(bytes=len(shell_output.encode("utf-8")))
+    )
+
+
 def test_websocket_receive_timeout_prefers_idle_timeout_when_budget_allows():
     timeout = proxy_service._websocket_receive_timeout_for_pending_requests(
         [90.0, 95.0],

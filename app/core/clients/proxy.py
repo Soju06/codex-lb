@@ -494,6 +494,10 @@ _RESPONSE_CREATE_TOOL_OUTPUT_OMISSION_NOTICE = (
     "[codex-lb omitted historical tool output ({bytes} bytes) to fit upstream websocket budget]"
 )
 _RESPONSE_CREATE_IMAGE_OMISSION_NOTICE = "[codex-lb omitted historical inline image to fit upstream websocket budget]"
+_RESPONSE_CREATE_AUDIO_OMISSION_NOTICE = "[codex-lb omitted historical inline audio to fit upstream websocket budget]"
+_RESPONSE_CREATE_FILE_OMISSION_NOTICE = "[codex-lb omitted historical inline file to fit upstream websocket budget]"
+_INLINE_FILE_SLIM_THRESHOLD_BYTES = 64 * 1024
+_RESPONSE_CREATE_PASS2_PRESERVE_TAIL = 4
 _SLIMMABLE_TOOL_CALL_OUTPUT_ITEM_TYPES = frozenset(
     {"function_call_output", "custom_tool_call_output", "apply_patch_call_output"}
 )
@@ -3651,7 +3655,6 @@ def _slim_response_create_payload_for_upstream(
     max_bytes: int,
     protected_agent_control_output_occurrences: Mapping[tuple[str, str], tuple[bool, ...]] | None = None,
 ) -> tuple[JsonObject, dict[str, int] | None]:
-    del max_bytes
     input_value = payload.get("input")
     if not isinstance(input_value, list) or not input_value:
         return payload, None
@@ -3664,7 +3667,7 @@ def _slim_response_create_payload_for_upstream(
     tool_outputs_slimmed = 0
     images_slimmed = 0
     if protected_agent_control_output_occurrences is None:
-        protected_agent_control_output_occurrences = _agent_control_tool_output_occurrences(historical)
+        protected_agent_control_output_occurrences = _agent_control_tool_output_occurrences(input_items)
     agent_control_output_counts: dict[tuple[str, str], int] = {}
 
     slimmed_historical: list[JsonValue] = []
@@ -3678,11 +3681,30 @@ def _slim_response_create_payload_for_upstream(
         images_slimmed += item_images_slimmed
         slimmed_historical.append(slimmed_item)
 
+    candidate_payload = dict(payload)
+    candidate_payload["input"] = slimmed_historical + recent
+
+    if len(recent) > _RESPONSE_CREATE_PASS2_PRESERVE_TAIL:
+        candidate_bytes = len(json.dumps(candidate_payload, ensure_ascii=True, separators=(",", ":")).encode("utf-8"))
+        if candidate_bytes > max_bytes:
+            older_recent = recent[:-_RESPONSE_CREATE_PASS2_PRESERVE_TAIL]
+            tail_recent = recent[-_RESPONSE_CREATE_PASS2_PRESERVE_TAIL:]
+            slimmed_older_recent: list[JsonValue] = []
+            for item in older_recent:
+                slimmed_item, item_tool_outputs_slimmed, item_images_slimmed = _slim_historical_response_input_item(
+                    item,
+                    protected_agent_control_output_occurrences=protected_agent_control_output_occurrences,
+                    agent_control_output_counts=agent_control_output_counts,
+                    slim_media=False,
+                )
+                tool_outputs_slimmed += item_tool_outputs_slimmed
+                images_slimmed += item_images_slimmed
+                slimmed_older_recent.append(slimmed_item)
+            candidate_payload["input"] = slimmed_historical + slimmed_older_recent + tail_recent
+
     if tool_outputs_slimmed == 0 and images_slimmed == 0:
         return payload, None
 
-    candidate_payload = dict(payload)
-    candidate_payload["input"] = slimmed_historical + recent
     return candidate_payload, {
         "historical_tool_outputs_slimmed": tool_outputs_slimmed,
         "historical_images_slimmed": images_slimmed,
@@ -3740,8 +3762,7 @@ def _agent_control_tool_output_occurrences(input_items: list[JsonValue]) -> dict
 def _historical_agent_control_output_occurrences(
     input_items: list[JsonValue],
 ) -> dict[tuple[str, str], tuple[bool, ...]]:
-    suffix_start = _response_create_recent_suffix_start(input_items)
-    return _agent_control_tool_output_occurrences(input_items[:suffix_start])
+    return _agent_control_tool_output_occurrences(input_items)
 
 
 def _slim_historical_response_input_item(
@@ -3749,6 +3770,7 @@ def _slim_historical_response_input_item(
     *,
     protected_agent_control_output_occurrences: Mapping[tuple[str, str], tuple[bool, ...]],
     agent_control_output_counts: dict[tuple[str, str], int],
+    slim_media: bool = True,
 ) -> tuple[JsonValue, int, int]:
     if not is_json_mapping(item):
         return item, 0, 0
@@ -3781,14 +3803,23 @@ def _slim_historical_response_input_item(
                 item_mapping["output"] = slimmed_output
                 images_slimmed += output_images_slimmed
 
-    content = item_mapping.get("content")
-    slimmed_content, content_images_slimmed = _slim_historical_response_content(content)
-    if content_images_slimmed > 0:
-        item_mapping["content"] = slimmed_content
-        images_slimmed += content_images_slimmed
+    if slim_media:
+        content = item_mapping.get("content")
+        slimmed_content, content_images_slimmed = _slim_historical_response_content(content)
+        if content_images_slimmed > 0:
+            item_mapping["content"] = slimmed_content
+            images_slimmed += content_images_slimmed
 
-    if item_type == "input_image" and _is_inline_image_reference(item_mapping.get("image_url")):
-        return _response_create_inline_image_notice_item(), tool_outputs_slimmed, images_slimmed + 1
+        if item_type == "input_image" and _is_inline_image_reference(item_mapping.get("image_url")):
+            return _response_create_inline_image_notice_item(), tool_outputs_slimmed, images_slimmed + 1
+        if item_type == "input_audio" and _is_inline_audio_reference(
+            item_mapping.get("audio_url"),
+            item_mapping.get("input_audio"),
+            item_mapping.get("data"),
+        ):
+            return _response_create_inline_audio_notice_item(), tool_outputs_slimmed, images_slimmed + 1
+        if item_type == "input_file" and _is_inline_file_reference(item_mapping.get("file_data")):
+            return _response_create_inline_file_notice_item(), tool_outputs_slimmed, images_slimmed + 1
 
     return item_mapping, tool_outputs_slimmed, images_slimmed
 
@@ -3826,6 +3857,16 @@ def _slim_historical_response_content_part(part: JsonValue) -> tuple[JsonValue, 
         if _is_inline_image_reference(image_url):
             return _response_create_inline_image_notice_part(), 1
 
+    if part_type == "input_audio" and _is_inline_audio_reference(
+        part_mapping.get("audio_url"),
+        part_mapping.get("input_audio"),
+        part_mapping.get("data"),
+    ):
+        return _response_create_inline_audio_notice_part(), 1
+
+    if part_type == "input_file" and _is_inline_file_reference(part_mapping.get("file_data")):
+        return _response_create_inline_file_notice_part(), 1
+
     return part_mapping, 0
 
 
@@ -3837,12 +3878,46 @@ def _response_create_inline_image_notice_item() -> JsonObject:
     return {"role": "user", "content": [_response_create_inline_image_notice_part()]}
 
 
+def _response_create_inline_audio_notice_part() -> JsonObject:
+    return {"type": "input_text", "text": _RESPONSE_CREATE_AUDIO_OMISSION_NOTICE}
+
+
+def _response_create_inline_audio_notice_item() -> JsonObject:
+    return {"role": "user", "content": [_response_create_inline_audio_notice_part()]}
+
+
+def _response_create_inline_file_notice_part() -> JsonObject:
+    return {"type": "input_text", "text": _RESPONSE_CREATE_FILE_OMISSION_NOTICE}
+
+
+def _response_create_inline_file_notice_item() -> JsonObject:
+    return {"role": "user", "content": [_response_create_inline_file_notice_part()]}
+
+
 def _is_inline_image_reference(value: JsonValue) -> bool:
     return isinstance(value, str) and value.startswith("data:image/")
 
 
+def _is_inline_audio_reference(
+    audio_url: JsonValue,
+    input_audio: JsonValue = None,
+    data: JsonValue = None,
+) -> bool:
+    if isinstance(audio_url, str) and audio_url.startswith("data:audio/"):
+        return True
+    if is_json_mapping(input_audio):
+        audio_data = input_audio.get("data")
+        if isinstance(audio_data, str) and len(audio_data) > 0:
+            return True
+    return isinstance(data, str) and len(data) > 0
+
+
+def _is_inline_file_reference(value: JsonValue) -> bool:
+    return isinstance(value, str) and len(value.encode("utf-8")) > _INLINE_FILE_SLIM_THRESHOLD_BYTES
+
+
 def _should_slim_historical_tool_output(output: str) -> bool:
-    return "data:image/" in output or len(output.encode("utf-8")) > 32 * 1024
+    return "data:image/" in output or "data:audio/" in output or len(output.encode("utf-8")) > 32 * 1024
 
 
 async def _inline_input_image_urls(

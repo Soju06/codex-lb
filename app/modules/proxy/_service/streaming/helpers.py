@@ -18,9 +18,8 @@ from app.core.clients import proxy_websocket as core_proxy_websocket
 from app.core.clients.files import create_file as core_create_file  # noqa: F401
 from app.core.clients.files import finalize_file as core_finalize_file  # noqa: F401
 from app.core.clients.http import lease_http_session as lease_http_session  # noqa: F401
-from app.core.clients.proxy import CodexControlRequestPrivacyPolicy as CodexControlRequestPrivacyPolicy
-from app.core.clients.proxy import CodexControlResponse as CodexControlResponse
 from app.core.clients.proxy import (  # noqa: F401  # noqa: F401
+    _RESPONSE_CREATE_PASS2_PRESERVE_TAIL,
     ImageFetchSession,
     ProxyResponseError,
     UpstreamProxyRouteTrace,
@@ -37,6 +36,8 @@ from app.core.clients.proxy import (  # noqa: F401  # noqa: F401
     push_stream_timeout_overrides,
     push_transcribe_timeout_overrides,
 )
+from app.core.clients.proxy import CodexControlRequestPrivacyPolicy as CodexControlRequestPrivacyPolicy
+from app.core.clients.proxy import CodexControlResponse as CodexControlResponse
 from app.core.clients.proxy import codex_control_request as core_codex_control_request  # noqa: F401
 from app.core.clients.proxy import compact_responses as core_compact_responses  # noqa: F401
 from app.core.clients.proxy import transcribe_audio as core_transcribe_audio  # noqa: F401
@@ -1088,7 +1089,7 @@ def _slim_response_create_payload_for_upstream(
     tool_outputs_slimmed = 0
     images_slimmed = 0
     if protected_agent_control_output_occurrences is None:
-        protected_agent_control_output_occurrences = _agent_control_tool_output_occurrences(historical)
+        protected_agent_control_output_occurrences = _agent_control_tool_output_occurrences(input_items)
     agent_control_output_counts: dict[tuple[str, str], int] = {}
 
     slimmed_historical: list[JsonValue] = []
@@ -1108,6 +1109,28 @@ def _slim_response_create_payload_for_upstream(
 
     candidate_payload = dict(payload)
     candidate_payload["input"] = slimmed_historical + recent
+
+    if len(recent) > _RESPONSE_CREATE_PASS2_PRESERVE_TAIL:
+        candidate_bytes = len(json.dumps(candidate_payload, ensure_ascii=True, separators=(",", ":")).encode("utf-8"))
+        if candidate_bytes > max_bytes:
+            older_recent = recent[:-_RESPONSE_CREATE_PASS2_PRESERVE_TAIL]
+            tail_recent = recent[-_RESPONSE_CREATE_PASS2_PRESERVE_TAIL:]
+            slimmed_older_recent: list[JsonValue] = []
+            for item in older_recent:
+                (
+                    slimmed_item,
+                    item_tool_outputs_slimmed,
+                    item_images_slimmed,
+                ) = _facade()._slim_historical_response_input_item(
+                    item,
+                    protected_agent_control_output_occurrences=protected_agent_control_output_occurrences,
+                    agent_control_output_counts=agent_control_output_counts,
+                    slim_media=False,
+                )
+                tool_outputs_slimmed += item_tool_outputs_slimmed
+                images_slimmed += item_images_slimmed
+                slimmed_older_recent.append(slimmed_item)
+            candidate_payload["input"] = slimmed_historical + slimmed_older_recent + tail_recent
 
     if tool_outputs_slimmed == 0 and images_slimmed == 0:
         return payload, None

@@ -102,6 +102,7 @@ from app.core.resilience.toggles import bind_resilience_toggles, current_resilie
 from app.core.types import JsonValue
 from app.core.upstream_proxy import UpstreamProxyRouteError
 from app.core.usage.logs import CANCELLED_STATUS, CONTROLLED_INTERRUPTION_ERROR_CODE
+from app.core.usage.pricing import get_pricing_for_model
 from app.core.utils.request_id import get_request_id, reset_request_id, set_request_id
 from app.core.utils.sse import CODEX_KEEPALIVE_FRAME as CODEX_KEEPALIVE_FRAME  # noqa: F401
 from app.core.utils.sse import format_sse_event
@@ -116,10 +117,12 @@ from app.modules.api_keys.service import (
     ApiKeyInvalidError,
     ApiKeysService,
 )
+from app.modules.model_sources.catalog import source_model_is_priced
 from app.modules.model_sources.selection import (
     ResponsesModelSourceOwnership,
     effective_model_for_api_key,
     resolve_responses_model_source_ownership,
+    select_responses_model_source,
 )
 from app.modules.proxy._service.api_key_usage import (
     _API_KEY_RESERVATION_HEARTBEAT_SECONDS as _API_KEY_RESERVATION_HEARTBEAT_SECONDS,
@@ -2442,6 +2445,31 @@ class _WebSocketMixin:
                     )
                     continue
 
+                if (
+                    request_state is not None
+                    and upstream is not None
+                    and account is not None
+                    and request_state.source_priced_admission_override
+                ):
+                    pool_price_message = "Pool share requires a priced model"
+                    await proxy._emit_websocket_connect_failure(
+                        websocket,
+                        client_send_lock=client_send_lock,
+                        account_id=account.id,
+                        api_key=request_state.api_key or api_key,
+                        request_state=request_state,
+                        status_code=429,
+                        payload=openai_error(
+                            "rate_limit_exceeded",
+                            pool_price_message,
+                            error_type="rate_limit_error",
+                        ),
+                        error_code="rate_limit_exceeded",
+                        error_message=pool_price_message,
+                        downstream_activity=downstream_activity,
+                    )
+                    continue
+
                 if request_state is not None and await _websocket_full_resend_conflicts_with_visible_pending(
                     request_state,
                     pending_requests,
@@ -3915,13 +3943,36 @@ class _WebSocketMixin:
                 client_metadata=client_metadata,
             ),
         )
-        reservation = await proxy._reserve_websocket_api_key_usage(
-            refreshed_api_key,
-            request_model=responses_payload.model,
-            request_service_tier=_facade()._normalize_service_tier_value(
+        request_model_priced: bool | None = None
+        if (
+            refreshed_api_key is not None
+            and not source_route_excluded
+            and responses_payload.model
+            and get_pricing_for_model(responses_payload.model) is None
+        ):
+            try:
+                selected_source = await select_responses_model_source(
+                    responses_payload.model,
+                    refreshed_api_key,
+                    raw_model=raw_source_model,
+                    require_streaming=True,
+                )
+            except Exception:
+                selected_source = None
+            if selected_source is not None and source_model_is_priced(selected_source[0], selected_source[1]):
+                request_model_priced = True
+        reserve_kwargs: dict[str, Any] = {
+            "request_model": responses_payload.model,
+            "request_service_tier": _facade()._normalize_service_tier_value(
                 dict(responses_payload.to_payload()).get("service_tier")
             ),
-            request_usage_budget=estimate_api_key_request_usage(responses_payload),
+            "request_usage_budget": estimate_api_key_request_usage(responses_payload),
+        }
+        if request_model_priced is not None:
+            reserve_kwargs["request_model_priced"] = request_model_priced
+        reservation = await proxy._reserve_websocket_api_key_usage(
+            refreshed_api_key,
+            **reserve_kwargs,
         )
         try:
             request_state, text_data = proxy._prepare_response_bridge_request_state(
@@ -3944,6 +3995,13 @@ class _WebSocketMixin:
         request_state.client_ip = client_ip
         request_state.raw_source_model = raw_source_model
         request_state.source_route_excluded = source_route_excluded
+        request_state.source_priced_admission_override = bool(
+            request_model_priced is True
+            and refreshed_api_key is not None
+            and any(
+                limit.limit_type == "cost_usd" and limit.pool_share is not None for limit in refreshed_api_key.limits
+            )
+        )
         request_state.responses_lite_model = next_responses_lite_model
         request_state.expose_stale_previous_response_classifier = codex_session_affinity
         request_state.require_security_work_authorized = capability_route.require_security_work_authorized
@@ -4287,6 +4345,25 @@ class _WebSocketMixin:
                     error_type="server_error",
                 ),
                 error_code="model_source_requires_http_transport",
+                error_message=message,
+                downstream_activity=downstream_activity,
+            )
+            return None, None
+        if request_state.source_priced_admission_override:
+            message = "Pool share requires a priced model"
+            await proxy._emit_websocket_connect_failure(
+                websocket,
+                client_send_lock=client_send_lock,
+                account_id=None,
+                api_key=request_state.api_key or api_key,
+                request_state=request_state,
+                status_code=429,
+                payload=openai_error(
+                    "rate_limit_exceeded",
+                    message,
+                    error_type="rate_limit_error",
+                ),
+                error_code="rate_limit_exceeded",
                 error_message=message,
                 downstream_activity=downstream_activity,
             )

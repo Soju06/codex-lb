@@ -2111,6 +2111,7 @@ class ApiKeyLimit(Base):
         ),
         nullable=False,
     )
+    pool_share: Mapped[str | None] = mapped_column(Text, nullable=True)
     max_value: Mapped[int] = mapped_column(BigInteger, nullable=False)
     current_value: Mapped[int] = mapped_column(BigInteger, default=0, server_default=text("0"), nullable=False)
     model_filter: Mapped[str | None] = mapped_column(String, nullable=True)

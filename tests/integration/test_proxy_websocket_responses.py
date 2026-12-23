@@ -54,6 +54,7 @@ from app.db.models import (
 from app.db.session import SessionLocal
 from app.dependencies import get_proxy_service_for_app
 from app.modules.accounts.repository import AccountsRepository
+from app.modules.api_keys.pool_share import PoolShare
 from app.modules.api_keys.repository import ApiKeysRepository
 from app.modules.api_keys.service import (
     ApiKeyCreateData,
@@ -1187,8 +1188,467 @@ def test_backend_responses_websocket_canonical_source_previous_response_requires
     assert event["type"] == "error"
     assert event["status"] == 503
     assert event["error"]["code"] == "model_source_requires_http_transport"
-    assert owner_lookups
-    assert source_checks == [model]
+
+
+def test_websocket_pool_share_source_priced_model_reaches_http_transport_refusal(
+    app_instance,
+    monkeypatch,
+):
+    model = "source-only-priced-ws-model"
+    fake_source = SimpleNamespace(
+        id="src-ws-priced",
+        models=[
+            SimpleNamespace(
+                model=model,
+                is_enabled=True,
+                input_per_1m=2.0,
+                cached_input_per_1m=1.0,
+                output_per_1m=10.0,
+                audio_per_minute=None,
+            )
+        ],
+    )
+
+    async def seed_key_and_account() -> ApiKeyData:
+        async with SessionLocal() as session:
+            session.add(
+                Account(
+                    id="acct-ws-pool-source",
+                    email="ws-pool-source@example.com",
+                    plan_type="plus",
+                    access_token_encrypted=b"enc-access",
+                    refresh_token_encrypted=b"enc-refresh",
+                    id_token_encrypted=b"enc-id",
+                    last_refresh=utcnow(),
+                    status=AccountStatus.ACTIVE,
+                )
+            )
+            await session.commit()
+            return await ApiKeysService(ApiKeysRepository(session)).create_key(
+                ApiKeyCreateData(
+                    name="ws-pool-source-key",
+                    allowed_models=None,
+                    limits=[
+                        LimitRuleInput(
+                            limit_type="cost_usd",
+                            limit_window="7d",
+                            max_value=1_000_000,
+                            pool_share=PoolShare(percent=100, capacity_by_plan={"plus": 1_000_000}),
+                        )
+                    ],
+                )
+            )
+
+    api_key = asyncio.run(seed_key_and_account())
+
+    async def allow_firewall(_request):
+        return None
+
+    async def allow_proxy_api_key(_authorization, **_kwargs):
+        return api_key
+
+    async def fake_select_source(requested_model, _api_key, *, raw_model=None, require_streaming=False):
+        del raw_model, require_streaming
+        return (fake_source, model) if requested_model == model else None
+
+    async def fake_ownership(requested_model, _api_key, *, raw_model=None):
+        del raw_model
+        return (
+            ResponsesModelSourceOwnership.SOURCE_OWNED
+            if requested_model == model
+            else ResponsesModelSourceOwnership.NOT_SOURCE_OWNED
+        )
+
+    async def fail_before_subscription_selection(*args, **kwargs):
+        del args, kwargs
+        pytest.fail("source-owned websocket request must not select a subscription account")
+
+    monkeypatch.setattr(proxy_api_module, "_websocket_firewall_denial_response", allow_firewall)
+    monkeypatch.setattr(proxy_api_module, "validate_proxy_api_key_authorization", allow_proxy_api_key)
+    monkeypatch.setattr(websocket_mixin_module, "select_responses_model_source", fake_select_source)
+    monkeypatch.setattr(websocket_mixin_module, "resolve_responses_model_source_ownership", fake_ownership)
+    monkeypatch.setattr(
+        proxy_module.ProxyService,
+        "_select_websocket_connect_account",
+        fail_before_subscription_selection,
+    )
+
+    response_create = _websocket_response_create("hello from pooled key")
+    response_create["model"] = model
+
+    with TestClient(app_instance, client=("127.0.0.1", 50000)) as client:
+        with client.websocket_connect("ws://localhost/backend-api/codex/responses") as websocket:
+            websocket.send_text(json.dumps(response_create))
+            event = json.loads(websocket.receive_text())
+
+    assert event["type"] == "error"
+    assert event["status"] == 503
+    assert event["error"]["code"] == "model_source_requires_http_transport"
+
+
+def test_websocket_pool_share_subscription_continuation_ignores_unpriced_assigned_source(
+    app_instance,
+    monkeypatch,
+):
+    model = "gpt-5.4"
+    account = SimpleNamespace(id="acct-ws-pool-owner", security_work_authorized=False)
+    selection_calls: list[str | None] = []
+    source_lookups: list[str] = []
+
+    async def seed_key_and_account() -> ApiKeyData:
+        async with SessionLocal() as session:
+            session.add(
+                Account(
+                    id=account.id,
+                    email="ws-pool-owner@example.com",
+                    plan_type="plus",
+                    access_token_encrypted=b"enc-access",
+                    refresh_token_encrypted=b"enc-refresh",
+                    id_token_encrypted=b"enc-id",
+                    last_refresh=utcnow(),
+                    status=AccountStatus.ACTIVE,
+                )
+            )
+            await session.commit()
+            return await ApiKeysService(ApiKeysRepository(session)).create_key(
+                ApiKeyCreateData(
+                    name="ws-pool-owner-key",
+                    allowed_models=None,
+                    limits=[
+                        LimitRuleInput(
+                            limit_type="cost_usd",
+                            limit_window="7d",
+                            max_value=1_000_000,
+                            pool_share=PoolShare(percent=100, capacity_by_plan={"plus": 1_000_000}),
+                        )
+                    ],
+                )
+            )
+
+    api_key = asyncio.run(seed_key_and_account())
+    unpriced_source = SimpleNamespace(
+        id="src-ws-unpriced",
+        models=[
+            SimpleNamespace(
+                model=model,
+                is_enabled=True,
+                input_per_1m=None,
+                cached_input_per_1m=None,
+                output_per_1m=None,
+                audio_per_minute=None,
+            )
+        ],
+    )
+
+    async def allow_firewall(_request):
+        return None
+
+    async def allow_proxy_api_key(_authorization, **_kwargs):
+        return api_key
+
+    async def recorded_owner(self, **kwargs):
+        del self, kwargs
+        return account.id
+
+    async def fake_select_source(requested_model, _api_key, *, raw_model=None, require_streaming=False):
+        del raw_model, require_streaming
+        source_lookups.append(requested_model)
+        return (unpriced_source, model) if requested_model == model else None
+
+    async def select_owner(self, *args, preferred_account_id=None, **kwargs):
+        del self, args, kwargs
+        selection_calls.append(preferred_account_id)
+        return account
+
+    async def reject_owner(self, selected_account, headers, **kwargs):
+        del self, headers, kwargs
+        assert selected_account.id == account.id
+        raise proxy_module.ProxyResponseError(
+            404,
+            proxy_module.openai_error(
+                "model_not_found",
+                "reached subscription owner",
+                error_type="invalid_request_error",
+            ),
+            failure_phase="connect",
+        )
+
+    async def classify_connect_error(self, selected_account, exc):
+        del self, selected_account, exc
+        return {"failure_class": "retryable_transient"}
+
+    monkeypatch.setattr(proxy_api_module, "_websocket_firewall_denial_response", allow_firewall)
+    monkeypatch.setattr(proxy_api_module, "validate_proxy_api_key_authorization", allow_proxy_api_key)
+    monkeypatch.setattr(proxy_module.ProxyService, "_resolve_websocket_previous_response_owner", recorded_owner)
+    monkeypatch.setattr(websocket_mixin_module, "select_responses_model_source", fake_select_source)
+    monkeypatch.setattr(proxy_module.ProxyService, "_select_websocket_connect_account", select_owner)
+    monkeypatch.setattr(proxy_module.ProxyService, "_try_open_websocket_connect_attempt", reject_owner)
+    monkeypatch.setattr(proxy_module.ProxyService, "_handle_websocket_connect_error", classify_connect_error)
+
+    response_create = _websocket_response_create("continue subscription turn")
+    response_create.update({"model": model, "previous_response_id": "resp_ws_owner_global_model"})
+
+    with TestClient(app_instance, client=("127.0.0.1", 50000)) as client:
+        with client.websocket_connect("ws://localhost/backend-api/codex/responses") as websocket:
+            websocket.send_text(json.dumps(response_create))
+            event = json.loads(websocket.receive_text())
+
+    assert event["type"] == "error"
+    assert event["status"] == 404
+    assert selection_calls == [account.id]
+    assert source_lookups == []
+
+
+def test_websocket_pool_share_subscription_continuation_rejects_uncataloged_source_priced_model(
+    app_instance,
+    monkeypatch,
+):
+    model = "source-only-priced-ws-sub-model"
+    account = SimpleNamespace(id="acct-ws-pool-sub-uncataloged", security_work_authorized=False)
+
+    async def seed_key_and_account() -> ApiKeyData:
+        async with SessionLocal() as session:
+            session.add(
+                Account(
+                    id=account.id,
+                    email="ws-pool-sub-uncataloged@example.com",
+                    plan_type="plus",
+                    access_token_encrypted=b"enc-access",
+                    refresh_token_encrypted=b"enc-refresh",
+                    id_token_encrypted=b"enc-id",
+                    last_refresh=utcnow(),
+                    status=AccountStatus.ACTIVE,
+                )
+            )
+            await session.commit()
+            return await ApiKeysService(ApiKeysRepository(session)).create_key(
+                ApiKeyCreateData(
+                    name="ws-pool-sub-uncataloged-key",
+                    allowed_models=None,
+                    limits=[
+                        LimitRuleInput(
+                            limit_type="cost_usd",
+                            limit_window="7d",
+                            max_value=1_000_000,
+                            pool_share=PoolShare(percent=100, capacity_by_plan={"plus": 1_000_000}),
+                        )
+                    ],
+                )
+            )
+
+    api_key = asyncio.run(seed_key_and_account())
+    priced_source = SimpleNamespace(
+        id="src-ws-priced-sub-fallback",
+        models=[
+            SimpleNamespace(
+                model=model,
+                is_enabled=True,
+                input_per_1m=2.0,
+                cached_input_per_1m=1.0,
+                output_per_1m=10.0,
+                audio_per_minute=None,
+            )
+        ],
+    )
+
+    async def allow_firewall(_request):
+        return None
+
+    async def allow_proxy_api_key(_authorization, **_kwargs):
+        return api_key
+
+    async def recorded_owner(self, **kwargs):
+        del self, kwargs
+        return account.id
+
+    async def fake_select_source(requested_model, _api_key, *, raw_model=None, require_streaming=False):
+        del raw_model, require_streaming
+        return (priced_source, model) if requested_model == model else None
+
+    async def fail_before_subscription_selection(*args, **kwargs):
+        del args, kwargs
+        pytest.fail("uncataloged source-priced pooled request must not dispatch to a subscription account")
+
+    monkeypatch.setattr(proxy_api_module, "_websocket_firewall_denial_response", allow_firewall)
+    monkeypatch.setattr(proxy_api_module, "validate_proxy_api_key_authorization", allow_proxy_api_key)
+    monkeypatch.setattr(proxy_module.ProxyService, "_resolve_websocket_previous_response_owner", recorded_owner)
+    monkeypatch.setattr(websocket_mixin_module, "select_responses_model_source", fake_select_source)
+    monkeypatch.setattr(
+        proxy_module.ProxyService,
+        "_select_websocket_connect_account",
+        fail_before_subscription_selection,
+    )
+
+    response_create = _websocket_response_create("continue uncataloged source turn")
+    response_create.update({"model": model, "previous_response_id": "resp_ws_owner_uncataloged_source"})
+
+    with TestClient(app_instance, client=("127.0.0.1", 50000)) as client:
+        with client.websocket_connect("ws://localhost/backend-api/codex/responses") as websocket:
+            websocket.send_text(json.dumps(response_create))
+            event = json.loads(websocket.receive_text())
+
+    assert event["type"] == "error"
+    assert event["status"] == 429
+    assert event["error"]["code"] == "rate_limit_exceeded"
+    assert "Pool share requires a priced model" in event["error"]["message"]
+
+    async def reservation_statuses() -> list[str]:
+        async with SessionLocal() as session:
+            rows = (await session.execute(select(ApiKeyUsageReservation))).scalars().all()
+            return [row.status for row in rows]
+
+    assert asyncio.run(reservation_statuses()) == ["released"]
+
+
+def test_websocket_pool_share_reused_subscription_socket_rejects_uncataloged_source_priced_model(
+    app_instance,
+    monkeypatch,
+):
+    model = "source-only-priced-ws-reused-model"
+    account = SimpleNamespace(
+        id="acct-ws-pool-reused-veto",
+        email="ws-pool-reused-veto@example.com",
+        plan_type="plus",
+        status=AccountStatus.ACTIVE,
+        security_work_authorized=False,
+    )
+    fake_upstream = _SequencedUpstreamWebSocket(
+        [],
+        deferred_message_batches=[
+            [
+                _ws_event({"type": "response.created", "response": {"id": "resp_reused_t1", "status": "in_progress"}}),
+                _ws_event(
+                    {
+                        "type": "response.completed",
+                        "response": {
+                            "id": "resp_reused_t1",
+                            "status": "completed",
+                            "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+                        },
+                    }
+                ),
+            ],
+            [
+                _ws_event({"type": "response.created", "response": {"id": "resp_reused_t3", "status": "in_progress"}}),
+                _ws_event(
+                    {
+                        "type": "response.completed",
+                        "response": {
+                            "id": "resp_reused_t3",
+                            "status": "completed",
+                            "usage": {"input_tokens": 10, "output_tokens": 5, "total_tokens": 15},
+                        },
+                    }
+                ),
+            ],
+        ],
+    )
+
+    async def seed_key_and_account() -> ApiKeyData:
+        async with SessionLocal() as session:
+            session.add(
+                Account(
+                    id=account.id,
+                    email=account.email,
+                    plan_type="plus",
+                    access_token_encrypted=b"enc-access",
+                    refresh_token_encrypted=b"enc-refresh",
+                    id_token_encrypted=b"enc-id",
+                    last_refresh=utcnow(),
+                    status=AccountStatus.ACTIVE,
+                )
+            )
+            await session.commit()
+            return await ApiKeysService(ApiKeysRepository(session)).create_key(
+                ApiKeyCreateData(
+                    name="ws-pool-reused-veto-key",
+                    allowed_models=None,
+                    limits=[
+                        LimitRuleInput(
+                            limit_type="cost_usd",
+                            limit_window="7d",
+                            max_value=1_000_000,
+                            pool_share=PoolShare(percent=100, capacity_by_plan={"plus": 1_000_000}),
+                        )
+                    ],
+                )
+            )
+
+    api_key = asyncio.run(seed_key_and_account())
+    priced_source = SimpleNamespace(
+        id="src-ws-priced-reused-veto",
+        models=[
+            SimpleNamespace(
+                model=model,
+                is_enabled=True,
+                input_per_1m=2.0,
+                cached_input_per_1m=1.0,
+                output_per_1m=10.0,
+                audio_per_minute=None,
+            )
+        ],
+    )
+
+    async def allow_firewall(_request):
+        return None
+
+    async def allow_proxy_api_key(_authorization, **_kwargs):
+        return api_key
+
+    async def fake_connect_proxy_websocket(self, *args, **kwargs):
+        del self, args, kwargs
+        return account, fake_upstream
+
+    async def recorded_owner(self, **kwargs):
+        del self, kwargs
+        return account.id
+
+    async def fake_select_source(requested_model, _api_key, *, raw_model=None, require_streaming=False):
+        del raw_model, require_streaming
+        return (priced_source, model) if requested_model == model else None
+
+    monkeypatch.setattr(proxy_api_module, "_websocket_firewall_denial_response", allow_firewall)
+    monkeypatch.setattr(proxy_api_module, "validate_proxy_api_key_authorization", allow_proxy_api_key)
+    monkeypatch.setattr(proxy_module.ProxyService, "_connect_proxy_websocket", fake_connect_proxy_websocket)
+    monkeypatch.setattr(proxy_module.ProxyService, "_resolve_websocket_previous_response_owner", recorded_owner)
+    monkeypatch.setattr(websocket_mixin_module, "select_responses_model_source", fake_select_source)
+
+    with TestClient(app_instance, client=("127.0.0.1", 50000)) as client:
+        with client.websocket_connect("ws://localhost/backend-api/codex/responses") as websocket:
+            turn1 = _websocket_response_create("first subscription turn")
+            turn1["model"] = "gpt-5.4"
+            websocket.send_text(json.dumps(turn1))
+            t1_events = [json.loads(websocket.receive_text()) for _ in range(2)]
+            assert [e["type"] for e in t1_events] == ["response.created", "response.completed"]
+            assert len(fake_upstream.sent_text) == 1
+
+            turn2 = _websocket_response_create("vetoed uncataloged source turn")
+            turn2.update({"model": model, "previous_response_id": "resp_reused_t1"})
+            websocket.send_text(json.dumps(turn2))
+            t2_event = json.loads(websocket.receive_text())
+            assert t2_event["type"] == "error"
+            assert t2_event["status"] == 429
+            assert t2_event["error"]["code"] == "rate_limit_exceeded"
+            assert "Pool share requires a priced model" in t2_event["error"]["message"]
+            assert len(fake_upstream.sent_text) == 1
+
+            turn3 = _websocket_response_create("socket remains healthy")
+            turn3.update({"model": "gpt-5.4", "previous_response_id": "resp_reused_t1"})
+            websocket.send_text(json.dumps(turn3))
+            t3_events = [json.loads(websocket.receive_text()) for _ in range(2)]
+            assert [e["type"] for e in t3_events] == ["response.created", "response.completed"]
+            assert len(fake_upstream.sent_text) == 2
+
+    async def reservation_statuses_for_model() -> list[str]:
+        async with SessionLocal() as session:
+            rows = (
+                (await session.execute(select(ApiKeyUsageReservation).where(ApiKeyUsageReservation.model == model)))
+                .scalars()
+                .all()
+            )
+            return [row.status for row in rows]
+
+    assert asyncio.run(reservation_statuses_for_model()) == ["released"]
 
 
 def _codex_profile_provider(profile_name: str | None) -> tuple[str, str, dict[str, Any]]:
@@ -18639,6 +19099,35 @@ def test_backend_responses_websocket_reused_socket_reconnects_unsent_turn_when_u
     assert len(parent_upstream_1.sent_text) == 1
     assert len(parent_upstream_2.sent_text) == 1
     assert asyncio.run(_read_subagent_ws_marker(marker_key)) == "acct_ws_parent_a"
+
+
+@pytest.mark.parametrize("path", ["/backend-api/codex/responses", "/v1/responses"])
+def test_pool_share_websocket_denies_empty_pool_before_forwarding(app_instance, path):
+    async def create_key() -> str:
+        async with SessionLocal() as session:
+            key = await ApiKeysService(ApiKeysRepository(session)).create_key(
+                ApiKeyCreateData(
+                    name="empty pool",
+                    allowed_models=None,
+                    limits=[
+                        LimitRuleInput(
+                            limit_type="total_tokens",
+                            limit_window="5h",
+                            max_value=1000,
+                            pool_share=PoolShare(percent=50, capacity_by_plan={"plus": 1000}),
+                        ),
+                    ],
+                )
+            )
+            return key.key
+
+    with TestClient(app_instance, client=("127.0.0.1", 50000)) as client:
+        assert client.portal is not None
+        headers = {"Authorization": f"Bearer {client.portal.call(create_key)}"}
+        with client.websocket_connect(f"ws://localhost{path}", headers=headers) as websocket:
+            websocket.send_json(_websocket_response_create("empty pool"))
+            event = websocket.receive_json()
+            assert event["error"]["code"] == "rate_limit_exceeded"
 
 
 def test_backend_responses_websocket_skips_token_expired_reauth_account_with_future_exp(

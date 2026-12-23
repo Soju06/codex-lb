@@ -256,6 +256,16 @@ def source_model_supported_tool_types(source: ModelSource, model: str) -> frozen
     return frozenset(supported)
 
 
+def source_model_is_priced(source: ModelSource, model: str, *, include_audio: bool = False) -> bool:
+    """Whether the enabled ``ModelSourceModel`` entry for ``model`` defines pricing."""
+    entry = _enabled_source_model(source, model)
+    if entry is None:
+        return False
+    if entry.input_per_1m is not None or entry.cached_input_per_1m is not None or entry.output_per_1m is not None:
+        return True
+    return include_audio and entry.audio_per_minute is not None
+
+
 def source_model_cost_usd(
     source: ModelSource,
     model: str,

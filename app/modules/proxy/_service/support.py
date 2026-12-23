@@ -1220,6 +1220,9 @@ class _WebSocketRequestState:
     # references pinned to the uploading subscription account. Previous
     # response ownership is recorded separately after continuity lookup.
     source_route_excluded: bool = False
+    # True when pooled cost-share admission succeeded only via a model source
+    # price for a model missing from the global OpenAI catalog.
+    source_priced_admission_override: bool = False
     request_usage_budget: ApiKeyRequestUsageBudget | None = None
     # The budget the persisted API-key reservation was last grown to after the
     # HTTP bridge injected its own ``previous_response_id`` (issue #2090).

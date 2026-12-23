@@ -245,6 +245,7 @@ from app.modules.firewall.service import FirewallRepositoryPort, FirewallService
 from app.modules.model_sources.catalog import (
     source_model_audio_cost_usd,
     source_model_cost_usd,
+    source_model_is_priced,
     source_model_request_overrides,
     source_model_supported_tool_types,
     source_model_supports_compaction,
@@ -4669,6 +4670,7 @@ async def v1_chat_completions(
         request_model=request_model,
         request_service_tier=responses_payload.service_tier,
         request_usage_budget=estimate_api_key_request_usage(responses_payload),
+        request_model_priced=source_model_is_priced(source, request_model) if source is not None else None,
     )
     if source is not None:
         return await _source_chat_completion_response(
@@ -5269,6 +5271,7 @@ async def _source_endpoint_response(
         api_key,
         request_model=model,
         request_service_tier=None,
+        request_model_priced=source_model_is_priced(source, model),
     )
     # ``exclude_unset`` keeps field presence: explicit nulls reach the source,
     # omitted fields stay absent.
@@ -5373,6 +5376,7 @@ async def _source_audio_transcription_response(
         api_key,
         request_model=model,
         request_service_tier=None,
+        request_model_priced=source_model_is_priced(source, model, include_audio=True),
     )
     try:
         result = await forward_source_audio_transcription(
@@ -5428,7 +5432,10 @@ async def _source_audio_transcription_response(
     else:
         settle_usage = result.usage
         cost_override = None
-        if result.usage is None and _reservation_requires_usage(reservation):
+        audio_only_without_token_pricing = not source_model_is_priced(
+            source, model, include_audio=False
+        ) and source_model_is_priced(source, model, include_audio=True)
+        if (result.usage is None or audio_only_without_token_pricing) and _reservation_requires_usage(reservation):
             await _release_reservation(reservation)
             error = openai_error(
                 "usage_unavailable",
@@ -5560,6 +5567,7 @@ async def _source_responses_response(
             request_model=payload.model,
             request_service_tier=payload.service_tier,
             request_usage_budget=admission_budget,
+            request_model_priced=source_model_is_priced(source, payload.model),
         )
         owner = SourceDispatch(
             request=request,
@@ -9170,6 +9178,7 @@ async def _enforce_request_limits(
     request_service_tier: str | None,
     request_usage_budget: ApiKeyRequestUsageBudget | None = None,
     request_is_metadata: bool = False,
+    request_model_priced: bool | None = None,
 ) -> ApiKeyUsageReservationData | None:
     if api_key is None:
         return None
@@ -9183,6 +9192,7 @@ async def _enforce_request_limits(
                 request_service_tier=request_service_tier,
                 request_usage_budget=request_usage_budget,
                 request_is_metadata=request_is_metadata,
+                request_model_priced=request_model_priced,
             )
         except ApiKeyRateLimitExceededError as exc:
             message = f"{exc}. Usage resets at {exc.reset_at.isoformat()}Z."

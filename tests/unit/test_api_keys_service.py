@@ -148,6 +148,9 @@ class _FakeApiKeysRepository(ApiKeysRepositoryProtocol):
     async def list_model_sources_by_ids(self, source_ids: list[str]) -> list[ModelSource]:
         return [self._model_sources[source_id] for source_id in source_ids if source_id in self._model_sources]
 
+    async def pool_plan_counts(self, key_id: str) -> dict[str, int]:
+        raise AssertionError("fixed limits must not query pool capacity")
+
     async def list_all_accounts(self) -> list[Account]:
         self.list_all_accounts_calls += 1
         return list(self._accounts.values())
@@ -340,13 +343,15 @@ class _FakeApiKeysRepository(ApiKeysRepositoryProtocol):
         *,
         delta: int,
         expected_reset_at: datetime,
+        ceiling: int,
+        expected_pool_share: str | None,
     ) -> ReservationResult:
         limit = _find_limit_by_id(self._limits, limit_id)
         if limit is None:
             return ReservationResult(False, limit_id, None, None, None)
         if limit.reset_at != expected_reset_at:
             return ReservationResult(False, limit_id, limit.current_value, limit.max_value, limit.reset_at)
-        if limit.current_value + delta > limit.max_value:
+        if limit.pool_share != expected_pool_share or limit.current_value + delta > min(ceiling, limit.max_value):
             return ReservationResult(False, limit_id, limit.current_value, limit.max_value, limit.reset_at)
         limit.current_value += delta
         return ReservationResult(True, limit_id, limit.current_value, limit.max_value, limit.reset_at)

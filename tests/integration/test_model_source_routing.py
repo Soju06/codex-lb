@@ -17,7 +17,7 @@ from app.core.clients import http as http_module
 from app.core.clients.http import get_http_client
 from app.core.utils.sse import parse_sse_data_json
 from app.core.utils.time import utcnow
-from app.db.models import ApiKeyUsageReservation, RequestLog
+from app.db.models import Account, AccountStatus, ApiKeyUsageReservation, RequestLog
 from app.db.session import SessionLocal
 from app.modules.api_keys.repository import ApiKeysRepository
 from app.modules.api_keys.service import ApiKeyData, ApiKeysService, ApiKeyUsageReservationData
@@ -296,6 +296,88 @@ async def test_source_audio_transcription_bills_by_duration(async_client, source
         assert log.output_tokens == 0
         assert log.cost_usd == pytest.approx(0.60)
         assert log.status == "success"
+
+
+@pytest.mark.asyncio
+async def test_pool_share_audio_only_transcription_rejects_missing_duration(async_client, source_upstream):
+    await _enable_api_key_auth(async_client)
+    return_duration = True
+
+    async def transcribe(_request: web.Request) -> web.Response:
+        if return_duration:
+            return web.json_response({"text": "ok", "duration": 60.0})
+        return web.json_response(
+            {
+                "text": "no-duration",
+                "usage": {"type": "tokens", "input_tokens": 100, "output_tokens": 20},
+            }
+        )
+
+    base_url = await source_upstream(transcribe)
+    async with SessionLocal() as session:
+        session.add(
+            Account(
+                id="pool-audio-acc",
+                email="pool-audio@example.com",
+                plan_type="plus",
+                access_token_encrypted=b"enc-access",
+                refresh_token_encrypted=b"enc-refresh",
+                id_token_encrypted=b"enc-id",
+                last_refresh=utcnow(),
+                status=AccountStatus.ACTIVE,
+            )
+        )
+        await session.commit()
+    model = "whisper-audio-only"
+    source_id = await _create_model_source(
+        async_client,
+        name="asr-audio-only",
+        model=model,
+        base_url=base_url,
+        supports_audio_transcriptions=True,
+        audio_per_minute=0.30,
+    )
+    created = await async_client.post(
+        "/api/api-keys/",
+        json={
+            "name": "asr-pool-key",
+            "assignedSourceIds": [source_id],
+            "limits": [
+                {
+                    "limitType": "cost_usd",
+                    "limitWindow": "7d",
+                    "maxValue": 1_000_000,
+                    "poolShare": {"percent": 100, "capacityByPlan": {"plus": 1_000_000}},
+                },
+            ],
+        },
+    )
+    assert created.status_code == 200
+    key = created.json()["key"]
+    key_id = created.json()["id"]
+
+    ok_resp = await async_client.post(
+        "/v1/audio/transcriptions",
+        headers={"Authorization": f"Bearer {key}"},
+        data={"model": model},
+        files={"file": ("sample.wav", b"\x01\x02", "audio/wav")},
+    )
+    assert ok_resp.status_code == 200
+
+    return_duration = False
+    err_resp = await async_client.post(
+        "/v1/audio/transcriptions",
+        headers={"Authorization": f"Bearer {key}"},
+        data={"model": model},
+        files={"file": ("sample.wav", b"\x01\x02", "audio/wav")},
+    )
+    assert err_resp.status_code == 502
+    assert err_resp.json()["error"]["code"] == "usage_unavailable"
+
+    async with SessionLocal() as session:
+        limits = await ApiKeysRepository(session).get_limits_by_key(key_id)
+        assert len(limits) == 1
+        assert limits[0].current_value == 300_000
 
 
 @pytest.mark.asyncio
@@ -1292,6 +1374,98 @@ async def test_source_usage_settles_cost_from_source_pricing(async_client, sourc
         assert latest_log is not None
         assert latest_log.model_source_id == source_id
         assert latest_log.cost_usd == pytest.approx(expected_cost_usd)
+
+
+@pytest.mark.asyncio
+async def test_pool_share_cost_honors_selected_source_pricing(async_client, source_upstream):
+    await _enable_api_key_auth(async_client)
+
+    async def completion(request: web.Request) -> web.Response:
+        body = await request.json()
+        return web.json_response(
+            {
+                "id": "chatcmpl_pool_source",
+                "object": "chat.completion",
+                "created": 1,
+                "model": body["model"],
+                "choices": [
+                    {
+                        "index": 0,
+                        "message": {"role": "assistant", "content": "ok"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {
+                    "prompt_tokens": 100,
+                    "completion_tokens": 50,
+                    "total_tokens": 150,
+                },
+            }
+        )
+
+    base_url = await source_upstream(completion)
+    async with SessionLocal() as session:
+        session.add(
+            Account(
+                id="pool-source-acc",
+                email="pool-source@example.com",
+                plan_type="plus",
+                access_token_encrypted=b"enc-access",
+                refresh_token_encrypted=b"enc-refresh",
+                id_token_encrypted=b"enc-id",
+                last_refresh=utcnow(),
+                status=AccountStatus.ACTIVE,
+            )
+        )
+        await session.commit()
+    priced_source_id = await _create_model_source(
+        async_client,
+        name="pool-priced",
+        model="priced-source-only",
+        base_url=base_url,
+        input_per_1m=2.0,
+        output_per_1m=10.0,
+    )
+    unpriced_source_id = await _create_model_source(
+        async_client,
+        name="pool-unpriced",
+        model="gpt-5",
+        base_url=base_url,
+    )
+    rule = {
+        "limitType": "cost_usd",
+        "limitWindow": "7d",
+        "maxValue": 1_000_000,
+        "poolShare": {"percent": 100, "capacityByPlan": {"plus": 1_000_000}},
+    }
+    priced_key = (
+        await async_client.post(
+            "/api/api-keys/",
+            json={"name": "pool-priced-key", "assignedSourceIds": [priced_source_id], "limits": [rule]},
+        )
+    ).json()["key"]
+    unpriced_key = (
+        await async_client.post(
+            "/api/api-keys/",
+            json={"name": "pool-unpriced-key", "assignedSourceIds": [unpriced_source_id], "limits": [rule]},
+        )
+    ).json()["key"]
+
+    priced_resp = await async_client.post(
+        "/v1/chat/completions",
+        headers={"Authorization": f"Bearer {priced_key}"},
+        json={"model": "priced-source-only", "messages": [{"role": "user", "content": "hi"}]},
+    )
+    assert priced_resp.status_code == 200
+
+    # Even though "gpt-5" exists in the global OpenAI catalog, the selected source has no rates.
+    unpriced_resp = await async_client.post(
+        "/v1/chat/completions",
+        headers={"Authorization": f"Bearer {unpriced_key}"},
+        json={"model": "gpt-5", "messages": [{"role": "user", "content": "hi"}]},
+    )
+    assert unpriced_resp.status_code == 429
+    assert "priced model" in unpriced_resp.text
 
 
 @pytest.mark.asyncio

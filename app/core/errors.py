@@ -89,6 +89,7 @@ class ResponseFailedResponse(TypedDict):
 class ResponseFailedEvent(TypedDict):
     type: Literal["response.failed"]
     response: ResponseFailedResponse
+    status_code: NotRequired[int]
     _codex_lb_synthetic_transport_failure: NotRequired[bool]
 
 

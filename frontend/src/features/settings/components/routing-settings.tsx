@@ -398,7 +398,7 @@ export function RoutingSettings({
     parsedLimitWarmupIdleThreshold <= 100;
   const limitWarmupFieldsChanged =
     draft.limitWarmupModel.trim() !== settings.limitWarmupModel ||
-    draft.limitWarmupPrompt.trim() !== settings.limitWarmupPrompt ||
+    draft.limitWarmupPrompt !== settings.limitWarmupPrompt ||
     (limitWarmupExhaustedThresholdValid &&
       parsedLimitWarmupExhaustedThreshold !== settings.limitWarmupExhaustedThresholdPercent) ||
     (limitWarmupIdleThresholdValid &&
@@ -407,8 +407,8 @@ export function RoutingSettings({
   const limitWarmupFieldsValid =
     draft.limitWarmupModel.trim().length > 0 &&
     draft.limitWarmupModel.trim().length <= LIMIT_WARMUP_MODEL_MAX_LENGTH &&
-    draft.limitWarmupPrompt.trim().length > 0 &&
-    draft.limitWarmupPrompt.trim().length <= LIMIT_WARMUP_PROMPT_MAX_LENGTH &&
+    draft.limitWarmupPrompt.length > 0 &&
+    draft.limitWarmupPrompt.length <= LIMIT_WARMUP_PROMPT_MAX_LENGTH &&
     limitWarmupExhaustedThresholdValid &&
     limitWarmupIdleThresholdValid &&
     limitWarmupCooldownValid;
@@ -1534,7 +1534,7 @@ export function RoutingSettings({
                     onClick={() =>
                       void save({
                         limitWarmupModel: draft.limitWarmupModel.trim(),
-                        limitWarmupPrompt: draft.limitWarmupPrompt.trim(),
+                        limitWarmupPrompt: draft.limitWarmupPrompt,
                         limitWarmupExhaustedThresholdPercent: parsedLimitWarmupExhaustedThreshold,
                         limitWarmupIdleThresholdPercent: parsedLimitWarmupIdleThreshold,
                         limitWarmupCooldownSeconds: parsedLimitWarmupCooldown,

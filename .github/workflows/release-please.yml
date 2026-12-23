@@ -20,7 +20,7 @@ jobs:
     steps:
       - name: Run release-please
         id: release-please
-        uses: googleapis/release-please-action@668c1de704f17c706ec89857d41bc761a4835d9a
+        uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc
         with:
           token: ${{ secrets.RELEASE_PLEASE_TOKEN }}
           config-file: .github/release-please-config.json

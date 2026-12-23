@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-13T06:40:30.793907+00:00",
+  "updated_at": "2026-12-22T06:34:52.793462+00:00",
   "sources": [
     "https://models.dev/api.json",
     "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
@@ -1026,6 +1026,17 @@
       "long_context_cached_input_per_1m": 0.8,
       "cache_write_input_per_1m": 10.0,
       "priority_cache_write_input_per_1m": 20.0,
+      "long_context_cache_write_input_per_1m": 20.0
+    },
+    "gpt-6.3-astra-law": {
+      "input_per_1m": 8.0,
+      "output_per_1m": 40.0,
+      "cached_input_per_1m": 0.4,
+      "long_context_threshold_tokens": 272000.0,
+      "long_context_input_per_1m": 16.0,
+      "long_context_output_per_1m": 60.0,
+      "long_context_cached_input_per_1m": 0.8,
+      "cache_write_input_per_1m": 10.0,
       "long_context_cache_write_input_per_1m": 20.0
     },
     "gpt-daybreak-blue-latest": {

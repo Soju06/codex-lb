@@ -1399,6 +1399,107 @@ def test_websocket_pool_share_subscription_continuation_ignores_unpriced_assigne
     assert source_lookups == []
 
 
+def test_websocket_pool_share_subscription_continuation_rejects_uncataloged_source_priced_model(
+    app_instance,
+    monkeypatch,
+):
+    model = "source-only-priced-ws-sub-model"
+    account = SimpleNamespace(id="acct-ws-pool-sub-uncataloged", security_work_authorized=False)
+
+    async def seed_key_and_account() -> ApiKeyData:
+        async with SessionLocal() as session:
+            session.add(
+                Account(
+                    id=account.id,
+                    email="ws-pool-sub-uncataloged@example.com",
+                    plan_type="plus",
+                    access_token_encrypted=b"enc-access",
+                    refresh_token_encrypted=b"enc-refresh",
+                    id_token_encrypted=b"enc-id",
+                    last_refresh=utcnow(),
+                    status=AccountStatus.ACTIVE,
+                )
+            )
+            await session.commit()
+            return await ApiKeysService(ApiKeysRepository(session)).create_key(
+                ApiKeyCreateData(
+                    name="ws-pool-sub-uncataloged-key",
+                    allowed_models=None,
+                    limits=[
+                        LimitRuleInput(
+                            limit_type="cost_usd",
+                            limit_window="7d",
+                            max_value=1_000_000,
+                            pool_share=PoolShare(percent=100, capacity_by_plan={"plus": 1_000_000}),
+                        )
+                    ],
+                )
+            )
+
+    api_key = asyncio.run(seed_key_and_account())
+    priced_source = SimpleNamespace(
+        id="src-ws-priced-sub-fallback",
+        models=[
+            SimpleNamespace(
+                model=model,
+                is_enabled=True,
+                input_per_1m=2.0,
+                cached_input_per_1m=1.0,
+                output_per_1m=10.0,
+                audio_per_minute=None,
+            )
+        ],
+    )
+
+    async def allow_firewall(_request):
+        return None
+
+    async def allow_proxy_api_key(_authorization, **_kwargs):
+        return api_key
+
+    async def recorded_owner(self, **kwargs):
+        del self, kwargs
+        return account.id
+
+    async def fake_select_source(requested_model, _api_key, *, raw_model=None, require_streaming=False):
+        del raw_model, require_streaming
+        return (priced_source, model) if requested_model == model else None
+
+    async def fail_before_subscription_selection(*args, **kwargs):
+        del args, kwargs
+        pytest.fail("uncataloged source-priced pooled request must not dispatch to a subscription account")
+
+    monkeypatch.setattr(proxy_api_module, "_websocket_firewall_denial_response", allow_firewall)
+    monkeypatch.setattr(proxy_api_module, "validate_proxy_api_key_authorization", allow_proxy_api_key)
+    monkeypatch.setattr(proxy_module.ProxyService, "_resolve_websocket_previous_response_owner", recorded_owner)
+    monkeypatch.setattr(websocket_mixin_module, "select_responses_model_source", fake_select_source)
+    monkeypatch.setattr(
+        proxy_module.ProxyService,
+        "_select_websocket_connect_account",
+        fail_before_subscription_selection,
+    )
+
+    response_create = _websocket_response_create("continue uncataloged source turn")
+    response_create.update({"model": model, "previous_response_id": "resp_ws_owner_uncataloged_source"})
+
+    with TestClient(app_instance, client=("127.0.0.1", 50000)) as client:
+        with client.websocket_connect("ws://localhost/backend-api/codex/responses") as websocket:
+            websocket.send_text(json.dumps(response_create))
+            event = json.loads(websocket.receive_text())
+
+    assert event["type"] == "error"
+    assert event["status"] == 429
+    assert event["error"]["code"] == "rate_limit_exceeded"
+    assert "Pool share requires a priced model" in event["error"]["message"]
+
+    async def reservation_statuses() -> list[str]:
+        async with SessionLocal() as session:
+            rows = (await session.execute(select(ApiKeyUsageReservation))).scalars().all()
+            return [row.status for row in rows]
+
+    assert asyncio.run(reservation_statuses()) == ["released"]
+
+
 def _codex_profile_provider(profile_name: str | None) -> tuple[str, str, dict[str, Any]]:
     base_config = tomllib.loads(_CODEX_CLIENT_CONFIG.read_text(encoding="utf-8"))
     profile_config = (

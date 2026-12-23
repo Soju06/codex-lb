@@ -3970,6 +3970,13 @@ class _WebSocketMixin:
         request_state.client_ip = client_ip
         request_state.raw_source_model = raw_source_model
         request_state.source_route_excluded = source_route_excluded
+        request_state.source_priced_admission_override = bool(
+            request_model_priced is True
+            and refreshed_api_key is not None
+            and any(
+                limit.limit_type == "cost_usd" and limit.pool_share is not None for limit in refreshed_api_key.limits
+            )
+        )
         request_state.responses_lite_model = next_responses_lite_model
         request_state.expose_stale_previous_response_classifier = codex_session_affinity
         request_state.require_security_work_authorized = capability_route.require_security_work_authorized
@@ -4313,6 +4320,25 @@ class _WebSocketMixin:
                     error_type="server_error",
                 ),
                 error_code="model_source_requires_http_transport",
+                error_message=message,
+                downstream_activity=downstream_activity,
+            )
+            return None, None
+        if request_state.source_priced_admission_override:
+            message = "Pool share requires a priced model"
+            await proxy._emit_websocket_connect_failure(
+                websocket,
+                client_send_lock=client_send_lock,
+                account_id=None,
+                api_key=request_state.api_key or api_key,
+                request_state=request_state,
+                status_code=429,
+                payload=openai_error(
+                    "rate_limit_exceeded",
+                    message,
+                    error_type="rate_limit_error",
+                ),
+                error_code="rate_limit_exceeded",
                 error_message=message,
                 downstream_activity=downstream_activity,
             )

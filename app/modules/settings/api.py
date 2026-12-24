@@ -638,24 +638,26 @@ async def import_nordvpn_proxies(
     payload: NordVpnImportRequest,
     context: SettingsContext = Depends(get_settings_context),
 ) -> NordVpnImportResponse:
-    username, password = await _resolve_nordvpn_credentials(context, payload.username, payload.password)
-    pool_name = payload.pool_name.strip() if payload.pool_name is not None else None
-    if payload.pool_name is not None and not pool_name:
-        raise DashboardBadRequestError(
-            "Enter a pool name or turn off pool creation",
-            code="invalid_proxy_pool_name",
-        )
-    normalized_servers = []
-    for selection in payload.servers:
-        host = normalize_proxy_host(selection.proxy_host)
-        if host is None:
-            raise DashboardBadRequestError(
-                "Each selected server must be a NordVPN proxy hostname",
-                code="nordvpn_invalid_proxy_host",
-            )
-        normalized_servers.append((host, selection))
-
+    # Acquire the lock before credential lookup so no DB connection/transaction
+    # is opened while waiting behind another in-process import.
     async with _NORDVPN_IMPORT_LOCK:
+        username, password = await _resolve_nordvpn_credentials(context, payload.username, payload.password)
+        pool_name = payload.pool_name.strip() if payload.pool_name is not None else None
+        if payload.pool_name is not None and not pool_name:
+            raise DashboardBadRequestError(
+                "Enter a pool name or turn off pool creation",
+                code="invalid_proxy_pool_name",
+            )
+        normalized_servers = []
+        for selection in payload.servers:
+            host = normalize_proxy_host(selection.proxy_host)
+            if host is None:
+                raise DashboardBadRequestError(
+                    "Each selected server must be a NordVPN proxy hostname",
+                    code="nordvpn_invalid_proxy_host",
+                )
+            normalized_servers.append((host, selection))
+
         existing_rows = (
             await context.session.execute(
                 select(ProxyEndpoint.host, ProxyEndpoint.scheme, ProxyEndpoint.port, ProxyEndpoint.name)

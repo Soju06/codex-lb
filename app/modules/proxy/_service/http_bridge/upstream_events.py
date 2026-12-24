@@ -124,6 +124,7 @@ from app.modules.proxy._service.http_bridge.service_stubs import (
     _is_account_neutral_transport_drop,
     _is_missing_tool_output_error,
     _is_previous_response_not_found_error,
+    _is_response_output_event,
     _is_security_work_authorization_required_error,
     _match_websocket_request_state_for_anonymous_event,
     _matching_websocket_request_states_for_missing_tool_output_error,
@@ -1782,6 +1783,7 @@ def _relinquish_http_bridge_capacity_wait_ownership(
     """
     if request_state not in session.pending_requests:
         return
+    session.note_unanswered_send(request_state)
     session.pending_requests.remove(request_state)
     if _http_bridge_request_counts_against_queue(request_state):
         session.queued_request_count = max(0, session.queued_request_count - 1)
@@ -2475,6 +2477,20 @@ async def _retire_denied_http_bridge_anchor(
         )
     except Exception:
         logger.warning("Failed to retire a denied proxy-injected HTTP bridge anchor", exc_info=True)
+
+
+def _is_request_input_error(event_type: str | None, payload: dict[str, JsonValue] | None) -> bool:
+    """True when upstream refused the create for its input, so no reply follows.
+
+    ``invalid_response`` is about the reply, not the input: upstream has been
+    seen to answer the request after it.
+    """
+    code = _websocket_event_error_code(event_type, payload)
+    return (
+        _websocket_event_error_type(event_type, payload) == "invalid_request_error"
+        and code is not None
+        and code != "invalid_response"
+    )
 
 
 class _HTTPBridgeUpstreamEventsMixin:
@@ -3208,6 +3224,20 @@ class _HTTPBridgeUpstreamEventsMixin:
                         scheduler=scheduler,
                         clock=clock,
                     )
+                    if session.reply_ledger().orphaned:
+                        # Output frames carry no response id, so the ownerless
+                        # response cannot be told apart from any other stream
+                        # on this socket. Stop reading before it is delivered.
+                        async with session.lifecycle_lock:
+                            await self._fail_http_bridge_reader_and_maybe_retire(
+                                session,
+                                error_code="stream_incomplete",
+                                error_message="Upstream answered a request that is no longer waiting",
+                                penalize_account=False,
+                                retire_detail="ownerless_response",
+                                force_retire=True,
+                            )
+                        break
                     if await self._retire_http_bridge_after_drain_if_ready(session):
                         break
                     continue
@@ -3729,7 +3759,9 @@ class _HTTPBridgeUpstreamEventsMixin:
             grouped_previous_response_request_states: list[_WebSocketRequestState] = []
             anonymous_event_prefers_draining = event_type not in {"response.failed", "response.incomplete", "error"}
             if event_type == "response.created":
-                matched_request_state = _assign_websocket_response_id(session.pending_requests, response_id)
+                response_known, matched_request_state = session.claim_created_response(response_id)
+                if not response_known:
+                    matched_request_state = _assign_websocket_response_id(session.pending_requests, response_id)
                 created_request_state = matched_request_state
                 release_create_gate = matched_request_state is not None
             elif response_id is not None:
@@ -3737,6 +3769,9 @@ class _HTTPBridgeUpstreamEventsMixin:
                     session.pending_requests,
                     response_id,
                 )
+                release_create_gate = False
+            elif response_id is None and _is_response_output_event(event_type) and session.output_owner()[0]:
+                matched_request_state = session.output_owner()[1]
                 release_create_gate = False
             elif response_id is None:
                 matched_request_state = _match_websocket_request_state_for_anonymous_event(
@@ -3940,7 +3975,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                         previous_response_id_hint=previous_response_id_hint,
                         error_message=error_message,
                         allow_unanchored_previous_response_error=is_previous_response_not_found_event,
-                        allow_precreated_terminal_fallback=True,
+                        allow_precreated_terminal_fallback=response_id not in session.reply_ledger().created_ids,
                         prefer_draining_requests=anonymous_event_prefers_draining,
                     )
                 if terminal_request_state is not None:
@@ -4031,12 +4066,28 @@ class _HTTPBridgeUpstreamEventsMixin:
                         completed_delivery_scope.active = True
                         terminal_request_state.completed_delivery_scope = completed_delivery_scope
 
+            if event_type in {"response.completed", "response.failed", "response.incomplete"}:
+                session.note_terminal(None, response_id)
             # Every request popped from pending ownership above is now owned
             # exclusively by this bookkeeping continuation. Record the claim
             # (still under pending_lock) so an abort before finalization can
             # settle the reservation instead of leaking it (issue #1594).
             for claimed_request_state in (terminal_request_state, *grouped_previous_response_request_states):
                 if claimed_request_state is not None and claimed_request_state not in session.pending_requests:
+                    # An event that does not name the request's own response is
+                    # only a guess at its owner: the real reply may still arrive.
+                    session.note_terminal(
+                        claimed_request_state,
+                        response_id,
+                        rejected=(
+                            is_previous_response_not_found_event
+                            or is_missing_tool_output_event
+                            or (
+                                claimed_request_state.response_id is None
+                                and _is_request_input_error(event_type, payload)
+                            )
+                        ),
+                    )
                     claimed_request_state.terminal_settlement_phase = "claimed"
                     if claimed_request_state not in claimed_terminal_request_states:
                         claimed_terminal_request_states.append(claimed_request_state)
@@ -4583,6 +4634,7 @@ class _HTTPBridgeUpstreamEventsMixin:
             if auth_retry_result == "failed":
                 async with session.pending_lock:
                     if status_request_state in session.pending_requests:
+                        session.note_unanswered_send(status_request_state)
                         session.pending_requests.remove(status_request_state)
                         session.queued_request_count = max(0, session.queued_request_count - 1)
                 if is_http_bridge_account_neutral_replay(
@@ -4734,6 +4786,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                     session.downstream_turn_state = previous_downstream_turn_state
                     async with session.pending_lock:
                         if status_request_state in session.pending_requests:
+                            session.note_unanswered_send(status_request_state)
                             session.pending_requests.remove(status_request_state)
                             session.queued_request_count = max(0, session.queued_request_count - 1)
                     status_request_state.error_http_status_override = 502
@@ -4802,6 +4855,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                 session.headers = previous_headers
             async with session.pending_lock:
                 if status_request_state in session.pending_requests:
+                    session.note_unanswered_send(status_request_state)
                     session.pending_requests.remove(status_request_state)
                     session.queued_request_count = max(0, session.queued_request_count - 1)
             if replacement_session_selected:
@@ -4864,6 +4918,7 @@ class _HTTPBridgeUpstreamEventsMixin:
                     return
                 async with session.pending_lock:
                     if status_request_state in session.pending_requests:
+                        session.note_unanswered_send(status_request_state)
                         session.pending_requests.remove(status_request_state)
                         session.queued_request_count = max(0, session.queued_request_count - 1)
                 if staged:

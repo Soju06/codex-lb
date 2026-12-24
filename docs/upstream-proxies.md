@@ -16,8 +16,8 @@ In the upstream proxy section:
   first; remaining active endpoints in the same pool are available according to
   the existing route fallback rules.
 - **Default pool** applies when routing is enabled and an account has no
-  explicit binding. **Bind account** on an account chooses a pool for that
-  account specifically.
+  explicit binding. On an account's details page, **Proxy binding** (saved with
+  **Save binding**) chooses a pool for that account specifically.
 - A credential-bearing `http`, `socks5`, or `socks5h` endpoint shows a
   plaintext-credential warning because those hops send credentials unencrypted.
   Use an `https` proxy or an IP allowlist without credentials instead.

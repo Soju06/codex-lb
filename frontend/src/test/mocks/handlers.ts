@@ -1627,18 +1627,21 @@ export const handlers = [
         { status: 400 },
       );
     }
-    const existingHosts = new Set(
-      state.upstreamProxyAdmin.endpoints.map((endpoint) => endpoint.host.toLowerCase()),
+    const existingTransports = new Set(
+      state.upstreamProxyAdmin.endpoints.map(
+        (endpoint) => `${endpoint.scheme.toLowerCase()}|${endpoint.host.toLowerCase()}|${endpoint.port}`,
+      ),
     );
     const imported: UpstreamProxyAdmin["endpoints"] = [];
     let skippedCount = 0;
     for (const server of payload.servers) {
       const host = server.proxyHost.toLowerCase();
-      if (existingHosts.has(host)) {
+      const transport = `https|${host}|89`;
+      if (existingTransports.has(transport)) {
         skippedCount += 1;
         continue;
       }
-      existingHosts.add(host);
+      existingTransports.add(transport);
       const endpoint = {
         id: `ep_nordvpn_${state.upstreamProxyAdmin.endpoints.length + imported.length + 1}`,
         name: `NordVPN ${host.replace(/\.proxy\.nordvpn\.com$/, "")}`,

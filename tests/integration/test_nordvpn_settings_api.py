@@ -321,9 +321,10 @@ async def test_nordvpn_import_creates_encrypted_endpoints_and_optional_pool(asyn
         assert len(imported_rows) == 2
         encryptor = TokenEncryptor()
         assert {row.username for row in imported_rows} == {FIXTURE_USERNAME}
-        assert {encryptor.decrypt(row.password_encrypted) for row in imported_rows if row.password_encrypted} == {
+        assert all(bool(row.password_encrypted) for row in imported_rows)
+        assert [encryptor.decrypt(row.password_encrypted) for row in imported_rows if row.password_encrypted] == [
             FIXTURE_SECRET
-        }
+        ] * len(imported_rows)
         pool = await session.get(ProxyPool, payload["poolId"])
         assert pool is not None
         assert pool.name == "NordVPN Pool"

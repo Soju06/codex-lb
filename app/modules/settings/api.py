@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import ipaddress
 import socket
 import time
@@ -165,6 +166,11 @@ router = APIRouter(
     tags=["dashboard"],
     dependencies=[Depends(validate_dashboard_session), Depends(set_dashboard_error_format)],
 )
+
+# Serialize NordVPN read-check-insert-commit sections in-process so overlapping
+# requests cannot commit the same https:89 transport twice without adding a
+# breaking unique constraint migration on existing proxy_endpoints rows.
+_NORDVPN_IMPORT_LOCK = asyncio.Lock()
 
 
 # C2-2 routing/overload
@@ -649,49 +655,52 @@ async def import_nordvpn_proxies(
             )
         normalized_servers.append((host, selection))
 
-    existing_rows = (
-        await context.session.execute(
-            select(ProxyEndpoint.host, ProxyEndpoint.scheme, ProxyEndpoint.port, ProxyEndpoint.name)
-        )
-    ).all()
-    existing_transports = {(host.lower(), scheme.lower(), port) for host, scheme, port, _ in existing_rows}
-    taken_names = {name.casefold() for _, _, _, name in existing_rows}
-    encrypted_password = TokenEncryptor().encrypt(password)
-    imported_rows: list[ProxyEndpoint] = []
-    skipped = 0
-    for host, selection in normalized_servers:
-        transport = (host, NORDVPN_PROXY_SCHEME, NORDVPN_PROXY_PORT)
-        if transport in existing_transports:
-            skipped += 1
-            continue
-        existing_transports.add(transport)
-        base_name = proxy_display_name(selection.country_code, selection.city, host)
-        row = ProxyEndpoint(
-            name=unique_proxy_name(base_name, taken_names),
-            scheme=NORDVPN_PROXY_SCHEME,
-            host=host,
-            port=NORDVPN_PROXY_PORT,
-            username=username,
-            password_encrypted=encrypted_password,
-            is_active=True,
-        )
-        context.session.add(row)
-        imported_rows.append(row)
+    async with _NORDVPN_IMPORT_LOCK:
+        existing_rows = (
+            await context.session.execute(
+                select(ProxyEndpoint.host, ProxyEndpoint.scheme, ProxyEndpoint.port, ProxyEndpoint.name)
+            )
+        ).all()
+        existing_transports = {(host.lower(), scheme.lower(), port) for host, scheme, port, _ in existing_rows}
+        taken_names = {name.casefold() for _, _, _, name in existing_rows}
+        encrypted_password = TokenEncryptor().encrypt(password)
+        imported_rows: list[ProxyEndpoint] = []
+        skipped = 0
+        for host, selection in normalized_servers:
+            transport = (host, NORDVPN_PROXY_SCHEME, NORDVPN_PROXY_PORT)
+            if transport in existing_transports:
+                skipped += 1
+                continue
+            existing_transports.add(transport)
+            base_name = proxy_display_name(selection.country_code, selection.city, host)
+            row = ProxyEndpoint(
+                name=unique_proxy_name(base_name, taken_names),
+                scheme=NORDVPN_PROXY_SCHEME,
+                host=host,
+                port=NORDVPN_PROXY_PORT,
+                username=username,
+                password_encrypted=encrypted_password,
+                is_active=True,
+            )
+            context.session.add(row)
+            imported_rows.append(row)
 
-    pool_id: str | None = None
-    try:
-        await context.session.flush()
-        if pool_name is not None and imported_rows:
-            pool = ProxyPool(name=pool_name, is_active=True)
-            context.session.add(pool)
+        pool_id: str | None = None
+        try:
             await context.session.flush()
-            for sort_order, endpoint in enumerate(imported_rows):
-                context.session.add(ProxyPoolMember(pool_id=pool.id, endpoint_id=endpoint.id, sort_order=sort_order))
-            pool_id = pool.id
-        await context.session.commit()
-    except Exception:
-        await context.session.rollback()
-        raise
+            if pool_name is not None and imported_rows:
+                pool = ProxyPool(name=pool_name, is_active=True)
+                context.session.add(pool)
+                await context.session.flush()
+                for sort_order, endpoint in enumerate(imported_rows):
+                    context.session.add(
+                        ProxyPoolMember(pool_id=pool.id, endpoint_id=endpoint.id, sort_order=sort_order)
+                    )
+                pool_id = pool.id
+            await context.session.commit()
+        except Exception:
+            await context.session.rollback()
+            raise
     return NordVpnImportResponse(
         imported=[_proxy_endpoint_response(row) for row in imported_rows],
         skipped_count=skipped,

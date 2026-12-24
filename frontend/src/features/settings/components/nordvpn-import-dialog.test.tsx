@@ -172,12 +172,12 @@ describe("NordVpnImportDialog", () => {
         ],
         poolName: "US NordVPN",
       });
+      expect(toastMocks.success).toHaveBeenCalledWith(
+        "Imported 1 NordVPN endpoint(s). Created pool “US NordVPN”.",
+      );
+      expect(props.onImported).toHaveBeenCalledTimes(1);
+      expect(props.onOpenChange).toHaveBeenCalledWith(false);
     });
-    expect(toastMocks.success).toHaveBeenCalledWith(
-      "Imported 1 NordVPN endpoint(s). Created pool “US NordVPN”.",
-    );
-    expect(props.onImported).toHaveBeenCalledTimes(1);
-    expect(props.onOpenChange).toHaveBeenCalledWith(false);
     expect(dialog).toBeInTheDocument();
   });
 
@@ -241,6 +241,11 @@ describe("NordVpnImportDialog", () => {
       proxyHost: "us102.proxy.nordvpn.com",
     });
 
+    await user.type(screen.getByLabelText("Service username"), "x");
+    expect(screen.queryByText("Connection ok · exit IP 203.0.113.11 · us102 · 18ms")).not.toBeInTheDocument();
+    await user.clear(screen.getByLabelText("Service username"));
+    await user.type(screen.getByLabelText("Service username"), TEST_USERNAME);
+
     await user.click(screen.getByRole("checkbox", { name: "Create a pool from imported endpoints" }));
     expect(screen.queryByLabelText("Pool name")).not.toBeInTheDocument();
     await user.click(screen.getByRole("button", { name: "Import selected" }));
@@ -258,8 +263,8 @@ describe("NordVpnImportDialog", () => {
         ],
         poolName: null,
       });
+      expect(toastMocks.success).toHaveBeenCalledWith("Imported 1 NordVPN endpoint(s).");
     });
-    expect(toastMocks.success).toHaveBeenCalledWith("Imported 1 NordVPN endpoint(s).");
   });
 
   it("maps proxy auth errors, retries a failed catalog request, and reports an all-skipped import", async () => {
@@ -309,7 +314,7 @@ describe("NordVpnImportDialog", () => {
     expect(
       await screen.findByText("No endpoints imported. 1 selected servers are already configured."),
     ).toBeInTheDocument();
-    expect(props.onImported).not.toHaveBeenCalled();
+    expect(props.onImported).toHaveBeenCalledTimes(1);
     expect(props.onOpenChange).not.toHaveBeenCalled();
 
     const poolName = screen.getByLabelText("Pool name");

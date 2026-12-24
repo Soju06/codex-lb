@@ -215,6 +215,8 @@ def test_parse_catalog_rejects_malformed_or_empty_catalogs(raw: str) -> None:
         ("us..proxy.nordvpn.com", None),
         ("us_101.proxy.nordvpn.com", None),
         ("evil.example.com", None),
+        ("-us101.proxy.nordvpn.com", None),
+        ("us101-.proxy.nordvpn.com", None),
         (f"{'a' * 64}.proxy.nordvpn.com", None),
         (f"{'a' * 65}.proxy.nordvpn.com", None),
     ],
@@ -311,10 +313,33 @@ async def test_probe_nordvpn_proxy_classifies_auth_status(monkeypatch: pytest.Mo
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
+    "message",
+    [
+        "407 Proxy Authentication Required secret-detail",
+        "401 Unauthorized secret-detail",
+        "403 Forbidden secret-detail",
+    ],
+)
+async def test_probe_nordvpn_proxy_classifies_connect_proxy_error_auth_failure(
+    message: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _FakeAsyncClient.error = httpx.ProxyError(message)
+    _FakeAsyncClient.response = None
+    monkeypatch.setattr(nordvpn_module.httpx, "AsyncClient", _FakeAsyncClient)
+
+    with pytest.raises(NordVpnProxyAuthError) as exc_info:
+        await probe_nordvpn_proxy("us101.proxy.nordvpn.com", _FIXTURE_USER, _FIXTURE_SECRET)
+    assert "secret-detail" not in str(exc_info.value)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
     "scenario",
     [
         ("status", 500, None),
         ("error", 200, httpx.ProxyError("proxy rejected")),
+        ("error", 200, httpx.ProxyError("502 Bad Gateway")),
         ("bad_json", 200, None),
         ("bad_ip", 200, {"ip": "not-an-ip"}),
     ],

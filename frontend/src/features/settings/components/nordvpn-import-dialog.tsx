@@ -317,6 +317,7 @@ function NordVpnImportDialogBody({
             count: result.skippedCount,
           }),
         );
+        onImported();
         return;
       }
       const parts = [
@@ -428,7 +429,10 @@ function NordVpnImportDialogBody({
               <Input
                 id="nordvpn-username"
                 value={username}
-                onChange={(event) => setUsername(event.target.value)}
+                onChange={(event) => {
+                  setUsername(event.target.value);
+                  setTestResult(null);
+                }}
                 autoComplete="off"
                 autoCapitalize="none"
                 spellCheck={false}
@@ -441,7 +445,10 @@ function NordVpnImportDialogBody({
                 id="nordvpn-password"
                 type="password"
                 value={password}
-                onChange={(event) => setPassword(event.target.value)}
+                onChange={(event) => {
+                  setPassword(event.target.value);
+                  setTestResult(null);
+                }}
                 autoComplete="new-password"
                 disabled={disabled}
               />

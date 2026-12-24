@@ -3,6 +3,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import logging
+import re
 import time
 from typing import Any
 
@@ -26,6 +27,14 @@ CATALOG_REQUEST_TIMEOUT_SECONDS = 25.0
 PROBE_REQUEST_TIMEOUT_SECONDS = 15.0
 
 logger = logging.getLogger(__name__)
+_CONNECT_AUTH_ERROR_PATTERN = re.compile(r"^(?:401|403|407)(?:\b|$)")
+
+
+def _proxy_error_is_auth_failure(exc: httpx.ProxyError) -> bool:
+    candidates = [str(exc)]
+    if exc.__cause__ is not None:
+        candidates.append(str(exc.__cause__))
+    return any(_CONNECT_AUTH_ERROR_PATTERN.match(text.strip()) for text in candidates if text)
 
 
 class NordVpnCatalogUnavailableError(RuntimeError):
@@ -123,6 +132,10 @@ def normalize_proxy_host(raw: str) -> str | None:
     if not all(
         label
         and len(label) <= 63
+        and label[0].isascii()
+        and label[0].isalnum()
+        and label[-1].isascii()
+        and label[-1].isalnum()
         and all(character.isascii() and (character.isalnum() or character == "-") for character in label)
         for label in host.split(".")
     ):
@@ -323,6 +336,11 @@ async def probe_nordvpn_proxy(server_host: str, username: str, password: str) ->
             trust_env=False,
         ) as client:
             response = await client.get(NORDVPN_TEST_URL, headers={"Accept": "application/json"})
+    except httpx.ProxyError as exc:
+        if _proxy_error_is_auth_failure(exc):
+            raise NordVpnProxyAuthError("NordVPN proxy authentication failed") from exc
+        logger.warning("NordVPN proxy probe failed host=%s error=%s", host, type(exc).__name__)
+        raise NordVpnProxyUnreachableError("NordVPN proxy probe failed") from exc
     except httpx.HTTPError as exc:
         logger.warning("NordVPN proxy probe failed host=%s error=%s", host, type(exc).__name__)
         raise NordVpnProxyUnreachableError("NordVPN proxy probe failed") from exc

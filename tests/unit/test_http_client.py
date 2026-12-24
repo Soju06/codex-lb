@@ -33,10 +33,8 @@ def _isolate_shared_ssl_context() -> Iterator[None]:
     # The shared context is a process-wide cache; every test starts from an
     # empty cache so ``_build_ssl_context`` patches take effect per test.
     http_module._reset_shared_ssl_context()
-    http_module._shared_system_ssl_context.cache_clear()
     yield
     http_module._reset_shared_ssl_context()
-    http_module._shared_system_ssl_context.cache_clear()
 
 
 @pytest.mark.asyncio
@@ -451,7 +449,7 @@ def test_shared_ssl_context_matches_a_fresh_build_verification_policy() -> None:
     assert sorted(map(repr, shared.get_ca_certs())) == sorted(map(repr, fresh.get_ca_certs()))
 
 
-def test_shared_system_ssl_context_lazily_preserves_default_verification_policy(
+def test_shared_ssl_context_loads_certifi_roots_when_system_store_is_empty(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     empty_cert_file = tmp_path / "empty.pem"
@@ -460,10 +458,10 @@ def test_shared_system_ssl_context_lazily_preserves_default_verification_policy(
     empty_cert_dir.mkdir()
     monkeypatch.setenv("SSL_CERT_FILE", str(empty_cert_file))
     monkeypatch.setenv("SSL_CERT_DIR", str(empty_cert_dir))
-    shared = http_module._shared_system_ssl_context()
-    fresh = ssl.create_default_context()
+    shared = http_module._shared_ssl_context()
+    fresh = http_module._build_ssl_context()
 
-    assert http_module._shared_system_ssl_context() is shared
+    assert http_module._shared_ssl_context() is shared
     assert shared is not fresh
     assert shared.verify_mode == fresh.verify_mode == ssl.CERT_REQUIRED
     assert shared.check_hostname is fresh.check_hostname is True
@@ -471,6 +469,7 @@ def test_shared_system_ssl_context_lazily_preserves_default_verification_policy(
     assert shared.verify_flags == fresh.verify_flags
     assert shared.options == fresh.options
     assert shared.cert_store_stats() == fresh.cert_store_stats()
+    assert len(shared.get_ca_certs(binary_form=True)) > 0
     assert shared.get_ca_certs(binary_form=True) == fresh.get_ca_certs(binary_form=True)
 
 

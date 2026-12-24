@@ -2079,6 +2079,89 @@ async def test_connect_responses_websocket_reuses_system_tls_across_client_lifec
 
 
 @pytest.mark.asyncio
+async def test_connect_responses_websocket_verifies_certifi_roots_when_system_store_is_empty(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(proxy_websocket_module, "discover_native_egress_client", lambda: None)
+    key = ec.generate_private_key(ec.SECP256R1())
+    subject = x509.Name([x509.NameAttribute(NameOID.COMMON_NAME, "localhost")])
+    certificate = (
+        x509.CertificateBuilder()
+        .subject_name(subject)
+        .issuer_name(subject)
+        .public_key(key.public_key())
+        .serial_number(2)
+        .not_valid_before(datetime(2020, 1, 1, tzinfo=UTC))
+        .not_valid_after(datetime(2120, 1, 1, tzinfo=UTC))
+        .add_extension(x509.SubjectAlternativeName([x509.DNSName("localhost")]), critical=False)
+        .add_extension(x509.BasicConstraints(ca=True, path_length=None), critical=True)
+        .add_extension(
+            x509.KeyUsage(
+                digital_signature=True,
+                content_commitment=False,
+                key_encipherment=False,
+                data_encipherment=False,
+                key_agreement=False,
+                key_cert_sign=True,
+                crl_sign=True,
+                encipher_only=False,
+                decipher_only=False,
+            ),
+            critical=True,
+        )
+        .sign(key, hashes.SHA256())
+    )
+    certificate_path = tmp_path / "certifi-ca.pem"
+    certificate_path.write_bytes(certificate.public_bytes(serialization.Encoding.PEM))
+    key_path = tmp_path / "certifi-ca.key"
+    key_path.write_bytes(
+        key.private_bytes(
+            serialization.Encoding.PEM,
+            serialization.PrivateFormat.PKCS8,
+            serialization.NoEncryption(),
+        )
+    )
+    empty_cert_file = tmp_path / "empty.pem"
+    empty_cert_file.write_text("")
+    empty_cert_dir = tmp_path / "empty-cert-dir"
+    empty_cert_dir.mkdir()
+    monkeypatch.setenv("SSL_CERT_FILE", str(empty_cert_file))
+    monkeypatch.setenv("SSL_CERT_DIR", str(empty_cert_dir))
+    monkeypatch.setattr(certifi, "where", lambda: str(certificate_path))
+
+    server_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    server_context.load_cert_chain(certificate_path, key_path)
+
+    async def upstream_handler(connection):
+        assert await connection.recv() == "hello"
+        await connection.send('{"type":"response.completed"}')
+
+    await http_module.close_http_client()
+    try:
+        async with websocket_serve(upstream_handler, "127.0.0.1", 0, ssl=server_context) as server:
+            port = server.sockets[0].getsockname()[1]
+            settings = SimpleNamespace(
+                upstream_base_url=f"https://localhost:{port}/backend-api",
+                upstream_connect_timeout_seconds=7.0,
+                proxy_downstream_websocket_idle_timeout_seconds=120.0,
+                max_sse_event_bytes=4321,
+                upstream_websocket_trust_env=False,
+            )
+            monkeypatch.setattr(proxy_websocket_module, "get_settings", lambda: settings)
+            await http_module.init_http_client()
+            websocket = await connect_responses_websocket({}, "access-token", None, allow_direct_egress=True)
+            try:
+                await websocket.send_text("hello")
+                message = await websocket.receive()
+                assert message.kind == "text"
+                assert message.text == '{"type":"response.completed"}'
+            finally:
+                await websocket.close()
+    finally:
+        await http_module.close_http_client()
+
+
+@pytest.mark.asyncio
 async def test_connect_responses_websocket_traverses_http_proxy_smoke(monkeypatch):
     async def upstream_handler(connection):
         assert await connection.recv() == "hello"

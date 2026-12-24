@@ -2454,8 +2454,10 @@ async def test_submit_marks_retry_circuit_suppression_as_local_pre_dispatch_refu
         "_http_bridge_precreated_retry_block",
         AsyncMock(return_value=(12.0, "cooldown")),
     )
-    monkeypatch.setattr(service, "_release_http_bridge_admission_preregistration", AsyncMock())
-    monkeypatch.setattr(service, "_retire_idle_http_bridge_session_on_cooldown_suppression", AsyncMock())
+    release_preregistration = AsyncMock()
+    retire_idle_session = AsyncMock()
+    monkeypatch.setattr(service, "_release_http_bridge_admission_preregistration", release_preregistration)
+    monkeypatch.setattr(service, "_retire_idle_http_bridge_session_on_cooldown_suppression", retire_idle_session)
 
     with pytest.raises(ProxyResponseError) as exc_info:
         await service._submit_http_bridge_request_with_handoff(
@@ -2471,7 +2473,9 @@ async def test_submit_marks_retry_circuit_suppression_as_local_pre_dispatch_refu
     assert exc_info.value.payload["error"]["code"] == "upstream_request_timeout"
     assert exc_info.value.retry_after_seconds == 12
     assert exc_info.value.local_pre_dispatch_refusal is True
-    send_text.assert_not_awaited()
+    release_preregistration.assert_awaited_once_with(session, request_state=request_state)
+    retire_idle_session.assert_awaited_once_with(session, owned_unanchored_handoff=False)
+    send_text.assert_not_called()
     assert not session.pending_requests
 
 

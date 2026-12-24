@@ -2424,6 +2424,58 @@ async def test_submit_marks_stale_anchor_generation_suppression_as_local_pre_dis
 
 
 @pytest.mark.asyncio
+async def test_submit_marks_retry_circuit_suppression_as_local_pre_dispatch_refusal(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The submit-time retry-circuit suppression refuses above the enqueue (issue #2388)."""
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    session = _make_bridge_session(key_value="retry-circuit-suppressed")
+    request_state = proxy_service._WebSocketRequestState(
+        request_id="req-retry-circuit-suppressed",
+        model="gpt-5.6",
+        service_tier=None,
+        reasoning_effort=None,
+        api_key_reservation=None,
+        started_at=time.monotonic(),
+        request_text='{"type":"response.create","input":"hello"}',
+        transport="http",
+        skip_request_log=True,
+    )
+    send_text = AsyncMock()
+    session.upstream = cast(
+        UpstreamWebSocket,
+        SimpleNamespace(send_text=send_text, close=AsyncMock()),
+    )
+    service._http_bridge_sessions[session.key] = session
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: _make_app_settings())
+    monkeypatch.setattr(service, "_http_bridge_precreated_retry_allowed", AsyncMock(return_value=False))
+    monkeypatch.setattr(
+        service,
+        "_http_bridge_precreated_retry_block",
+        AsyncMock(return_value=(12.0, "cooldown")),
+    )
+    monkeypatch.setattr(service, "_release_http_bridge_admission_preregistration", AsyncMock())
+    monkeypatch.setattr(service, "_retire_idle_http_bridge_session_on_cooldown_suppression", AsyncMock())
+
+    with pytest.raises(ProxyResponseError) as exc_info:
+        await service._submit_http_bridge_request_with_handoff(
+            session,
+            request_state=request_state,
+            text_data=request_state.request_text or "{}",
+            queue_limit=8,
+            request_scope_id="scope-retry-circuit-suppressed",
+            owned_unanchored_handoff=False,
+        )
+
+    assert exc_info.value.status_code == 503
+    assert exc_info.value.payload["error"]["code"] == "upstream_request_timeout"
+    assert exc_info.value.retry_after_seconds == 12
+    assert exc_info.value.local_pre_dispatch_refusal is True
+    send_text.assert_not_awaited()
+    assert not session.pending_requests
+
+
+@pytest.mark.asyncio
 async def test_submit_rejects_a_stale_durable_anchor_after_process_denial(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

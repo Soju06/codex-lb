@@ -2030,6 +2030,10 @@ class _HTTPBridgeRequestSubmitMixin:
                 cache_key_family=session.key.affinity_kind,
                 model_class=_extract_model_class(session.request_model) if session.request_model else None,
             )
+            # This admission refusal sits above the pending-request enqueue and
+            # the upstream send, so the request never left the proxy. Mark it
+            # as our own refusal so a native Codex client gets the 503 instead
+            # of an empty 200 (issue #2388).
             cooldown_error = ProxyResponseError(
                 503,
                 openai_error(
@@ -2037,6 +2041,7 @@ class _HTTPBridgeRequestSubmitMixin:
                     _http_bridge_retry_circuit_suppression_message(block_reason, retry_after_seconds),
                 ),
                 retry_after_seconds=retry_after_seconds,
+                local_pre_dispatch_refusal=True,
             )
             if _http_bridge_cooldown_suppression_is_replay_safe(request_state):
                 setattr(cooldown_error, _HTTP_BRIDGE_PRE_SUBMIT_FAILURE_ATTR, True)

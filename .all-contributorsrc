@@ -2190,6 +2190,16 @@
         "test",
         "doc"
       ]
+    },
+    {
+      "login": "SunkenCost",
+      "name": "SunkenCost",
+      "avatar_url": "https://avatars.githubusercontent.com/u/130772408?v=4",
+      "profile": "https://github.com/SunkenCost",
+      "contributions": [
+        "code",
+        "test"
+      ]
     }
   ],
   "contributorsPerLine": 7,

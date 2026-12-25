@@ -1170,7 +1170,10 @@ async def test_source_429_passes_through_with_its_retry_after_and_releases(async
 
 
 @pytest.mark.asyncio
-async def test_source_failure_terminal_releases_the_limited_key(async_client, source_upstream) -> None:
+@pytest.mark.parametrize("leading_failure", [False, True])
+async def test_source_failure_terminal_releases_the_limited_key(
+    async_client, source_upstream, leading_failure: bool
+) -> None:
     """A source that answers ``response.failed`` without usage produced no answer: release, never estimate."""
 
     await _enable_api_key_auth(async_client)
@@ -1187,7 +1190,8 @@ async def test_source_failure_terminal_releases_the_limited_key(async_client, so
             },
         }
     )
-    base_url = await source_upstream(_sse_handler(state, before_hold=[_created("resp_dispatch_failed"), failed]))
+    frames = [failed] if leading_failure else [_created("resp_dispatch_failed"), failed]
+    base_url = await source_upstream(_sse_handler(state, before_hold=frames))
     model = "dispatch-failure-terminal"
     source_id = await _create_model_source(
         async_client, name=model, model=model, base_url=base_url, supports_responses=True
@@ -1200,6 +1204,12 @@ async def test_source_failure_terminal_releases_the_limited_key(async_client, so
         assert response.status_code == 200
         text = "".join([chunk async for chunk in response.aiter_text()])
 
+    events = [json.loads(line[6:]) for line in text.splitlines() if line.startswith("data: {")]
+    terminal = next(event for event in events if event.get("type") == "response.failed")
+    assert terminal["response"]["model"] == model
+    if leading_failure:
+        created = next(event for event in events if event.get("type") == "response.created")
+        assert created["response"]["model"] == model
     assert "response.failed" in text
     reservations = await _reservations(key_id)
     assert [reservation.status for reservation in reservations] == ["released"]

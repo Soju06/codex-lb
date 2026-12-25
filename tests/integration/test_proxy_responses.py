@@ -3079,10 +3079,14 @@ async def test_v1_responses_routes(async_client):
         assert resp.status_code == 200
         lines = [line async for line in resp.aiter_lines() if line]
 
+    created = _extract_first_raw_event(lines)
+    assert created["type"] == "response.created"
+    assert created["response"]["model"] == payload["model"]
     event = _extract_first_event(lines)
     assert event["type"] == "response.failed"
     assert event["response"]["object"] == "response"
     assert event["response"]["status"] == "failed"
+    assert event["response"]["model"] == payload["model"]
     assert event["response"]["id"] == request_id
     assert event["response"]["error"]["code"] == "no_accounts"
 

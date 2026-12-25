@@ -32,7 +32,7 @@ from app.core.clients.codex import (
     create_codex_session,
     require_route_or_direct_egress_opt_in,
 )
-from app.core.clients.http import _shared_system_ssl_context
+from app.core.clients.http import _shared_ssl_context
 from app.core.clients.native_egress import (
     NativeEgressError,
     NativeEgressTransportError,
@@ -1234,7 +1234,7 @@ async def _connect_upstream_websocket(
         if subprotocols:
             optional_kwargs["subprotocols"] = cast(Sequence[Subprotocol], subprotocols)
         if urlparse(url).scheme == "wss":
-            optional_kwargs["ssl"] = _shared_system_ssl_context()
+            optional_kwargs["ssl"] = _shared_ssl_context()
         response = await websocket_connect(
             url,
             origin=origin,

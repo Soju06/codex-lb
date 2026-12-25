@@ -6,7 +6,7 @@ This note records implementation decisions behind the outbound client layer that
 
 ## Shared TLS verification context
 
-Every outbound aiohttp connector (the shared client generations built by `_build_http_client`, the per-call `create_codex_session()` sessions used by routed streams, bridge websockets, usage polls and token refreshes, the per-request SOCKS `_socks_proxy_connector`, and the dashboard proxy-endpoint probe) verifies upstream certificates with the same policy: `ssl.create_default_context()` plus the certifi bundle loaded on top.
+Every outbound Python TLS client (the shared client generations built by `_build_http_client`, the per-call `create_codex_session()` sessions used by routed streams, bridge websockets, usage polls and token refreshes, the per-request SOCKS `_socks_proxy_connector`, the dashboard proxy-endpoint probe, and the Python `websockets` fallback for direct `wss://` connections) verifies upstream certificates with the same policy: `ssl.create_default_context()` plus the certifi bundle loaded on top.
 
 Before the `perf-shared-ssl-context` change each of those call sites built a fresh `ssl.SSLContext`. Building one parses the system trust store and the certifi PEM (~120 CAs): measured at ~7.5 ms CPU and ~650-740 KB RSS per copy on x86 with Python 3.14, roughly 2-3x that on the production Neoverse-N1 host. On a `workers=1` deployment with several upstream calls per second that cost showed up as ~1.75-2.5% of event-loop-thread wall time in the non-GIL py-spy profile (OpenSSL releases the GIL while parsing, so `--gil` profiles do not see it) and as ~120 MB of duplicated X509 stores across the ~170 live sessions found in a heap probe.
 
@@ -171,11 +171,11 @@ For example, a 5,000-digit sequence is relayed as original text, while a
 640-digit negative sequence remains interpreted without precision loss.
 Strings and floating-point tokens do not use Python's integer conversion limit.
 
-## Python WSS system verification context
+## Python WSS shared verification context
 
-The Python `websockets` fallback uses a separate private `_shared_system_ssl_context()` for upstream `wss://` server verification. It calls `ssl.create_default_context()` with the system/environment trust inputs and preserves certificate and hostname checking. It does not add the certifi bundle used by the aiohttp context above. The [owning requirement](spec.md#requirement-python-wss-connections-reuse-system-verification-context) defines that boundary.
+The Python `websockets` fallback reuses the shared `_shared_ssl_context()` (`ssl.create_default_context()` augmented with `certifi.where()`) for upstream `wss://` server verification, matching all aiohttp connectors. Using bare `ssl.create_default_context()` without `certifi` broke Windows Python WSS connections when `chatgpt.com` rotated to Let's Encrypt's `YE1` intermediate chaining to `ISRG Root X2` (where Windows' default OpenSSL trust store only had the cross-signed `ISRG Root X2` expired on 2025-09-15 while `certifi` ships the self-signed `ISRG Root X2` valid until 2040). The [owning requirement](spec.md#requirement-python-wss-connections-reuse-system-verification-context) defines that boundary.
 
-Normal outbound-client initialization warms this context. Direct callers before initialization fill the same cache lazily, and shared HTTP-client refresh retains it. Full close/reinitialization rebuilds it from the then-current trust inputs; restarting the process also picks up changed roots. Plain `ws://` receives no server-TLS context. Proxy TLS, routed/native selection and cancellation ownership retain their existing behavior.
+Normal outbound-client initialization warms `_shared_ssl_context()` via `_build_http_client()`. Direct callers before initialization fill the same cache lazily, and shared HTTP-client refresh retains it. Full close/reinitialization clears the cache via `_reset_shared_ssl_context()` and rebuilds it from the then-current trust inputs; restarting the process also picks up changed roots. Plain `ws://` receives no server-TLS context. Proxy TLS, routed/native selection and cancellation ownership retain their existing behavior.
 
 This removes repeated default trust loading when separate Python WSS connections open. It does not save that work on every retained turn: those turns already reuse an upstream connection. The real TLS lifecycle regression checks repeated opens and refresh, trusted success, wrong-host and untrusted rejection, and full lifecycle reset. It does not attribute historical multi-second or minute-scale waits to TLS loading.
 

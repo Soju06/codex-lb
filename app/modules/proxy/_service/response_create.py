@@ -15,6 +15,7 @@ from uuid import uuid4
 
 from app.core.clients.proxy import (
     _AGENT_CONTROL_OUTPUT_ITEM_TYPES,
+    _RESPONSE_CREATE_PASS2_PRESERVE_TAIL,
     _RESPONSE_CREATE_TOOL_OUTPUT_OMISSION_NOTICE,
     CODEX_INSTALLATION_ID_HEADER,
     UPSTREAM_RESPONSE_CREATE_MAX_BYTES,
@@ -24,10 +25,15 @@ from app.core.clients.proxy import (
     _finalize_responses_lite_reasoning_context,
     _historical_agent_control_output_occurrences,
     _inline_content_images,
+    _is_inline_audio_reference,
+    _is_inline_file_reference,
     _is_inline_image_reference,
     _normalize_responses_lite_websocket_client_metadata,
     _payload_has_responses_lite_websocket_marker,
     _payload_uses_responses_lite,
+    _response_create_allows_pass2_slimming,
+    _response_create_inline_audio_notice_item,
+    _response_create_inline_file_notice_item,
     _response_create_inline_image_notice_item,
     _response_create_recent_suffix_start,
     _response_create_too_large_error_envelope,
@@ -421,7 +427,7 @@ def _slim_response_create_payload_for_upstream(
     tool_outputs_slimmed = 0
     images_slimmed = 0
     if protected_agent_control_output_occurrences is None:
-        protected_agent_control_output_occurrences = _agent_control_tool_output_occurrences(historical)
+        protected_agent_control_output_occurrences = _agent_control_tool_output_occurrences(input_items)
     agent_control_output_counts: dict[tuple[str, str], int] = {}
 
     slimmed_historical: list[JsonValue] = []
@@ -441,6 +447,30 @@ def _slim_response_create_payload_for_upstream(
 
     candidate_payload = dict(payload)
     candidate_payload["input"] = slimmed_historical + recent
+
+    if len(recent) > _RESPONSE_CREATE_PASS2_PRESERVE_TAIL and _response_create_allows_pass2_slimming(
+        payload, input_items
+    ):
+        candidate_bytes = len(json.dumps(candidate_payload, ensure_ascii=True, separators=(",", ":")).encode("utf-8"))
+        if candidate_bytes > max_bytes:
+            older_recent = recent[:-_RESPONSE_CREATE_PASS2_PRESERVE_TAIL]
+            tail_recent = recent[-_RESPONSE_CREATE_PASS2_PRESERVE_TAIL:]
+            slimmed_older_recent: list[JsonValue] = []
+            for item in older_recent:
+                (
+                    slimmed_item,
+                    item_tool_outputs_slimmed,
+                    item_images_slimmed,
+                ) = _slim_historical_response_input_item(
+                    item,
+                    protected_agent_control_output_occurrences=protected_agent_control_output_occurrences,
+                    agent_control_output_counts=agent_control_output_counts,
+                    slim_media=False,
+                )
+                tool_outputs_slimmed += item_tool_outputs_slimmed
+                images_slimmed += item_images_slimmed
+                slimmed_older_recent.append(slimmed_item)
+            candidate_payload["input"] = slimmed_historical + slimmed_older_recent + tail_recent
 
     if tool_outputs_slimmed == 0 and images_slimmed == 0:
         return payload, None
@@ -538,6 +568,7 @@ def _slim_historical_response_input_item(
     *,
     protected_agent_control_output_occurrences: Mapping[tuple[str, str], tuple[bool, ...]],
     agent_control_output_counts: dict[tuple[str, str], int],
+    slim_media: bool = True,
 ) -> tuple[JsonValue, int, int]:
     if not is_json_mapping(item):
         return item, 0, 0
@@ -570,14 +601,23 @@ def _slim_historical_response_input_item(
                 item_mapping["output"] = slimmed_output
                 images_slimmed += output_images_slimmed
 
-    content = item_mapping.get("content")
-    slimmed_content, content_images_slimmed = _slim_historical_response_content(content)
-    if content_images_slimmed > 0:
-        item_mapping["content"] = slimmed_content
-        images_slimmed += content_images_slimmed
+    if slim_media:
+        content = item_mapping.get("content")
+        slimmed_content, content_images_slimmed = _slim_historical_response_content(content)
+        if content_images_slimmed > 0:
+            item_mapping["content"] = slimmed_content
+            images_slimmed += content_images_slimmed
 
-    if item_type == "input_image" and _is_inline_image_reference(item_mapping.get("image_url")):
-        return _response_create_inline_image_notice_item(), tool_outputs_slimmed, images_slimmed + 1
+        if item_type == "input_image" and _is_inline_image_reference(item_mapping.get("image_url")):
+            return _response_create_inline_image_notice_item(), tool_outputs_slimmed, images_slimmed + 1
+        if item_type == "input_audio" and _is_inline_audio_reference(
+            item_mapping.get("audio_url"),
+            item_mapping.get("input_audio"),
+            item_mapping.get("data"),
+        ):
+            return _response_create_inline_audio_notice_item(), tool_outputs_slimmed, images_slimmed + 1
+        if item_type == "input_file" and _is_inline_file_reference(item_mapping.get("file_data")):
+            return _response_create_inline_file_notice_item(), tool_outputs_slimmed, images_slimmed + 1
 
     return item_mapping, tool_outputs_slimmed, images_slimmed
 

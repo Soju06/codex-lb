@@ -14,6 +14,7 @@ function renderSettings(overrides: Partial<Parameters<typeof UpstreamProxySettin
     onTestEndpoint: vi.fn().mockResolvedValue({ endpointId: "ep_primary", ok: true }),
     onCreatePool: vi.fn().mockResolvedValue(undefined),
     onAddPoolMember: vi.fn().mockResolvedValue(undefined),
+    onNordVpnImported: vi.fn(),
     ...overrides,
   };
 
@@ -33,8 +34,16 @@ describe("UpstreamProxySettings", () => {
     expect(screen.queryByLabelText("Endpoint")).not.toBeInTheDocument();
 
     expect(screen.getByRole("button", { name: "Add endpoint" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Import NordVPN" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Create pool" })).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Add member" })).toBeInTheDocument();
+  });
+
+  it("disables endpoint imports when endpoint management needs security:write", () => {
+    renderSettings({ canCreateEndpoint: false });
+
+    expect(screen.getByRole("button", { name: "Add endpoint" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Import NordVPN" })).toBeDisabled();
   });
 
   it("lists configured endpoints and pools in the summary", () => {

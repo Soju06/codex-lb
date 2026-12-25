@@ -116,27 +116,18 @@ def _build_ssl_context() -> ssl.SSLContext:
 
 @functools.cache
 def _shared_ssl_context() -> ssl.SSLContext:
-    """Return the process-wide verification context shared by aiohttp connectors.
+    """Return the process-wide verification context shared by outbound clients.
 
     Building a context parses the system store plus the certifi bundle
     (~7 ms CPU and ~700 KB per copy), and nothing mutates the context after
-    construction, so per-call sessions, SOCKS connectors, and the shared
-    client generations all reuse this one instance. ``_build_ssl_context`` is
-    looked up at call time so tests can still patch the constructor; the
-    cache is cleared by ``_reset_shared_ssl_context``.
+    construction, so aiohttp connectors, per-call sessions, SOCKS connectors,
+    the shared client generations, and the Python ``wss://`` fallback all reuse
+    this one instance. ``_build_ssl_context`` is looked up at call time so
+    tests can still patch the constructor; the cache is cleared by
+    ``_reset_shared_ssl_context``.
     """
 
     return _build_ssl_context()
-
-
-@functools.cache
-def _shared_system_ssl_context() -> ssl.SSLContext:
-    """Reuse Python WSS system/environment trust until outbound-client close.
-
-    Keep this separate from aiohttp's certifi-augmented verification policy.
-    The context remains immutable after its first construction.
-    """
-    return ssl.create_default_context()
 
 
 def _reset_shared_ssl_context() -> None:
@@ -423,7 +414,6 @@ async def init_http_client() -> HttpClient:
     async with _http_client_lock:
         if _http_client is not None:
             return _http_client.client
-        _shared_system_ssl_context()
         client = await _build_http_client()
         _http_client = _ManagedHttpClient(client=client)
         return client
@@ -481,7 +471,6 @@ async def close_http_client() -> None:
         _http_client = None
         _last_generationless_network_rotation_at = None
         _reset_shared_ssl_context()
-        _shared_system_ssl_context.cache_clear()
         clients = (
             *((client,) if client is not None else ()),
             *_retired_http_clients,

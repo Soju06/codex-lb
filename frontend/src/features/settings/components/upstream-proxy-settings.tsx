@@ -1,10 +1,11 @@
 import { useState } from "react";
-import { Boxes, CheckCircle2, Loader2, Network, Plus, Server, TriangleAlert, XCircle } from "lucide-react";
+import { Boxes, CheckCircle2, Globe, Loader2, Network, Plus, Server, TriangleAlert, XCircle } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Switch } from "@/components/ui/switch";
+import { NordVpnImportDialog } from "@/features/settings/components/nordvpn-import-dialog";
 import { ProxyEndpointCreateDialog } from "@/features/settings/components/proxy-endpoint-create-dialog";
 import { ProxyPoolCreateDialog } from "@/features/settings/components/proxy-pool-create-dialog";
 import { ProxyPoolMemberDialog } from "@/features/settings/components/proxy-pool-member-dialog";
@@ -29,6 +30,7 @@ export type UpstreamProxySettingsProps = {
   onTestEndpoint: (endpointId: string) => Promise<UpstreamProxyEndpointTestResponse>;
   onCreatePool: (payload: UpstreamProxyPoolCreateRequest) => Promise<unknown>;
   onAddPoolMember: (poolId: string, payload: UpstreamProxyPoolMemberRequest) => Promise<unknown>;
+  onNordVpnImported: () => void;
 };
 
 export function UpstreamProxySettings({
@@ -40,11 +42,13 @@ export function UpstreamProxySettings({
   onTestEndpoint,
   onCreatePool,
   onAddPoolMember,
+  onNordVpnImported,
 }: UpstreamProxySettingsProps) {
   const { t } = useTranslation();
   const endpointDialog = useDialogState();
   const poolDialog = useDialogState();
   const memberDialog = useDialogState();
+  const nordVpnDialog = useDialogState();
   const [testingEndpointId, setTestingEndpointId] = useState<string | null>(null);
   const [endpointTestResults, setEndpointTestResults] = useState<Record<string, UpstreamProxyEndpointTestResponse>>({});
 
@@ -127,6 +131,17 @@ export function UpstreamProxySettings({
           >
             <Plus className="h-3.5 w-3.5" />
 	            {t("upstreamProxy.actions.addEndpoint")}
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            className="h-8 gap-1.5 text-xs"
+            disabled={busy || !canCreateEndpoint}
+            onClick={() => nordVpnDialog.show()}
+          >
+            <Globe className="h-3.5 w-3.5" />
+            {t("upstreamProxy.actions.importNordVpn")}
           </Button>
           <Button
             type="button"
@@ -279,6 +294,12 @@ export function UpstreamProxySettings({
         endpoints={admin.endpoints}
         onOpenChange={memberDialog.onOpenChange}
         onSubmit={onAddPoolMember}
+      />
+      <NordVpnImportDialog
+        open={nordVpnDialog.open}
+        busy={busy}
+        onOpenChange={nordVpnDialog.onOpenChange}
+        onImported={onNordVpnImported}
       />
     </section>
   );

@@ -179,6 +179,13 @@ async def test_security_boundary_mutations_require_security_write(
         Permission.SECURITY_WRITE,
     )
     _assert_permission_required(
+        await async_client.post(
+            "/api/settings/upstream-proxy/nordvpn/import",
+            json={"servers": [{"proxyHost": "us101.proxy.nordvpn.com"}]},
+        ),
+        Permission.SECURITY_WRITE,
+    )
+    _assert_permission_required(
         await async_client.post("/api/dashboard-auth/guest/password", json={"password": "guest-secret-1"}),
         Permission.SECURITY_WRITE,
     )

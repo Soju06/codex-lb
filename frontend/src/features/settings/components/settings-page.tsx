@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { Settings } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { useLocation } from "react-router-dom";
@@ -62,6 +63,7 @@ export function SettingsPage() {
   const expandAdvanced = shouldExpandAdvancedSettings(location.search, location.hash);
   const advancedScrollToId = location.hash.replace(/^#/, "") || undefined;
   const { settingsQuery, updateSettingsMutation } = useSettings();
+  const queryClient = useQueryClient();
   const [initialRetryError, setInitialRetryError] = useState<string | null>(null);
   const { accountsQuery } = useAccounts();
   const authMode = useAuthStore((state) => state.authMode);
@@ -261,6 +263,9 @@ export function SettingsPage() {
                   onAddPoolMember={(poolId, payload) =>
                     addPoolMemberMutation.mutateAsync({ poolId, payload })
                   }
+                  onNordVpnImported={() => {
+                    void queryClient.invalidateQueries({ queryKey: ["settings", "upstream-proxy"] });
+                  }}
                 />
               ) : null}
               <ModelSourcesSettings disabled={controlsDisabled} />

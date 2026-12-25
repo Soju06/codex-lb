@@ -1,16 +1,31 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
+from types import SimpleNamespace
+from typing import cast
+
+import pytest
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.types import JsonValue
 from app.modules.proxy.complete_transcript import (
+    build_complete_replay_payload,
+    build_replay_input_snapshot,
+    build_unanchored_root_replay_payload,
     deduplicate_exact_replayed_tool_items,
+    derive_replay_input_turn_count,
     items_match_for_echo,
     materialize_output_items_from_events,
     output_item_identities_match,
     output_item_identity,
     output_item_identity_is_valid,
     terminal_output_is_valid,
+)
+from app.modules.proxy.durable_bridge_repository import (
+    DurableBridgeOperationSnapshot,
+    DurableBridgeRepository,
+    DurableBridgeTranscriptTurn,
 )
 
 
@@ -196,3 +211,438 @@ def test_tool_echo_deduplication_preserves_unhashable_malformed_types() -> None:
     malformed: JsonValue = {"type": [], "call_id": "call_1"}
 
     assert deduplicate_exact_replayed_tool_items([malformed]) == [malformed]
+
+
+def _turn(
+    number: int,
+    *,
+    parent_response_id: str | None,
+    response_id: str,
+    request_input: list[dict[str, object]],
+    output: list[dict[str, object]],
+) -> DurableBridgeTranscriptTurn:
+    operation = DurableBridgeOperationSnapshot(
+        operation_id=f"op_{number}",
+        session_id="session",
+        request_fingerprint=f"fingerprint_{number}",
+        account_id="account",
+        model="gpt-test",
+        parent_response_id=parent_response_id,
+        state="completed",
+        response_id=response_id,
+        request_text=json.dumps(
+            {
+                "type": "response.create",
+                "model": "gpt-test",
+                "previous_response_id": parent_response_id,
+                "input": request_input,
+            }
+        ),
+    )
+    return DurableBridgeTranscriptTurn(operation=operation, events=(), response_output_items_json=json.dumps(output))
+
+
+def test_build_complete_replay_payload_inserts_prior_assistant_output() -> None:
+    turns = [
+        _turn(
+            1,
+            parent_response_id=None,
+            response_id="resp_1",
+            request_input=[{"type": "message", "role": "user", "content": "hello"}],
+            output=[
+                {
+                    "id": "msg_1",
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "world"}],
+                }
+            ],
+        )
+    ]
+
+    replay = build_complete_replay_payload(
+        turns,
+        continuation_request_text=json.dumps(
+            {
+                "type": "response.create",
+                "model": "gpt-test",
+                "previous_response_id": "resp_1",
+                "input": [{"type": "message", "role": "user", "content": "follow up"}],
+            }
+        ),
+    )
+
+    assert replay is not None
+    roles = [item["role"] for item in json.loads(replay)["input"]]
+    assert roles == ["user", "assistant", "user"]
+
+
+def test_build_complete_replay_payload_rejects_broken_parent_continuation() -> None:
+    turns = [
+        _turn(
+            1,
+            parent_response_id=None,
+            response_id="resp_1",
+            request_input=[{"type": "message", "role": "user", "content": "first"}],
+            output=[
+                {
+                    "id": "msg_1",
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "answer"}],
+                }
+            ],
+        ),
+    ]
+
+    assert (
+        build_complete_replay_payload(
+            turns,
+            continuation_request_text=json.dumps(
+                {
+                    "type": "response.create",
+                    "model": "gpt-test",
+                    "previous_response_id": "not_resp_1",
+                    "input": [{"type": "message", "role": "user", "content": "follow up"}],
+                }
+            ),
+        )
+        is None
+    )
+
+
+def test_build_unanchored_root_replay_payload_sanitizes_legacy_history() -> None:
+    replay = build_unanchored_root_replay_payload(
+        json.dumps(
+            {
+                "type": "response.create",
+                "model": "gpt-test",
+                "input": [
+                    {"type": "message", "role": "user", "content": "hello", "id": "in_1"},
+                    {
+                        "type": "message",
+                        "role": "assistant",
+                        "status": "completed",
+                        "content": [{"type": "output_text", "text": "world"}],
+                    },
+                ],
+            }
+        )
+    )
+
+    assert replay is not None
+    items = json.loads(replay)["input"]
+    assert [item["role"] for item in items] == ["user", "assistant"]
+    assert all("id" not in item for item in items)
+
+
+def test_build_unanchored_root_replay_payload_rejects_anchored_body() -> None:
+    assert (
+        build_unanchored_root_replay_payload(
+            json.dumps(
+                {
+                    "type": "response.create",
+                    "previous_response_id": "resp_1",
+                    "input": [{"type": "message", "role": "user", "content": "delta"}],
+                }
+            )
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    "field, value",
+    [
+        ("prompt", {"id": "pmpt_account_scoped"}),
+        ("uploaded_file", {"id": "file_account_scoped"}),
+    ],
+)
+def test_build_unanchored_root_replay_payload_rejects_account_scoped_top_level_fields(
+    field: str,
+    value: object,
+) -> None:
+    body = {
+        "type": "response.create",
+        "previous_response_id": None,
+        "input": [{"type": "message", "role": "user", "content": "history"}],
+        field: value,
+    }
+
+    assert build_unanchored_root_replay_payload(json.dumps(body)) is None
+
+
+@pytest.mark.parametrize(
+    ("request_text", "expected_turn_count"),
+    [
+        ('{"input":"first"}', 1),
+        ('{"input":[{"type":"message","role":"user","content":"first"}]}', 1),
+        (
+            '{"client_metadata":{"codex_lb_operation_id":"op-root"},'
+            '"input":[{"type":"message","role":"user","content":"first"}]}',
+            1,
+        ),
+        (
+            '{"input":[{"type":"message","role":"user","content":"first"},'
+            '{"type":"message","role":"assistant","content":[{"type":"output_text","text":"answer"}]},'
+            '{"type":"message","role":"user","content":"second"}]}',
+            2,
+        ),
+        (
+            '{"input":[{"type":"message","role":"user","content":"run it"},'
+            '{"type":"function_call","call_id":"call_1","name":"lookup","arguments":"{}"},'
+            '{"type":"function_call_output","call_id":"call_1","output":"done"},'
+            '{"type":"function_call","call_id":"call_2","name":"lookup","arguments":"{}"},'
+            '{"type":"function_call_output","call_id":"call_2","output":"done"}]}',
+            3,
+        ),
+        ('{"input":[{"type":"message"}]}', None),
+        ('{"previous_response_id":"resp_1","input":"first"}', None),
+    ],
+)
+def test_derive_replay_input_turn_count_validates_root_history(
+    request_text: str,
+    expected_turn_count: int | None,
+) -> None:
+    assert derive_replay_input_turn_count(request_text) == expected_turn_count
+
+
+def test_build_replay_input_snapshot_is_self_contained_and_strips_ids() -> None:
+    snapshot = build_replay_input_snapshot(
+        [],
+        request_text=json.dumps(
+            {
+                "type": "response.create",
+                "model": "gpt-test",
+                "previous_response_id": "stale",
+                "input": [{"type": "message", "role": "user", "content": "hello", "id": "in_1"}],
+            }
+        ),
+        response_output_items_json=json.dumps(
+            [
+                {
+                    "type": "message",
+                    "id": "msg_1",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "world"}],
+                },
+                {"type": "reasoning", "id": "rs_1", "summary": []},
+            ]
+        ),
+    )
+
+    assert snapshot is not None
+    items = json.loads(snapshot)
+    assert [item["role"] for item in items] == ["user", "assistant"]
+    assert all("id" not in item for item in items)
+
+
+def test_build_replay_input_snapshot_rejects_bounds() -> None:
+    assert (
+        build_replay_input_snapshot(
+            [],
+            request_text=json.dumps(
+                {"type": "response.create", "input": [{"type": "message", "role": "user", "content": "hello"}]}
+            ),
+            response_output_items_json=json.dumps(
+                [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ok"}]}]
+            ),
+            max_input_items=1,
+        )
+        is None
+    )
+
+
+@pytest.mark.asyncio
+async def test_complete_transcript_prefers_snapshot_when_parent_chain_is_missing() -> None:
+    row = SimpleNamespace(
+        operation_id="op_snapshot",
+        session_id="session",
+        request_fingerprint="fingerprint",
+        account_id="account",
+        model="gpt-test",
+        parent_response_id="purged-parent",
+        state="completed",
+        response_id="resp_snapshot",
+        recovery_dispatch_count=0,
+        request_text=json.dumps(
+            {
+                "type": "response.create",
+                "model": "gpt-test",
+                "previous_response_id": "purged-parent",
+                "input": [{"type": "message", "role": "user", "content": "old delta"}],
+            }
+        ),
+        event_spool_complete=True,
+        transcript_version=1,
+        response_output_items_json="[]",
+        response_output_items_complete=True,
+        response_replay_input_json=json.dumps(
+            [
+                {"type": "message", "role": "user", "content": "first"},
+                {
+                    "type": "message",
+                    "role": "assistant",
+                    "status": "completed",
+                    "content": [{"type": "output_text", "text": "answer"}],
+                },
+            ]
+        ),
+        response_replay_input_complete=True,
+        response_replay_input_turn_count=3,
+    )
+
+    class _Session:
+        async def scalar(self, statement: object) -> object:
+            return row
+
+    turns = await DurableBridgeRepository(cast(AsyncSession, _Session())).get_complete_transcript(
+        response_id="resp_snapshot"
+    )
+
+    assert turns is not None
+    assert len(turns) == 1
+    assert turns[0].replay_input_includes_response_output is True
+    assert turns[0].represented_turn_count == 3
+    assert (
+        await DurableBridgeRepository(cast(AsyncSession, _Session())).get_complete_transcript(
+            response_id="resp_snapshot",
+            max_turns=2,
+        )
+        is None
+    )
+    row.request_text = json.dumps(
+        {
+            "type": "response.create",
+            "model": "gpt-test",
+            "previous_response_id": "purged-parent",
+            "instructions": "x" * 600,
+            "input": [{"type": "message", "role": "user", "content": "old delta"}],
+        }
+    )
+    # The retained snapshot itself is small, but the synthetic request also
+    # carries the original payload fields and must stay within max_bytes.
+    assert (
+        await DurableBridgeRepository(cast(AsyncSession, _Session())).get_complete_transcript(
+            response_id="resp_snapshot",
+            max_bytes=512,
+        )
+        is None
+    )
+    replay = build_complete_replay_payload(
+        turns,
+        continuation_request_text=json.dumps(
+            {
+                "type": "response.create",
+                "model": "gpt-test",
+                "previous_response_id": "resp_snapshot",
+                "input": [{"type": "message", "role": "user", "content": "continue"}],
+            }
+        ),
+    )
+    assert replay is not None
+    assert [item["role"] for item in json.loads(replay)["input"]] == ["user", "assistant", "user"]
+
+    # Rows created before the turn-count migration carry the zero sentinel;
+    # their historical depth is unknown and must not be replayed.
+    row.response_replay_input_turn_count = 0
+    assert (
+        await DurableBridgeRepository(cast(AsyncSession, _Session())).get_complete_transcript(
+            response_id="resp_snapshot",
+        )
+        is None
+    )
+
+
+@pytest.mark.parametrize(
+    ("persisted_turn_count", "max_turns", "expected_turn_count"),
+    [(0, 1, None), (1, 1, 1), (2, 1, None)],
+)
+@pytest.mark.asyncio
+async def test_complete_transcript_bounds_unsnapshotted_root_by_persisted_depth(
+    persisted_turn_count: int,
+    max_turns: int,
+    expected_turn_count: int | None,
+) -> None:
+    row = SimpleNamespace(
+        operation_id="op_root",
+        session_id="session",
+        request_fingerprint="fingerprint",
+        account_id="account",
+        model="gpt-test",
+        parent_response_id=None,
+        state="completed",
+        response_id="resp_root",
+        recovery_dispatch_count=0,
+        request_text=json.dumps(
+            {
+                "type": "response.create",
+                "model": "gpt-test",
+                "input": [
+                    {"type": "message", "role": "user", "content": "first"},
+                    {"type": "message", "role": "assistant", "content": "answer"},
+                    {"type": "message", "role": "user", "content": "second"},
+                ],
+            }
+        ),
+        event_spool_complete=False,
+        transcript_version=1,
+        response_output_items_json=json.dumps(
+            [{"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "done"}]}]
+        ),
+        response_output_items_complete=True,
+        response_replay_input_json=None,
+        response_replay_input_complete=False,
+        response_replay_input_turn_count=persisted_turn_count,
+    )
+
+    class _Session:
+        async def scalar(self, statement: object) -> object:
+            return row
+
+    repository = DurableBridgeRepository(cast(AsyncSession, _Session()))
+    turns = await repository.get_complete_transcript(response_id="resp_root", max_turns=max_turns)
+    if expected_turn_count is None:
+        assert turns is None
+    else:
+        assert turns is not None
+        assert len(turns) == 1
+        assert turns[0].represented_turn_count == expected_turn_count
+
+
+@pytest.mark.parametrize("max_turns", [1, 2, 3])
+@pytest.mark.asyncio
+async def test_complete_transcript_accumulates_unsnapshotted_chain_depth(max_turns: int) -> None:
+    rows = [
+        replace(
+            _turn(
+                number,
+                parent_response_id=f"resp_{number - 1}" if number > 1 else None,
+                response_id=f"resp_{number}",
+                request_input=[],
+                output=[],
+            ).operation,
+            response_output_items_complete=True,
+            response_output_items_json="[]",
+            response_replay_input_turn_count=1,
+        )
+        for number in (3, 2, 1)
+    ]
+
+    class Session:
+        async def scalar(self, _statement: object) -> object:
+            return rows.pop(0)
+
+    turns = await DurableBridgeRepository(cast(AsyncSession, Session())).get_complete_transcript(
+        response_id="resp_3",
+        max_turns=max_turns,
+    )
+    if max_turns < 3:
+        assert turns is None
+    else:
+        assert turns is not None
+        assert [turn.operation.response_id for turn in turns] == ["resp_1", "resp_2", "resp_3"]
+        assert sum(turn.represented_turn_count for turn in turns) == 3

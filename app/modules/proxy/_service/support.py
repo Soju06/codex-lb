@@ -1418,6 +1418,23 @@ class _WebSocketRequestState:
     operation_rebound_from_parent_response_id: str | None = None
     operation_replay: bool = False
     operation_dispatched: bool = False
+    # Durable predecessor identity retained while the client's own anchor is
+    # absent (for example a hard-continuity root whose local anchor was
+    # compacted away). The gated complete-transcript recovery reads it to
+    # prove the replay against the durable chain before dispatching it.
+    complete_transcript_recovery_anchor: str | None = None
+    # Number of complete-transcript recovery replays authorized for this
+    # request state. The recovery path allows exactly one per request.
+    complete_transcript_recovery_count: int = 0
+    # Set only after the durable operation rebind succeeded and the replay
+    # body was authorized for dispatch. Cleanup uses it to distinguish a
+    # pre-dispatch recovery failure from an ordinary admission failure.
+    complete_transcript_recovery_retry_authorized: bool = False
+    # Represented-turn depth of the last dispatched complete-transcript
+    # replay (``-1`` marks an explicitly unknown depth). Terminal
+    # persistence adds one represented turn for the operation itself and
+    # refuses to persist a replay snapshot whose depth it cannot prove.
+    recovery_replay_turn_count: int = 0
     # Last response identity successfully written to the durable operation.
     # Retry setup may clear the active response before a replacement is
     # acknowledged, but fallback settlement must still fence against this ID.

@@ -256,6 +256,7 @@ from app.modules.proxy.complete_transcript import (
 from app.modules.proxy.context_dispatch import record_context_dispatch
 from app.modules.proxy.continuity import is_http_bridge_account_neutral_replay
 from app.modules.proxy.durable_bridge_repository import (
+    DURABLE_BRIDGE_TRANSCRIPT_REJECTED,
     DurableBridgeOperationSnapshot,
     durable_bridge_api_key_scope,
 )
@@ -804,6 +805,8 @@ async def _build_http_bridge_replay_input_snapshot(
     max_input_items = int(getattr(settings, "http_responses_session_bridge_complete_transcript_max_input_items", 4096))
     max_bytes = int(getattr(settings, "http_responses_session_bridge_complete_transcript_max_bytes", 8 * 1024 * 1024))
     max_turns = int(getattr(settings, "http_responses_session_bridge_complete_transcript_max_turns", 256))
+    request_model = getattr(request_state, "model", None)
+    model_class = _extract_model_class(request_model) if isinstance(request_model, str) else None
     recovered_turn_count = int(getattr(request_state, "recovery_replay_turn_count", 0))
     parent_response_id = getattr(request_state, "operation_parent_response_id", None) or getattr(
         request_state, "previous_response_id", None
@@ -822,7 +825,10 @@ async def _build_http_bridge_replay_input_snapshot(
                         getattr(getattr(session, "key", None), "api_key_id", None)
                     ),
                 )
-                parent_turns = resolved_parent_turns or []
+                # Only a concrete turn list carries a usable parent chain. An
+                # absent (``None``) or control-rejected (sentinel) result both
+                # mean no parent transcript is available for the snapshot.
+                parent_turns = resolved_parent_turns if isinstance(resolved_parent_turns, list) else []
                 parent_transcript_available = bool(parent_turns)
         if not request_text:
             return None, False, 0
@@ -859,12 +865,10 @@ async def _build_http_bridge_replay_input_snapshot(
             "complete_transcript_replay_snapshot_skipped",
             session.key,
             account_id=session.account.id,
-            model=getattr(request_state, "model", None),
+            model=request_model,
             detail="represented_turn_count_unknown",
             cache_key_family=session.key.affinity_kind,
-            model_class=_extract_model_class(getattr(request_state, "model", None))
-            if isinstance(getattr(request_state, "model", None), str)
-            else None,
+            model_class=model_class,
         )
         return None, False, 0
     represented_turn_count = max(0, recovered_turn_count)
@@ -883,12 +887,10 @@ async def _build_http_bridge_replay_input_snapshot(
             "complete_transcript_replay_snapshot_skipped",
             session.key,
             account_id=session.account.id,
-            model=getattr(request_state, "model", None),
+            model=request_model,
             detail=f"represented_turns={response_replay_input_turn_count};max_turns={max_turns}",
             cache_key_family=session.key.affinity_kind,
-            model_class=_extract_model_class(getattr(request_state, "model", None))
-            if isinstance(getattr(request_state, "model", None), str)
-            else None,
+            model_class=model_class,
         )
         # Retain the over-bound marker; the snapshot itself is omitted.
         return None, False, response_replay_input_turn_count
@@ -896,12 +898,10 @@ async def _build_http_bridge_replay_input_snapshot(
         "complete_transcript_replay_snapshot_persisted",
         session.key,
         account_id=session.account.id,
-        model=getattr(request_state, "model", None),
+        model=request_model,
         detail=f"bytes={len(snapshot.encode('utf-8'))}",
         cache_key_family=session.key.affinity_kind,
-        model_class=_extract_model_class(getattr(request_state, "model", None))
-        if isinstance(getattr(request_state, "model", None), str)
-        else None,
+        model_class=model_class,
     )
     return snapshot, True, response_replay_input_turn_count
 
@@ -1011,7 +1011,7 @@ async def _try_complete_transcript_recovery(
     replay_turn_count = 0
     replay_text: str | None = None
     try:
-        turns = await get_transcript(
+        transcript = await get_transcript(
             response_id=recovery_anchor,
             max_turns=int(getattr(settings, "http_responses_session_bridge_complete_transcript_max_turns", 256)),
             max_bytes=int(
@@ -1026,6 +1026,13 @@ async def _try_complete_transcript_recovery(
         max_bytes = int(
             getattr(settings, "http_responses_session_bridge_complete_transcript_max_bytes", 8 * 1024 * 1024)
         )
+        # Distinguish a genuinely absent legacy transcript (``None``) from a
+        # chain a recovery control rejected (the sentinel). A rejected chain
+        # means the durable reader declined to replay the very history the
+        # client root would replace, so the client-root fallback MUST NOT run;
+        # only an absent chain leaves the root as a usable recovery source.
+        transcript_rejected = transcript is DURABLE_BRIDGE_TRANSCRIPT_REJECTED
+        turns = transcript if isinstance(transcript, list) else []
         if turns:
             replay_turn_count = sum(max(1, int(getattr(turn, "represented_turn_count", 1))) for turn in turns)
             if replay_turn_count + 1 <= max_turns:
@@ -1036,7 +1043,7 @@ async def _try_complete_transcript_recovery(
                     max_input_items=max_input_items,
                     max_bytes=max_bytes,
                 )
-        elif root_recovery:
+        elif root_recovery and not transcript_rejected:
             # The client supplied a complete root snapshot, but its
             # historical turn depth is not durable or independently
             # verifiable. Keep that unknown depth explicit so terminal
@@ -1069,12 +1076,17 @@ async def _try_complete_transcript_recovery(
         else:
             replay_text = None
         if not turns and replay_text is None:
+            detail = (
+                "transcript_rejected_by_recovery_control"
+                if transcript_rejected
+                else "transcript_not_found_or_incomplete"
+            )
             _log_http_bridge_event(
                 "complete_transcript_recovery_ineligible",
                 session.key,
                 account_id=session.account.id,
                 model=session.request_model,
-                detail="transcript_not_found_or_incomplete",
+                detail=detail,
                 cache_key_family=session.key.affinity_kind,
                 model_class=_extract_model_class(session.request_model) if session.request_model else None,
             )
@@ -1141,6 +1153,7 @@ async def _try_complete_transcript_recovery(
                     rebound_from_account_id=rebound_operation.rebound_from_account_id,
                     rebound_from_model=rebound_operation.rebound_from_model,
                     rebound_from_parent_response_id=rebound_operation.rebound_from_parent_response_id,
+                    rebound_from_request_text=rebound_operation.rebound_from_request_text,
                     expected_recovery_dispatch_count=expected_recovery_dispatch_count,
                 )
             )
@@ -1317,11 +1330,16 @@ async def _try_complete_transcript_recovery(
     request_state.operation_rebound_from_account_id = rebound_operation.rebound_from_account_id
     request_state.operation_rebound_from_model = rebound_operation.rebound_from_model
     request_state.operation_rebound_from_parent_response_id = rebound_operation.rebound_from_parent_response_id
+    request_state.operation_rebound_from_request_text = rebound_operation.rebound_from_request_text
     request_state.verified_stale_anchor_replay = True
     request_state.complete_transcript_recovery_count = (
         getattr(request_state, "complete_transcript_recovery_count", 0) + 1
     )
     request_state.complete_transcript_recovery_retry_authorized = True
+    # Carry the proven pre-rebind generation onto the request state so the
+    # generic pre-dispatch cleanup can fence its refund against this exact
+    # recovery generation (see ``_cleanup_http_bridge_submit_interruption``).
+    request_state.complete_transcript_recovery_expected_dispatch_count = expected_recovery_dispatch_count
     request_enqueued = False
     request_counted_in_queue = False
     try:
@@ -1356,12 +1374,22 @@ async def _try_complete_transcript_recovery(
         cache_key_family=session.key.affinity_kind,
         model_class=_extract_model_class(session.request_model) if session.request_model else None,
     )
+
+    def mark_recovery_send_started() -> None:
+        # Mark the rebound operation dispatched only after the final frame
+        # size preflight and the pre-send ownership fence pass. A local
+        # refusal before the socket send must stay proven pre-dispatch so the
+        # fallback cleanup below can roll back the fenced rebind instead of
+        # leaving it submitted and undispatched.
+        request_state.operation_dispatched = request_state.operation_id is not None
+
     try:
         retried = await service._retry_http_bridge_request_on_fresh_upstream(
             session,
             request_state=request_state,
             text_data=replay_text,
             require_same_account=True,
+            on_send_started=mark_recovery_send_started,
         )
         if retried:
             return True
@@ -1392,13 +1420,17 @@ async def _try_complete_transcript_recovery(
         # A false return means the replacement was not dispatched.  Undo the
         # durable rebind while the operation is still proven pre-dispatch so
         # a later identical request can retry instead of inheriting a stale
-        # submitted generation.
+        # submitted generation.  The HTTP consumer is still attached and must
+        # receive the fail-closed ``stream_incomplete`` terminal event, so the
+        # downstream queue survives this cleanup (``discard_event_queue`` off);
+        # only the pre-dispatch durable rollback runs here.
         await service._cleanup_http_bridge_submit_interruption(
             session,
             request_state=request_state,
             gate_acquired=False,
             request_enqueued=True,
             counted_in_queue=_http_bridge_request_counts_against_queue(request_state),
+            discard_event_queue=False,
         )
     except Exception:
         logger.warning(

@@ -2568,7 +2568,11 @@ class _HTTPBridgeStreamingMixin:
             # the stored full-input fingerprint no longer matches (for
             # example, after client compaction); the gated transcript recovery
             # path proves and sanitizes the replay before dispatching it.
-            request_state.hard_continuity_anchor = True
+            # The recovery trigger reads ``complete_transcript_recovery_anchor``
+            # and ``session.key.strength``; do NOT set
+            # ``hard_continuity_anchor`` here because that flag also suppresses
+            # account-model failover for unanchored hard requests, which must
+            # keep its ordinary behaviour outside the gated recovery path.
             request_state.complete_transcript_recovery_anchor = durable_lookup.latest_response_id
             _log_http_bridge_event(
                 "complete_transcript_root_recovery_armed",

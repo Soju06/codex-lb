@@ -23,6 +23,7 @@ from app.modules.proxy.complete_transcript import (
     terminal_output_is_valid,
 )
 from app.modules.proxy.durable_bridge_repository import (
+    DURABLE_BRIDGE_TRANSCRIPT_REJECTED,
     DurableBridgeOperationSnapshot,
     DurableBridgeRepository,
     DurableBridgeTranscriptTurn,
@@ -400,6 +401,19 @@ def test_build_unanchored_root_replay_payload_rejects_account_scoped_top_level_f
         ),
         ('{"input":[{"type":"message"}]}', None),
         ('{"previous_response_id":"resp_1","input":"first"}', None),
+        # An assistant message that does not directly follow a counted
+        # user/tool boundary has no provable turn depth and fails closed.
+        (
+            '{"input":[{"type":"message","role":"assistant","content":[{"type":"output_text","text":"a"}]},'
+            '{"type":"message","role":"user","content":"first"}]}',
+            None,
+        ),
+        (
+            '{"input":[{"type":"message","role":"user","content":"first"},'
+            '{"type":"message","role":"assistant","content":[{"type":"output_text","text":"a"}]},'
+            '{"type":"message","role":"assistant","content":[{"type":"output_text","text":"b"}]}]}',
+            None,
+        ),
     ],
 )
 def test_derive_replay_input_turn_count_validates_root_history(
@@ -407,6 +421,36 @@ def test_derive_replay_input_turn_count_validates_root_history(
     expected_turn_count: int | None,
 ) -> None:
     assert derive_replay_input_turn_count(request_text) == expected_turn_count
+
+
+def test_derive_replay_input_turn_count_fails_closed_for_assistant_heavy_history() -> None:
+    """A root with one user message and many assistants fails closed.
+
+    The account-neutral validator accepts assistant messages, so an
+    assistant-heavy root reaches this counter. Counting only the single user
+    boundary would admit it under ``max_turns`` despite an unprovable depth;
+    the reviewer's example (1 user + 256 assistants) must be rejected.
+    """
+    items: list[dict[str, object]] = [{"type": "message", "role": "user", "content": "hi"}]
+    items += [
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": f"a{i}"}]}
+        for i in range(256)
+    ]
+    assert derive_replay_input_turn_count(json.dumps({"input": items})) is None
+
+
+def test_derive_replay_input_turn_count_keeps_alternating_history() -> None:
+    """A normal alternating user/assistant history still counts as before."""
+    request_text = json.dumps(
+        {
+            "input": [
+                {"type": "message", "role": "user", "content": "first"},
+                {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "answer"}]},
+                {"type": "message", "role": "user", "content": "second"},
+            ]
+        }
+    )
+    assert derive_replay_input_turn_count(request_text) == 2
 
 
 def test_build_replay_input_snapshot_is_self_contained_and_strips_ids() -> None:
@@ -503,16 +547,17 @@ async def test_complete_transcript_prefers_snapshot_when_parent_chain_is_missing
         response_id="resp_snapshot"
     )
 
-    assert turns is not None
+    assert isinstance(turns, list)
     assert len(turns) == 1
     assert turns[0].replay_input_includes_response_output is True
     assert turns[0].represented_turn_count == 3
+    # An over-bound snapshot is a control rejection, not a missing chain.
     assert (
         await DurableBridgeRepository(cast(AsyncSession, _Session())).get_complete_transcript(
             response_id="resp_snapshot",
             max_turns=2,
         )
-        is None
+        is DURABLE_BRIDGE_TRANSCRIPT_REJECTED
     )
     row.request_text = json.dumps(
         {
@@ -530,7 +575,7 @@ async def test_complete_transcript_prefers_snapshot_when_parent_chain_is_missing
             response_id="resp_snapshot",
             max_bytes=512,
         )
-        is None
+        is DURABLE_BRIDGE_TRANSCRIPT_REJECTED
     )
     replay = build_complete_replay_payload(
         turns,
@@ -547,13 +592,14 @@ async def test_complete_transcript_prefers_snapshot_when_parent_chain_is_missing
     assert [item["role"] for item in json.loads(replay)["input"]] == ["user", "assistant", "user"]
 
     # Rows created before the turn-count migration carry the zero sentinel;
-    # their historical depth is unknown and must not be replayed.
+    # their historical depth is unknown and must not be replayed. This is a
+    # control rejection (unprovable depth), distinct from a missing chain.
     row.response_replay_input_turn_count = 0
     assert (
         await DurableBridgeRepository(cast(AsyncSession, _Session())).get_complete_transcript(
             response_id="resp_snapshot",
         )
-        is None
+        is DURABLE_BRIDGE_TRANSCRIPT_REJECTED
     )
 
 
@@ -606,9 +652,11 @@ async def test_complete_transcript_bounds_unsnapshotted_root_by_persisted_depth(
     repository = DurableBridgeRepository(cast(AsyncSession, _Session()))
     turns = await repository.get_complete_transcript(response_id="resp_root", max_turns=max_turns)
     if expected_turn_count is None:
-        assert turns is None
+        # A root row exists but its persisted depth cannot prove a replay
+        # within the bound: a control rejection, not a missing chain.
+        assert turns is DURABLE_BRIDGE_TRANSCRIPT_REJECTED
     else:
-        assert turns is not None
+        assert isinstance(turns, list)
         assert len(turns) == 1
         assert turns[0].represented_turn_count == expected_turn_count
 
@@ -641,8 +689,10 @@ async def test_complete_transcript_accumulates_unsnapshotted_chain_depth(max_tur
         max_turns=max_turns,
     )
     if max_turns < 3:
-        assert turns is None
+        # The chain exists but exceeds the configured turn bound: a control
+        # rejection, distinct from a genuinely absent transcript.
+        assert turns is DURABLE_BRIDGE_TRANSCRIPT_REJECTED
     else:
-        assert turns is not None
+        assert isinstance(turns, list)
         assert [turn.operation.response_id for turn in turns] == ["resp_1", "resp_2", "resp_3"]
         assert sum(turn.represented_turn_count for turn in turns) == 3

@@ -83,6 +83,7 @@ from app.modules.proxy.continuity import (
 )
 from app.modules.proxy.durable_bridge_coordinator import DurableBridgeLookup, DurableBridgeSessionCoordinator
 from app.modules.proxy.durable_bridge_repository import (
+    DURABLE_BRIDGE_TRANSCRIPT_REJECTED,
     DurableBridgeAliasRegistration,
     DurableBridgeAliasRegistrationReceipt,
     DurableBridgeOperationSnapshot,
@@ -10469,6 +10470,7 @@ async def test_complete_transcript_recovery_rebinds_durable_operation(
             rebound_from_account_id="acc-original",
             rebound_from_model="gpt-original",
             rebound_from_parent_response_id="resp-original",
+            rebound_from_request_text='{"type":"response.create","previous_response_id":"resp-stale","input":[]}',
         )
     )
     get_complete_transcript = AsyncMock(return_value=[SimpleNamespace(represented_turn_count=7)])
@@ -10647,6 +10649,130 @@ async def test_complete_transcript_root_recovery_rejects_history_over_turn_limit
 
 
 @pytest.mark.asyncio
+async def test_complete_transcript_recovery_root_fallback_skips_control_rejected_chain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A chain the durable reader rejected (cycle, over-bound, unprovable
+    # depth, or incomplete snapshot) is not a genuinely absent legacy
+    # transcript. The client's unanchored root would replace the very
+    # history the durable reader declined to replay, so the root fallback
+    # must not run; the request stays on the ordinary fail-closed path.
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    session = _make_bridge_session(key_value="recovery-root-rejected")
+    session.durable_session_id = "durable-recovery-root-rejected"
+    session.durable_owner_epoch = 1
+    request_state = _make_recovery_request_state("recovery-root-rejected")
+    request_state.previous_response_id = None
+    request_state.complete_transcript_recovery_anchor = "resp-root-rejected"
+    request_state.request_text = json.dumps(
+        {
+            "type": "response.create",
+            "input": [
+                {"type": "message", "role": "user", "content": "first"},
+                {"type": "message", "role": "user", "content": "second"},
+            ],
+        }
+    )
+    request_state.operation_parent_response_id = None
+    request_state.operation_dispatched = True
+    rebind_operation = AsyncMock()
+    build_root_replay = Mock()
+    service._durable_bridge = cast(
+        Any,
+        SimpleNamespace(
+            get_complete_transcript=AsyncMock(return_value=DURABLE_BRIDGE_TRANSCRIPT_REJECTED),
+            rebind_operation_for_complete_transcript=rebind_operation,
+        ),
+    )
+    monkeypatch.setattr(http_bridge_upstream_events_module, "build_unanchored_root_replay_payload", build_root_replay)
+    _make_recovery_settings(monkeypatch, instance_id="instance-recovery-root-rejected", max_turns=1)
+    retry = AsyncMock(return_value=True)
+    service._retry_http_bridge_request_on_fresh_upstream = retry
+    monkeypatch.setattr(service, "_http_bridge_retry_circuit_generation", AsyncMock(return_value=(True, None)))
+
+    recovered = await http_bridge_upstream_events_module._try_complete_transcript_recovery(
+        service,
+        session,
+        request_state,
+    )
+
+    assert recovered is False
+    # The rejected chain never reached the client-root fallback, so the
+    # unanchored replay was not constructed and nothing was dispatched.
+    build_root_replay.assert_not_called()
+    rebind_operation.assert_not_awaited()
+    retry.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_complete_transcript_recovery_root_fallback_uses_absent_legacy_chain(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A genuinely absent chain (no completed operation for the anchor) is the
+    # one case where the client's unanchored root remains a usable recovery
+    # source: the durable reader never declined a chain, so the root fallback
+    # is allowed to reconstruct and dispatch the replay.
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    session = _make_bridge_session(key_value="recovery-root-absent")
+    session.durable_session_id = "durable-recovery-root-absent"
+    session.durable_owner_epoch = 1
+    request_state = _make_recovery_request_state("recovery-root-absent")
+    request_state.previous_response_id = None
+    request_state.complete_transcript_recovery_anchor = "resp-root-absent"
+    request_state.request_text = json.dumps(
+        {"type": "response.create", "input": [{"type": "message", "role": "user", "content": "history"}]}
+    )
+    request_state.operation_parent_response_id = None
+    request_state.operation_dispatched = True
+    rebind_operation = AsyncMock(
+        return_value=SimpleNamespace(
+            rebound=True,
+            created=False,
+            recovery_dispatch_count=1,
+            rebound_from_session_id="durable-original",
+            rebound_from_account_id="acc-original",
+            rebound_from_model="gpt-original",
+            rebound_from_parent_response_id="resp-original",
+            rebound_from_request_text='{"type":"response.create","previous_response_id":"resp-stale","input":[]}',
+        )
+    )
+    build_root_replay = Mock(
+        return_value='{"type":"response.create","input":[{"type":"message","role":"user","content":"history"}]}'
+    )
+    service._durable_bridge = cast(
+        Any,
+        SimpleNamespace(
+            get_complete_transcript=AsyncMock(return_value=None),
+            rebind_operation_for_complete_transcript=rebind_operation,
+            get_operation=AsyncMock(
+                return_value=_make_recovery_snapshot(
+                    operation_id="op-recovery-root-absent",
+                    session_id="durable-recovery-root-absent",
+                )
+            ),
+        ),
+    )
+    monkeypatch.setattr(http_bridge_upstream_events_module, "build_unanchored_root_replay_payload", build_root_replay)
+    _make_recovery_settings(monkeypatch, instance_id="instance-recovery-root-absent")
+    retry = AsyncMock(return_value=True)
+    service._retry_http_bridge_request_on_fresh_upstream = retry
+    monkeypatch.setattr(service, "_http_bridge_retry_circuit_generation", AsyncMock(return_value=(True, None)))
+
+    recovered = await http_bridge_upstream_events_module._try_complete_transcript_recovery(
+        service,
+        session,
+        request_state,
+    )
+
+    assert recovered is True
+    # The absent chain allowed the client-root fallback to build and dispatch
+    # the replay through the durable rebind.
+    build_root_replay.assert_called_once()
+    rebind_operation.assert_awaited_once()
+    retry.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_complete_transcript_recovery_cancellation_waiting_for_pending_lock_cleans_rebind(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -10667,6 +10793,7 @@ async def test_complete_transcript_recovery_cancellation_waiting_for_pending_loc
             rebound_from_account_id="acc-original",
             rebound_from_model="gpt-original",
             rebound_from_parent_response_id="resp-original",
+            rebound_from_request_text='{"type":"response.create","previous_response_id":"resp-stale","input":[]}',
         )
 
     cleanup = AsyncMock()
@@ -10740,6 +10867,7 @@ async def test_complete_transcript_recovery_rolls_back_rebind_when_dispatch_not_
             rebound_from_account_id="acc-original",
             rebound_from_model="gpt-original",
             rebound_from_parent_response_id="resp-original",
+            rebound_from_request_text='{"type":"response.create","previous_response_id":"resp-stale","input":[]}',
         )
     )
     rollback_operation = AsyncMock(return_value=True)
@@ -10786,15 +10914,198 @@ async def test_complete_transcript_recovery_rolls_back_rebind_when_dispatch_not_
     assert rollback_operation.await_args.kwargs["rebound_from_account_id"] == "acc-original"
     assert rollback_operation.await_args.kwargs["rebound_from_model"] == "gpt-original"
     assert rollback_operation.await_args.kwargs["rebound_from_parent_response_id"] == "resp-original"
-    # The cleanup rollback is unfenced: request_submit.py has no claim proof
-    # at that point, so it restores the row without the recovery-dispatch
-    # count CAS and does not pass ``expected_recovery_dispatch_count``.
-    assert "expected_recovery_dispatch_count" not in rollback_operation.await_args.kwargs
+    # The cleanup rollback carries the proven rebind generation: the request
+    # state remembers the generation captured before its own rebind advanced
+    # it (0 here), so the refund is fenced against another recovery's
+    # generation and restores generation 0, matching the exact-refund contract.
+    assert rollback_operation.await_args.kwargs["expected_recovery_dispatch_count"] == 0
+    assert rollback_operation.await_args.kwargs["rebound_from_request_text"] == (
+        '{"type":"response.create","previous_response_id":"resp-stale","input":[]}'
+    )
+    assert request_state.complete_transcript_recovery_expected_dispatch_count == 0
+    assert request_state.operation_rebound_from_request_text == (
+        '{"type":"response.create","previous_response_id":"resp-stale","input":[]}'
+    )
     assert request_state not in session.pending_requests
     assert session.queued_request_count == 0
     assert request_state.operation_registered is False
     assert request_state.operation_rebound is False
     assert request_state.operation_rebind_required is True
+
+
+@pytest.mark.asyncio
+async def test_complete_transcript_recovery_fallback_preserves_attached_event_queue(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # When the replacement upstream declines before dispatch, the recovery
+    # fallback still has an attached HTTP consumer that must receive the
+    # fail-closed ``stream_incomplete`` terminal event. The pre-dispatch
+    # cleanup therefore rolls back the durable rebind but keeps the queue
+    # alive (``discard_event_queue=False``); a plain ``discard()`` would mark
+    # the queue discarded and silently drop that terminal event.
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    session = _make_bridge_session(
+        key_value="recovery-fallback-queue-preserved",
+        pending_requests=deque(),
+    )
+    session.durable_session_id = "durable-recovery-fallback-queue-preserved"
+    session.durable_owner_epoch = 3
+    request_state = _make_recovery_request_state("recovery-fallback-queue-preserved")
+    event_queue = http_bridge_request_submit_module._HTTPBridgeLiveEventQueue(maxsize=4, revoked=asyncio.Event())
+    request_state.event_queue = event_queue
+    rebind_operation = AsyncMock(
+        return_value=SimpleNamespace(
+            rebound=True,
+            created=False,
+            recovery_dispatch_count=1,
+            rebound_from_session_id="durable-original",
+            rebound_from_account_id="acc-original",
+            rebound_from_model="gpt-original",
+            rebound_from_parent_response_id="resp-original",
+            rebound_from_request_text='{"type":"response.create","previous_response_id":"resp-stale","input":[]}',
+        )
+    )
+    rollback_operation = AsyncMock(return_value=True)
+    service._durable_bridge = cast(
+        Any,
+        SimpleNamespace(
+            get_complete_transcript=AsyncMock(return_value=[object()]),
+            rebind_operation_for_complete_transcript=rebind_operation,
+            rollback_operation_before_dispatch=rollback_operation,
+            get_operation=AsyncMock(
+                return_value=_make_recovery_snapshot(
+                    operation_id="op-recovery-fallback-queue-preserved",
+                    session_id="durable-recovery-fallback-queue-preserved",
+                )
+            ),
+        ),
+    )
+    monkeypatch.setattr(
+        http_bridge_upstream_events_module,
+        "build_complete_replay_payload",
+        lambda *_args, **_kwargs: '{"type":"response.create","input":[{"type":"message"}]}',
+    )
+    _make_recovery_settings(monkeypatch, instance_id="instance-recovery-fallback-queue-preserved")
+    monkeypatch.setattr(
+        service,
+        "_http_bridge_retry_circuit_generation",
+        AsyncMock(return_value=(True, None)),
+    )
+    retry = AsyncMock(return_value=False)
+    service._retry_http_bridge_request_on_fresh_upstream = retry
+
+    recovered = await http_bridge_upstream_events_module._try_complete_transcript_recovery(
+        service,
+        session,
+        request_state,
+    )
+
+    assert recovered is False
+    retry.assert_awaited_once()
+    rollback_operation.assert_awaited_once()
+    # The durable rebind was rolled back, but the attached queue survived:
+    # it is not discarded and can still publish the terminal event.
+    assert request_state.event_queue is event_queue
+    assert event_queue._discarded is False
+    assert request_state not in session.pending_requests
+    assert session.queued_request_count == 0
+    # The fallback caller can still publish the fail-closed terminal event.
+    assert event_queue.enqueue_terminal_event_nowait('data: {"type":"error"}') is True
+    assert event_queue.get_nowait() == 'data: {"type":"error"}'
+    assert event_queue.get_nowait() is None
+
+
+@pytest.mark.asyncio
+async def test_complete_transcript_recovery_marks_dispatch_started_before_send(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The recovery reader threads ``on_send_started`` through the fresh-
+    # upstream helper so the rebound operation is marked dispatched only after
+    # the final frame preflight and the pre-send ownership fence pass, and
+    # before the ambiguous socket send. A cancellation that interrupts the send
+    # must then skip the pre-dispatch rollback: upstream may already have
+    # accepted the frame, and rolling the operation back to retryable ``failed``
+    # would let a later retry dispatch the same turn again.
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    session = _make_bridge_session(
+        key_value="recovery-send-started",
+        pending_requests=deque(),
+    )
+    session.durable_session_id = "durable-recovery-send-started"
+    session.durable_owner_epoch = 3
+    request_state = _make_recovery_request_state("recovery-send-started")
+    rebind_operation = AsyncMock(
+        return_value=SimpleNamespace(
+            rebound=True,
+            created=False,
+            recovery_dispatch_count=1,
+            rebound_from_session_id="durable-original",
+            rebound_from_account_id="acc-original",
+            rebound_from_model="gpt-original",
+            rebound_from_parent_response_id="resp-original",
+            rebound_from_request_text='{"type":"response.create","previous_response_id":"resp-stale","input":[]}',
+        )
+    )
+    rollback_operation = AsyncMock(return_value=True)
+    service._durable_bridge = cast(
+        Any,
+        SimpleNamespace(
+            get_complete_transcript=AsyncMock(return_value=[SimpleNamespace(represented_turn_count=1)]),
+            rebind_operation_for_complete_transcript=rebind_operation,
+            rollback_operation_before_dispatch=rollback_operation,
+            get_operation=AsyncMock(
+                return_value=_make_recovery_snapshot(
+                    operation_id="op-recovery-send-started",
+                    session_id="durable-recovery-send-started",
+                )
+            ),
+        ),
+    )
+    monkeypatch.setattr(
+        http_bridge_upstream_events_module,
+        "build_complete_replay_payload",
+        lambda *_args, **_kwargs: '{"type":"response.create","input":[{"type":"message"}]}',
+    )
+    _make_recovery_settings(monkeypatch, instance_id="instance-recovery-send-started")
+    monkeypatch.setattr(
+        service,
+        "_http_bridge_retry_circuit_generation",
+        AsyncMock(return_value=(True, None)),
+    )
+
+    async def retry_with_send(*_args: Any, **kwargs: Any) -> bool:
+        # Exercise the real recovery callback contract: the reader must thread
+        # ``on_send_started`` so the rebound operation is marked dispatched
+        # before the ambiguous socket send. A cancellation that interrupts the
+        # send must then skip the pre-dispatch rollback: upstream may already
+        # have accepted the frame, and rolling the operation back to
+        # retryable ``failed`` would let a later retry dispatch the same turn
+        # again.
+        on_send_started = kwargs.get("on_send_started")
+        assert callable(on_send_started)
+        # Before the send the rebound operation is proven pre-dispatch.
+        assert request_state.operation_dispatched is False
+        on_send_started()
+        # The callback marked the operation dispatched before the socket send.
+        assert request_state.operation_dispatched is True
+        raise asyncio.CancelledError()
+
+    service._retry_http_bridge_request_on_fresh_upstream = retry_with_send
+
+    with pytest.raises(asyncio.CancelledError):
+        await http_bridge_upstream_events_module._try_complete_transcript_recovery(
+            service,
+            session,
+            request_state,
+        )
+
+    # The send-start callback fired exactly once, marking the rebound
+    # operation dispatched before the ambiguous socket send.
+    assert request_state.operation_dispatched is True
+    # Because the operation is dispatched, the cancellation cleanup must NOT
+    # roll the rebind back to retryable ``failed`` (the pre-dispatch rollback
+    # is skipped); the durable row stays committed for the accepted turn.
+    rollback_operation.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -11237,6 +11548,84 @@ async def test_complete_transcript_recovery_trigger_fails_closed_when_reader_dec
     assert request_state.error_http_status_override == 502
     assert request_state.previous_response_not_found_rewritten is True
     assert request_state not in session.pending_requests
+
+
+@pytest.mark.asyncio
+async def test_complete_transcript_recovery_arming_keeps_account_model_failover(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # With the recovery flag on, root-recovery arming must not set
+    # ``hard_continuity_anchor``: that flag also suppresses account-model
+    # failover for unanchored hard requests (upstream_events.py:5472), so an
+    # armed request would fail where the flag-off path recovers. A plain
+    # history that hits a first-account model rejection still fails over to a
+    # replacement account, exactly as it does with the flag off.
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    request_state = proxy_service._WebSocketRequestState(
+        request_id="req-recovery-failover",
+        model="gpt-5.4",
+        service_tier=None,
+        reasoning_effort=None,
+        api_key_reservation=None,
+        started_at=time.monotonic(),
+        awaiting_response_created=True,
+        event_queue=asyncio.Queue(),
+        # An unanchored hard request: no previous_response_id. Arming records
+        # the durable recovery anchor without setting hard_continuity_anchor.
+        previous_response_id=None,
+        hard_continuity_anchor=False,
+        request_text='{"type":"response.create","model":"gpt-5.4","input":"hello"}',
+        transport="http",
+        skip_request_log=True,
+    )
+    session = _make_bridge_session(
+        key=proxy_service._HTTPBridgeSessionKey("session_header", "bridge-recovery-failover", None),
+        key_value="bridge-recovery-failover",
+        pending_requests=deque([request_state]),
+        queued_request_count=1,
+    )
+    session.account = cast(Any, SimpleNamespace(id="acc-rejected", status=AccountStatus.ACTIVE))
+    session.last_upstream_close_code = 1011
+    session.upstream = cast(Any, SimpleNamespace(send_text=AsyncMock(), close=AsyncMock()))
+    monkeypatch.setattr(
+        proxy_service,
+        "get_settings",
+        lambda: _make_app_settings(http_responses_session_bridge_complete_transcript_recovery_enabled=True),
+    )
+    monkeypatch.setattr(
+        proxy_service,
+        "get_settings_cache",
+        lambda: SimpleNamespace(get=AsyncMock(return_value=DashboardSettings())),
+    )
+    reconnect = AsyncMock()
+    monkeypatch.setattr(service, "_reconnect_http_bridge_session", reconnect)
+    release_lease = AsyncMock()
+    monkeypatch.setattr(service._load_balancer, "release_account_lease", release_lease)
+
+    model_rejection_frame = json.dumps(
+        {
+            "type": "response.failed",
+            "response": {
+                "status": "failed",
+                "error": {
+                    "type": "invalid_request_error",
+                    "message": "The 'gpt-5.4' model is not supported when using Codex with a ChatGPT account.",
+                },
+            },
+        },
+        separators=(",", ":"),
+    )
+    await service._process_http_bridge_upstream_text(session, model_rejection_frame)
+
+    # The account-model rejection failed over instead of being suppressed by
+    # the recovery arming: the rejected account is excluded and the request
+    # reconnected for a replacement account.
+    assert request_state.precreated_replay_reason == "account_model_unsupported"
+    assert request_state.excluded_account_ids == {"acc-rejected"}
+    reconnect.assert_awaited_once()
+    reconnect_call = reconnect.await_args
+    assert reconnect_call is not None
+    assert reconnect_call.kwargs["request_state"] is request_state
 
 
 @pytest.mark.asyncio
@@ -35761,6 +36150,10 @@ async def test_submit_anchored_turn_rolls_back_operation_before_retiring_session
         "rebound_from_account_id": None,
         "rebound_from_model": None,
         "rebound_from_parent_response_id": None,
+        # Ordinary (non-recovery) operations carry no recovery generation and
+        # no rebound body snapshot, so both fence fields stay ``None``.
+        "rebound_from_request_text": None,
+        "expected_recovery_dispatch_count": None,
     }
     assert request_state.operation_created is False
     assert request_state.operation_rebound is False
@@ -35960,6 +36353,10 @@ async def test_submit_cancelled_while_growing_the_reservation_rolls_back_the_ope
         "rebound_from_account_id": None,
         "rebound_from_model": None,
         "rebound_from_parent_response_id": None,
+        # Ordinary (non-recovery) operations carry no recovery generation and
+        # no rebound body snapshot, so both fence fields stay ``None``.
+        "rebound_from_request_text": None,
+        "expected_recovery_dispatch_count": None,
     }
     assert request_state.operation_created is False
     assert request_state.operation_rebound is False

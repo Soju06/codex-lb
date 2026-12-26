@@ -24,6 +24,12 @@ from app.modules.proxy.replay_safety import (
 _TOOL_CALL_TYPES = frozenset({"function_call", "custom_tool_call", "apply_patch_call"})
 _TOOL_OUTPUT_TYPES = frozenset({"function_call_output", "custom_tool_call_output", "apply_patch_call_output"})
 _TOOL_ITEM_TYPES = _TOOL_CALL_TYPES | _TOOL_OUTPUT_TYPES
+# Input items that open a counted conversational turn boundary for
+# ``derive_replay_input_turn_count``. A user message is a boundary; a settled
+# tool output is a subsequent turn even when the client keeps the original user
+# message in the same root body. Assistant messages are not boundaries, so an
+# assistant message that is not preceded by such a boundary fails closed.
+_COUNTED_BOUNDARY_ITEM_TYPES = _TOOL_OUTPUT_TYPES
 _OMIT_OUTPUT_TYPES = frozenset({"reasoning", "tool_search_call", "tool_search_output", "web_search_call"})
 _LEGACY_TURN_METADATA_FIELDS = frozenset({"turn_id"})
 _LEGACY_INTERNAL_METADATA_FIELDS = frozenset({"create_time", "turn_id"})
@@ -471,13 +477,17 @@ def build_complete_replay_payload(
             continuation_input = matched_input
             include_prior_output = not replay_input_includes_latest_output
         elif (
-            continuation_previous_response_id in (None, "")
+            not allow_unanchored_continuation
+            and continuation_previous_response_id in (None, "")
             and latest_prior_output
             and (matched_input := _strip_omitted_output_subsequence(continuation_input, latest_prior_output))
             is not None
         ):
             # A continuation may echo the prior response after a short
-            # developer/user prefix rather than at index zero.
+            # developer/user prefix rather than at index zero. An unanchored
+            # continuation cannot prove that short prefix is a faithful
+            # compaction rather than a divergence, so this ambiguous echo
+            # strip stays anchored-only and unanchored roots fail closed below.
             continuation_input = matched_input
             include_prior_output = not replay_input_includes_latest_output
         elif (
@@ -689,21 +699,46 @@ def derive_replay_input_turn_count(request_text: str) -> int | None:
         return None
     if isinstance(raw_input, str):
         return 1
-    user_turn_count = sum(
-        1
-        for item in input_items
-        if isinstance(item, dict) and item.get("type") in (None, "message") and item.get("role") == "user"
-    )
-    # A settled tool call/output pair is a subsequent Responses turn even
-    # when the client keeps the original user message in the same root body.
-    # The validator above proves that every output settles a distinct call, so
-    # counting outputs is conservative for parallel tool batches and avoids
-    # admitting arbitrarily deep tool continuations under a small turn bound.
-    tool_continuation_count = sum(
-        1 for item in input_items if isinstance(item, dict) and item.get("type") in _TOOL_OUTPUT_TYPES
-    )
-    if user_turn_count > 0 or tool_continuation_count > 0:
-        return user_turn_count + tool_continuation_count
+    # Walk the input once so every assistant message is anchored to a counted
+    # conversational boundary. A user message opens a boundary; a settled tool
+    # output is a subsequent turn even when the client keeps the original user
+    # message in the same root body (the validator above proves each output
+    # settles a distinct call, so counting outputs is conservative for parallel
+    # tool batches). An assistant message represents model output *within* a
+    # turn, so it must directly follow such a boundary. An assistant message
+    # that does not (for example a leading assistant, or a run of assistants
+    # after a single user message) has no provable turn depth, so the whole
+    # root fails closed rather than being admitted under an under-counted
+    # depth.
+    turn_count = 0
+    previous_was_boundary = False
+    for item in input_items:
+        if not isinstance(item, dict):
+            return None
+        item_type = item.get("type")
+        role = item.get("role")
+        is_message = item_type in (None, "message")
+        if is_message and role == "user":
+            turn_count += 1
+            previous_was_boundary = True
+            continue
+        if item_type in _COUNTED_BOUNDARY_ITEM_TYPES:
+            turn_count += 1
+            previous_was_boundary = True
+            continue
+        if is_message and role == "assistant":
+            if not previous_was_boundary:
+                # An assistant message that does not directly follow a counted
+                # user/tool boundary has no provable turn depth; fail closed
+                # instead of undercounting arbitrary assistant history.
+                return None
+            previous_was_boundary = False
+            continue
+        # Tool calls and other non-boundary items neither open a turn nor need
+        # one; leave the boundary state unchanged so a following tool output or
+        # user message still anchors correctly.
+    if turn_count > 0:
+        return turn_count
     # A single validated non-message item can still be the current request;
     # multiple such items do not expose a trustworthy conversational boundary.
     return 1 if len(input_items) == 1 else None
@@ -711,7 +746,7 @@ def derive_replay_input_turn_count(request_text: str) -> int | None:
 
 def _normalize_input(value: JsonValue | None) -> list[JsonValue] | None:
     if isinstance(value, list):
-        return cast(list[JsonValue], list(value))
+        return list(value)
     if isinstance(value, str) and value:
         return [{"type": "message", "role": "user", "content": value}]
     return None

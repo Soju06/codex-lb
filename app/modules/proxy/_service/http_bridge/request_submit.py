@@ -4022,6 +4022,7 @@ class _HTTPBridgeRequestSubmitMixin:
         request_enqueued: bool,
         counted_in_queue: bool,
         admission_waiter_registered: bool = False,
+        discard_event_queue: bool = True,
     ) -> None:
         retire_closed_session = False
         cleanup_error: BaseException | None = None
@@ -4061,11 +4062,14 @@ class _HTTPBridgeRequestSubmitMixin:
 
         try:
             try:
-                if request_enqueued:
+                if request_enqueued and discard_event_queue:
                     # Submit interruption is an irrevocable loss of downstream
                     # ownership: the stream generator never gets a chance to consume
                     # this queue. Revoke late producers and release any unread byte
                     # reservations before the request state becomes unreachable.
+                    # The gated recovery-fallback path keeps the attached queue
+                    # alive (``discard_event_queue=False``) so its caller can still
+                    # publish the fail-closed ``stream_incomplete`` terminal event.
                     _revoke_http_bridge_event_queue(request_state)
                     event_queue = request_state.event_queue
                     discard = getattr(event_queue, "discard", None)
@@ -4124,6 +4128,15 @@ class _HTTPBridgeRequestSubmitMixin:
                                         "rebound_from_model": request_state.operation_rebound_from_model,
                                         "rebound_from_parent_response_id": (
                                             request_state.operation_rebound_from_parent_response_id
+                                        ),
+                                        "rebound_from_request_text": request_state.operation_rebound_from_request_text,
+                                        # Fence the refund against the exact
+                                        # recovery generation this request's
+                                        # rebind advanced. ``None`` for ordinary
+                                        # (non-recovery) operations keeps the
+                                        # base's unfenced pre-send cleanup.
+                                        "expected_recovery_dispatch_count": (
+                                            request_state.complete_transcript_recovery_expected_dispatch_count
                                         ),
                                     },
                                     operation_id=request_state.operation_id,
@@ -5145,6 +5158,7 @@ class _HTTPBridgeRequestSubmitMixin:
         text_data: str,
         send_request: bool = True,
         require_same_account: bool = False,
+        on_send_started: Callable[[], None] | None = None,
     ) -> bool:
         clock = clock_for(self)
         require_same_account = require_same_account or is_http_bridge_account_neutral_replay(
@@ -5206,7 +5220,11 @@ class _HTTPBridgeRequestSubmitMixin:
                     )
                     request_state.request_text = retry_text_data
                 await _send_http_bridge_request_text_with_archive_id(
-                    session, request_state, retry_text_data, clock=clock
+                    session,
+                    request_state,
+                    retry_text_data,
+                    on_send_started=on_send_started,
+                    clock=clock,
                 )
             _clear_websocket_request_error_overrides(request_state)
             session.last_used_at = clock.monotonic()

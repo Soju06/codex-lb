@@ -2391,6 +2391,81 @@ async def test_complete_transcript_rebind_rollback_generation_cas(
 
 
 @pytest.mark.asyncio
+async def test_complete_transcript_rollback_restores_original_request_body(
+    async_session_factory: Callable[[], AsyncSession],
+) -> None:
+    """A pre-dispatch rollback restores the pre-rebind request body.
+
+    ``rebind_operation_for_complete_transcript`` replaces the operation's
+    ``request_text`` with the recovery replay body.  If dispatch never
+    starts, the refund must restore the *original* body alongside the
+    rebound session/account/model/parent identities; otherwise a later
+    retry would re-dispatch the recovery replay text against a refunded
+    generation instead of the original request.
+    """
+    session = async_session_factory()
+    try:
+        repository = DurableBridgeRepository(session)
+        claim = await _claim(repository, instance_id="inst-rebind-body", session_key_value="sid-rebind-body")
+        fingerprint = durable_bridge_hash("rebind-body")
+        operation_id = durable_bridge_operation_id(claim.id, fingerprint)
+        original_body = '{"type":"response.create","input":"original"}'
+        replay_body = '{"type":"response.create","input":"recovery replay"}'
+        operation = await repository.record_operation(
+            operation_id=operation_id,
+            session_id=claim.id,
+            instance_id="inst-rebind-body",
+            owner_epoch=claim.owner_epoch,
+            request_fingerprint=fingerprint,
+            account_id="account-rebind-body",
+            model="gpt-5.6",
+            parent_response_id="resp-parent",
+            request_text=original_body,
+        )
+        assert operation is not None and operation.created is True
+
+        rebound = await repository.rebind_operation_for_complete_transcript(
+            operation_id=operation_id,
+            session_id=claim.id,
+            instance_id="inst-rebind-body",
+            owner_epoch=claim.owner_epoch,
+            account_id="account-recovery",
+            model="gpt-5.7",
+            request_text=replay_body,
+            expected_recovery_dispatch_count=0,
+        )
+        assert rebound is not None and rebound.rebound is True
+        assert rebound.request_text == replay_body
+        assert rebound.rebound_from_request_text == original_body
+
+        # The pre-dispatch rollback refunds the generation and restores the
+        # original body captured in the rebind snapshot.
+        assert await repository.rollback_operation_before_dispatch(
+            operation_id=operation_id,
+            session_id=claim.id,
+            instance_id="inst-rebind-body",
+            owner_epoch=claim.owner_epoch,
+            restore_rebound=True,
+            rebound_from_session_id=rebound.rebound_from_session_id,
+            rebound_from_account_id=rebound.rebound_from_account_id,
+            rebound_from_model=rebound.rebound_from_model,
+            rebound_from_parent_response_id=rebound.rebound_from_parent_response_id,
+            rebound_from_request_text=rebound.rebound_from_request_text,
+            expected_recovery_dispatch_count=0,
+        )
+        restored = await repository.get_operation(operation_id=operation_id)
+        assert restored is not None
+        assert restored.state == "failed"
+        assert restored.recovery_dispatch_count == 0
+        assert restored.request_text == original_body
+        assert restored.account_id == "account-rebind-body"
+        assert restored.model == "gpt-5.6"
+        assert restored.parent_response_id == "resp-parent"
+    finally:
+        await session.close()
+
+
+@pytest.mark.asyncio
 async def test_durable_bridge_presence_query_includes_chunk_table(
     async_session_factory: Callable[[], AsyncSession],
 ) -> None:

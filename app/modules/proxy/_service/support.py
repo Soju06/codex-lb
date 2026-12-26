@@ -1416,6 +1416,11 @@ class _WebSocketRequestState:
     operation_rebound_from_account_id: str | None = None
     operation_rebound_from_model: str | None = None
     operation_rebound_from_parent_response_id: str | None = None
+    # Original request body captured at rebind. Pre-dispatch cleanup restores
+    # it alongside the rebound identities so a refunded generation cannot
+    # re-dispatch the recovery replay text (mirrors the reader's immediate
+    # post-rebind compensation).
+    operation_rebound_from_request_text: str | None = None
     operation_replay: bool = False
     operation_dispatched: bool = False
     # Durable predecessor identity retained while the client's own anchor is
@@ -1430,6 +1435,13 @@ class _WebSocketRequestState:
     # body was authorized for dispatch. Cleanup uses it to distinguish a
     # pre-dispatch recovery failure from an ordinary admission failure.
     complete_transcript_recovery_retry_authorized: bool = False
+    # The durable recovery-dispatch generation captured before this request's
+    # rebind advanced it. Pre-dispatch cleanup passes it back into
+    # ``rollback_operation_before_dispatch`` so the refund is fenced against
+    # another recovery's generation, matching the exact-refund contract used
+    # by the immediate post-rebind compensation. ``None`` means no recovery
+    # rebind was authorized for this request state.
+    complete_transcript_recovery_expected_dispatch_count: int | None = None
     # Represented-turn depth of the last dispatched complete-transcript
     # replay (``-1`` marks an explicitly unknown depth). Terminal
     # persistence adds one represented turn for the operation itself and

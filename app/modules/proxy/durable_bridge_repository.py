@@ -254,6 +254,10 @@ class DurableBridgeOperationSnapshot:
     rebound_from_account_id: str | None = None
     rebound_from_model: str | None = None
     rebound_from_parent_response_id: str | None = None
+    # Pre-rebind request body. A complete-transcript rollback restores this
+    # body together with the rebound identities so a refunded generation
+    # cannot re-dispatch the recovery replay text.
+    rebound_from_request_text: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -293,6 +297,22 @@ class DurableBridgeTranscriptTurn:
     # client resends it as the continuation prefix.
     replay_input_includes_response_output: bool = False
     represented_turn_count: int = 1
+
+
+class DurableBridgeTranscriptRejected:
+    """Sentinel: a durable chain exists but a recovery control rejected it.
+
+    ``get_complete_transcript`` returns this instead of ``None`` when the
+    anchor resolves to a completed operation whose chain cannot be replayed
+    (cycle, over-bound, unprovable depth, or an incomplete snapshot). The
+    recovery reader treats it as distinct from a genuinely absent legacy
+    transcript (``None``): a rejected chain MUST NOT fall back to the
+    client's unanchored root input, because the durable reader declined to
+    replay the very history the client root would replace.
+    """
+
+
+DURABLE_BRIDGE_TRANSCRIPT_REJECTED = DurableBridgeTranscriptRejected()
 
 
 @dataclass(frozen=True, slots=True)
@@ -2102,6 +2122,7 @@ class DurableBridgeRepository:
             rebound_from_account_id = operation.account_id
             rebound_from_model = operation.model
             rebound_from_parent_response_id = operation.parent_response_id
+            rebound_from_request_text = operation.request_text
             # Recovery may rebind an operation that was using the chunked
             # spool. Clear both spool backends before the replacement starts;
             # otherwise stale chunks would be mixed with the new transcript
@@ -2136,6 +2157,7 @@ class DurableBridgeRepository:
                 rebound_from_account_id=rebound_from_account_id,
                 rebound_from_model=rebound_from_model,
                 rebound_from_parent_response_id=rebound_from_parent_response_id,
+                rebound_from_request_text=rebound_from_request_text,
             )
             await self._session.commit()
         return snapshot
@@ -2575,6 +2597,7 @@ class DurableBridgeRepository:
         rebound_from_account_id: str | None = None,
         rebound_from_model: str | None = None,
         rebound_from_parent_response_id: str | None = None,
+        rebound_from_request_text: str | None = None,
         expected_recovery_dispatch_count: int | None = None,
     ) -> bool:
         """Undo an operation transition that never reached upstream."""
@@ -2624,6 +2647,12 @@ class DurableBridgeRepository:
                     operation.account_id = rebound_from_account_id
                     operation.model = rebound_from_model
                     operation.parent_response_id = rebound_from_parent_response_id
+                if rebound_from_request_text is not None:
+                    # The rebind replaced the body with the recovery replay.
+                    # Restoring the original body alongside the rebound
+                    # identities prevents a refunded generation from
+                    # re-dispatching the recovery replay text.
+                    operation.request_text = rebound_from_request_text
                 operation.updated_at = utcnow()
             else:
                 await self._session.delete(operation)
@@ -2776,13 +2805,25 @@ class DurableBridgeRepository:
         max_turns: int = 256,
         max_bytes: int = 8 * 1024 * 1024,
         api_key_scope: str | None = None,
-    ) -> list[DurableBridgeTranscriptTurn] | None:
+    ) -> list[DurableBridgeTranscriptTurn] | DurableBridgeTranscriptRejected | None:
         """Return the request/output chain without requiring SSE spool replay.
 
         Complete transcript recovery only needs the canonical request body and
         terminal response output for each parent turn. The event spool remains
         independently bounded and may be incomplete without invalidating this
         reconstruction path.
+
+        The return value distinguishes three outcomes so the recovery reader
+        can fail closed for the wrong reason:
+
+        - a non-empty ``list`` of turns: the chain is complete and bounded;
+        - ``None``: the anchor genuinely has no completed operation (a legacy
+          transcript that was never persisted), so a client-supplied root may
+          still be a usable recovery source;
+        - ``DURABLE_BRIDGE_TRANSCRIPT_REJECTED``: the anchor resolves to a
+          completed operation whose chain a recovery control rejected (cycle,
+          over-bound, unprovable depth, or an incomplete snapshot). The reader
+          MUST NOT fall back to the client's unanchored root in this case.
         """
         turns: list[DurableBridgeTranscriptTurn] = []
         represented_turns = 0
@@ -2790,8 +2831,13 @@ class DurableBridgeRepository:
         total_bytes = 0
         current_response_id: str | None = response_id
         while current_response_id is not None:
-            if current_response_id in visited or represented_turns >= max_turns:
-                return None
+            if current_response_id in visited:
+                # A repeated response id is a durable chain cycle, not a
+                # missing chain: the reader must not fall back to the client
+                # root for it.
+                return DURABLE_BRIDGE_TRANSCRIPT_REJECTED
+            if represented_turns >= max_turns:
+                return DURABLE_BRIDGE_TRANSCRIPT_REJECTED
             visited.add(current_response_id)
             statement = (
                 select(HttpBridgeOperationRecord)
@@ -2809,7 +2855,13 @@ class DurableBridgeRepository:
             if api_key_scope is not None:
                 statement = statement.where(HttpBridgeSessionRecord.api_key_scope == api_key_scope)
             operation = await self._session.scalar(statement)
-            snapshot = _to_operation_snapshot(operation) if operation is not None else None
+            if operation is None:
+                # The first iteration finds no completed operation for the
+                # anchor at all: a genuinely absent legacy transcript. A later
+                # iteration loses its parent, which is a broken chain rather
+                # than an absent one.
+                return None if not turns else DURABLE_BRIDGE_TRANSCRIPT_REJECTED
+            snapshot = _to_operation_snapshot(operation)
             if snapshot is not None and snapshot.response_replay_input_complete and snapshot.response_replay_input_json:
                 # The turn-count migration uses zero for pre-existing rows.  A
                 # complete snapshot with that sentinel has unknown historical
@@ -2817,7 +2869,7 @@ class DurableBridgeRepository:
                 # max-turns bound.  Fail closed until a trustworthy count is
                 # available.
                 if snapshot.response_replay_input_turn_count <= 0:
-                    return None
+                    return DURABLE_BRIDGE_TRANSCRIPT_REJECTED
                 # A complete replay snapshot replaces the oldest retained
                 # ancestor, but the newer turns already collected still carry
                 # the continuation that led to the requested response. Keep
@@ -2847,7 +2899,7 @@ class DurableBridgeRepository:
                     snapshot_bytes = len(synthetic_request_text.encode("utf-8"))
                     snapshot_turn_count = max(1, snapshot.response_replay_input_turn_count)
                     if represented_turns + snapshot_turn_count > max_turns or total_bytes + snapshot_bytes > max_bytes:
-                        return None
+                        return DURABLE_BRIDGE_TRANSCRIPT_REJECTED
                     synthetic_operation = replace(
                         snapshot,
                         parent_response_id=None,
@@ -2865,26 +2917,27 @@ class DurableBridgeRepository:
                     turns.reverse()
                     return turns
             if (
-                snapshot is None
-                or snapshot.request_text is None
+                snapshot.request_text is None
                 or not snapshot.response_output_items_complete
                 or not snapshot.response_output_items_json
             ):
-                return None
+                # The operation exists but its body or terminal output is
+                # incomplete: a recovery control rejected the chain.
+                return DURABLE_BRIDGE_TRANSCRIPT_REJECTED
             persisted_turn_count = int(snapshot.response_replay_input_turn_count or 0)
             if snapshot.parent_response_id is None and persisted_turn_count <= 0:
                 # Root requests can contain an arbitrary client-supplied
                 # history. Without a persisted snapshot there is no
                 # trustworthy turn count, so representing the whole request as
                 # one turn could bypass the configured replay bound.
-                return None
+                return DURABLE_BRIDGE_TRANSCRIPT_REJECTED
             represented_turn_count = max(1, persisted_turn_count)
             turn_bytes = len(snapshot.request_text.encode("utf-8")) + len(
                 snapshot.response_output_items_json.encode("utf-8")
             )
             total_bytes += turn_bytes
             if total_bytes > max_bytes or represented_turns + represented_turn_count > max_turns:
-                return None
+                return DURABLE_BRIDGE_TRANSCRIPT_REJECTED
             turns.append(
                 DurableBridgeTranscriptTurn(
                     operation=snapshot,
@@ -4973,6 +5026,7 @@ def _to_operation_snapshot(
     rebound_from_account_id: str | None = None,
     rebound_from_model: str | None = None,
     rebound_from_parent_response_id: str | None = None,
+    rebound_from_request_text: str | None = None,
 ) -> DurableBridgeOperationSnapshot:
     return DurableBridgeOperationSnapshot(
         operation_id=row.operation_id,
@@ -4998,6 +5052,7 @@ def _to_operation_snapshot(
         rebound_from_account_id=rebound_from_account_id,
         rebound_from_model=rebound_from_model,
         rebound_from_parent_response_id=rebound_from_parent_response_id,
+        rebound_from_request_text=rebound_from_request_text,
     )
 
 

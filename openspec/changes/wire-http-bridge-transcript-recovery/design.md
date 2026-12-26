@@ -40,12 +40,16 @@ a later, independently-gated release.
   old-anchor retirement and the replay rebind.
 - The recovery generation is fenced by compare-and-set claims on
   `recovery_dispatch_count` (rebind claims `expected`; the pre-dispatch
-  rollback refunds exactly `expected + 1`), not by a claim-id column. A
-  losing caller can never compensate the winner's generation, and a stale
-  cleanup cannot roll back a newer dispatch. The worst case of the residual
-  ambiguous-exception window (cleanup invoked without the fenced expectation)
-  is a lost retry, never a duplicate dispatch; this is documented rather
-  than bounded by a new column.
+  rollback refunds exactly `expected + 1`), not by a claim-id column. The
+  per-session reader serializes stale-anchor handlers, so two callers cannot
+  observe the same generation and then race to compensate; the generation
+  equality alone does not distinguish same-observation callers, and this
+  serialization is the invariant that makes "the losing caller can never
+  compensate the winner's generation" hold. A stale cleanup cannot roll back
+  a newer dispatch because the fence demands the exact advanced generation.
+  The worst case of the residual ambiguous-exception window (cleanup invoked
+  without the fenced expectation) is a lost retry, never a duplicate
+  dispatch; this is documented rather than bounded by a new column.
 - The rebind clears the spool and marks the operation
   `event_spool_complete=False`, which makes mixed stale flushes
   replay-ineligible; the recovery reader reads the generation from the
@@ -60,6 +64,14 @@ a later, independently-gated release.
   pre-dispatch failure (including cancellation and ambiguous exceptions)
   runs the same pre-dispatch compensation as every other retry so a fenced
   rebind cannot strand the operation.
+- The root-recovery fallback only fires for a client-supplied root that was
+  never armed with a durable anchor. Upstream's submit-path registration gate
+  (``request_submit.py``) requires ``previous_response_id``/rebind/recovery-
+  attempt before an operation is registered, so an armed root never registers
+  an operation and the reader's ``root_recovery`` branch fails closed cleanly
+  rather than dispatching an unregistered root. This is a documented
+  limitation, not a port: the durable-anchor root path is out of scope for
+  this change.
 
 ## Non-goals
 

@@ -7,11 +7,10 @@
 With the recovery flag disabled (default), HTTP bridge request handling MUST
 leave the transcript-core replay-input columns untouched and MUST NOT read
 the durable transcript chain for replay; the stale-anchor
-`previous_response_not_found` MUST keep its fail-closed rewrite. When the
-flag is enabled, a stale-anchor denial MAY be retried from the durable
-complete transcript only when the replay is proven complete, bounded, and
-account-neutral; every failure MUST leave the ordinary fail-closed
-handling untouched.
+`previous_response_not_found` MUST keep its fail-closed rewrite. When
+enabled, a stale-anchor denial MAY be retried from the durable complete
+transcript only when the replay is proven complete, bounded, and
+account-neutral; every other failure MUST leave fail-closed handling intact.
 
 #### Scenario: Default release keeps the request path untouched
 
@@ -54,6 +53,23 @@ generation, and a retried failed row MAY advance the generation again.
 - **THEN** the durable row is unchanged by the loser
 - **AND** the loser does not roll back the winner's dispatch
 
+#### Scenario: A confirmed concurrent winner returns early
+
+- **GIVEN** a recovery rebind returns no snapshot
+- **WHEN** the durable row proves a concurrent recovery advanced the
+  generation under the same owner fence
+- **THEN** the handler returns early and preserves the winner's shared
+  registration
+- **AND** no fail-closed rewrite or duplicate dispatch is applied
+
+#### Scenario: An ineligibility failure keeps fail-closed handling
+
+- **GIVEN** a recovery rebind returns no snapshot
+- **WHEN** the failure is ineligible, over-bound, or a lookup failure rather
+  than a confirmed concurrent winner
+- **THEN** the ordinary fail-closed stale-anchor handling is preserved
+- **AND** no duplicate dispatch is authorized
+
 #### Scenario: A stale cleanup cannot refund a newer generation
 
 - **GIVEN** the operation row advanced its generation twice
@@ -76,6 +92,26 @@ never be marked complete.
 - **WHEN** a client-supplied root has no durably proven represented depth
   within the turn bound
 - **THEN** no replay is constructed or dispatched
+
+#### Scenario: A validated client root proves its own depth
+
+- **GIVEN** the recovery flag is enabled and the durable chain is absent
+- **WHEN** a validated client root's input is self-contained,
+  account-neutral, and its structurally counted depth is within the turn
+  bound
+- **THEN** a replay is constructed and dispatched from that root body
+- **AND** an unknown or over-bound depth still fails closed
+
+#### Scenario: A control-rejected chain is not a usable root fallback
+
+- **GIVEN** the recovery flag is enabled
+- **WHEN** the anchor resolves to a completed operation whose chain a
+  recovery control rejected (cycle, over-bound, unprovable depth, or
+  incomplete snapshot) rather than being genuinely absent
+- **THEN** the client-root fallback does not run
+- **AND** the ordinary fail-closed stale-anchor handling is preserved,
+  because the durable reader declined the very history the root would
+  replace
 
 #### Scenario: Over-bound transcript fails closed
 

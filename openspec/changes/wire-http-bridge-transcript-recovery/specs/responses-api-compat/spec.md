@@ -32,8 +32,8 @@ account-neutral; every other failure MUST leave fail-closed handling intact.
 #### Scenario: Every recovery failure leaves fail-closed handling
 
 - **GIVEN** the recovery flag is enabled
-- **WHEN** the replay is ineligible, over-bound, the lookup fails, or the
-  durable CAS claim is lost to a concurrent recovery
+- **WHEN** the replay is ineligible, over-bound, or the lookup fails, or
+  the rebind returns no snapshot without proving a concurrent winner
 - **THEN** the ordinary fail-closed stale-anchor handling is preserved
 - **AND** no duplicate dispatch is authorized
 

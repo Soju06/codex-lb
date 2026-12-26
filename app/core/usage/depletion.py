@@ -1,62 +1,10 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import Literal
 
 RISK_WARNING = 0.60
 RISK_DANGER = 0.80
 RISK_CRITICAL = 0.95
-DEFAULT_ALPHA = 0.4
-
-
-@dataclass
-class EWMAState:
-    rate: float | None
-    last_used_percent: float
-    last_timestamp: float
-    last_reset_at: int | None = None
-
-
-def ewma_update(
-    state: EWMAState | None,
-    used_percent: float,
-    timestamp: float,
-    alpha: float = DEFAULT_ALPHA,
-    reset_at: int | None = None,
-) -> EWMAState:
-    if state is None:
-        return EWMAState(
-            rate=None,
-            last_used_percent=used_percent,
-            last_timestamp=timestamp,
-            last_reset_at=reset_at,
-        )
-
-    dt = timestamp - state.last_timestamp
-    if dt == 0:
-        return state
-
-    window_changed = reset_at is not None and state.last_reset_at is not None and reset_at != state.last_reset_at
-
-    drop = state.last_used_percent - used_percent
-    if drop > 0 or window_changed:
-        return EWMAState(
-            rate=None,
-            last_used_percent=used_percent,
-            last_timestamp=timestamp,
-            last_reset_at=reset_at,
-        )
-
-    delta_percent = used_percent - state.last_used_percent
-    raw_rate = max(delta_percent / dt, 0.0)
-    rate = raw_rate if state.rate is None else (alpha * raw_rate) + ((1 - alpha) * state.rate)
-
-    return EWMAState(
-        rate=rate,
-        last_used_percent=used_percent,
-        last_timestamp=timestamp,
-        last_reset_at=reset_at,
-    )
 
 
 def compute_burn_rate(

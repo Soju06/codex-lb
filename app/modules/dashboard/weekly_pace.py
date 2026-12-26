@@ -7,7 +7,6 @@ from math import ceil, isfinite
 from typing import Literal
 
 from app.core.usage import PLAN_CAPACITY_CREDITS_SECONDARY
-from app.core.usage.depletion import EWMAState, ewma_update
 from app.core.utils.time import naive_utc_to_epoch
 from app.db.models import Account, AccountStatus, UsageHistory
 from app.modules.accounts.schemas import AccountSummary
@@ -18,9 +17,9 @@ from app.modules.dashboard.schemas import (
     WeeklyCreditResetEvent,
     WeeklyCreditRunwayStatus,
 )
+from app.modules.usage.depletion_service import observed_rate_per_second, recent_burn_history
 
 PRO_WEEKLY_CAPACITY_CREDITS = PLAN_CAPACITY_CREDITS_SECONDARY["pro"]
-RECENT_BURN_WINDOW = timedelta(hours=6)
 FLEET_BURN_WINDOW = timedelta(hours=3)
 DEMAND_WINDOW = timedelta(days=7)
 RELIEF_COHORT_USED_PERCENT = 95.0
@@ -398,22 +397,8 @@ def _recent_burn_rate_credits_per_hour(
     full_credits: float,
     now: datetime,
 ) -> float | None:
-    recent_start = now - RECENT_BURN_WINDOW
-    recent_rows = [row for row in rows if row.recorded_at >= recent_start and row.recorded_at <= now]
-    if len(recent_rows) < 2:
-        return None
-
-    state: EWMAState | None = None
-    for row in recent_rows:
-        state = ewma_update(
-            state,
-            row.used_percent,
-            float(naive_utc_to_epoch(row.recorded_at)),
-            reset_at=row.reset_at,
-        )
-    if state is None or state.rate is None:
-        return None
-    return max(0.0, state.rate * full_credits * 36.0)
+    rate = observed_rate_per_second(recent_burn_history(rows, now))
+    return rate * full_credits * 36.0 if rate is not None else None
 
 
 def _smoothed_remaining_credits(

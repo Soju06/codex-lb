@@ -30,7 +30,7 @@ from app.modules.dashboard.schemas import (
     WeeklyCreditApiKeyAttribution,
     WeeklyCreditPaceResponse,
 )
-from app.modules.dashboard.weekly_pace import DEMAND_WINDOW, FLEET_BURN_WINDOW, build_weekly_credit_pace
+from app.modules.dashboard.weekly_pace import DEMAND_WINDOW, build_weekly_credit_pace
 from app.modules.usage.builders import (
     align_bucket_window_start,
     build_activity_summaries,
@@ -38,6 +38,7 @@ from app.modules.usage.builders import (
     build_usage_window_response,
 )
 from app.modules.usage.depletion_service import (
+    RECENT_BURN_WINDOW,
     compute_aggregate_depletion,
     compute_depletion_for_account,
     filter_depletion_history_since,
@@ -47,32 +48,6 @@ from app.modules.usage.mappers import usage_history_to_window_row
 from app.modules.usage.repository import NormalizedUsageWindow
 
 _REQUEST_ACTIVITY_DAYS = 180
-
-# Newest-first per-account row bound for the projections history fetch
-# (PostgreSQL; the SQLite snapshot cache keeps the shared floor). Live
-# snapshot ingestion appends a usage row whenever an account's usage
-# fingerprint moves, so one busy account's 7-day window can hold tens of
-# thousands of rows while the consumers only read the recent tail. Rows
-# older than the equal-weight floor below feed only count-decaying EWMAs
-# (depletion rate, weekly-pace recent burn; alpha 0.4). The first tail row
-# only seeds the EWMA, so a cap-row tail performs cap-1 updates and the
-# pre-tail state's residual on the replayed rate is at most
-# ``0.6**(cap-1)`` times the largest per-second sample slope: below
-# ~1.1e-12 %/s even at the theoretical 100 %/s step, and far below that at
-# real slopes, so the tail reproduces the full-window replay to
-# floating-point noise on the rate. Fields derived from the rate inherit
-# that residual scaled by their formulas (burn rate multiplies it by
-# seconds-until-reset over remaining percent), and the exhaustion ETA,
-# which is emitted only for a strictly positive rate, may be absent from
-# the tail replay when the full replay still carries a ghost rate below
-# the residual (an account flat at 100%). The EWMA advances once per
-# distinct integer epoch second (``ewma_update`` skips a sample whose
-# ``naive_utc_to_epoch`` equals the previous one), so rows written faster
-# than one per second share an update: a tail packed into fewer distinct
-# seconds than the cap — a same-second write burst older than the floor
-# with no newer rows to decay it — may diverge from the full replay.
-# Every equal-weight consumer is protected by the floor instead.
-_PROJECTION_EWMA_TAIL_ROWS = 64
 
 
 def _parse_weekly_pace_working_days(value: str) -> set[int]:
@@ -358,13 +333,15 @@ async def _load_projection_histories(
     sec_cutoffs: dict[str, datetime] = {}
     weekly_only_ids: set[str] = set()
     weekly_only_history_sources: dict[str, str] = {}
+    # The fleet-burn window (3h) is inside the recent-burn one (6h).
+    history_floor = now - max(RECENT_BURN_WINDOW, timedelta(minutes=smoothing_window_minutes))
 
     for account_id in all_account_ids:
         if account_id in normalized_primary_ids:
             if include_primary:
                 usage_entry = primary_usage[account_id]
                 acct_window = usage_entry.window_minutes if usage_entry.window_minutes else 300
-                acct_since = now - timedelta(minutes=acct_window)
+                acct_since = max(history_floor, now - timedelta(minutes=acct_window))
                 pri_fetch_ids.append(account_id)
                 pri_cutoffs[account_id] = acct_since
                 if acct_since < pri_since:
@@ -372,7 +349,7 @@ async def _load_projection_histories(
             if account_id in secondary_usage:
                 sec_entry = secondary_usage[account_id]
                 sec_window = sec_entry.window_minutes if sec_entry.window_minutes else 10080
-                s_since = now - timedelta(minutes=sec_window)
+                s_since = max(history_floor, now - timedelta(minutes=sec_window))
                 sec_fetch_ids.append(account_id)
                 sec_cutoffs[account_id] = s_since
                 if s_since < sec_since:
@@ -385,7 +362,7 @@ async def _load_projection_histories(
             weekly_only_history_sources[account_id] = "primary" if use_primary_stream else "secondary"
             current_entry = primary_entry if use_primary_stream else sec_entry
             acct_window = current_entry.window_minutes if current_entry and current_entry.window_minutes else 10080
-            acct_since = now - timedelta(minutes=acct_window)
+            acct_since = max(history_floor, now - timedelta(minutes=acct_window))
             if use_primary_stream:
                 pri_fetch_ids.append(account_id)
                 pri_cutoffs[account_id] = acct_since
@@ -399,28 +376,22 @@ async def _load_projection_histories(
         else:
             sec_entry = secondary_usage[account_id]
             acct_window = sec_entry.window_minutes if sec_entry.window_minutes else 10080
-            acct_since = now - timedelta(minutes=acct_window)
+            acct_since = max(history_floor, now - timedelta(minutes=acct_window))
             sec_fetch_ids.append(account_id)
             sec_cutoffs[account_id] = acct_since
             if acct_since < sec_since:
                 sec_since = acct_since
 
-    # The weekly-pace smoothing mean (configured window) and fleet burn
-    # (fixed 3h window) weigh every sample in their windows equally, so rows
-    # inside the wider of the two are exempt from the row cap (ingestion
-    # writes per fingerprint change; a burst could otherwise out-write the
-    # cap and silently shift those values). The floor applies to both
-    # fetches: weekly-only accounts sourced from the primary stream feed
-    # ``secondary_history`` too, so the primary fetch cannot go floorless.
-    uncapped_floor = now - max(timedelta(minutes=smoothing_window_minutes), FLEET_BURN_WINDOW)
+    # Every sample inside the burn and smoothing windows counts, so the reads
+    # are bounded by time alone: no rows are taken from the older tail.
     all_pri_rows = (
         await repo.bulk_usage_history_since(
             pri_fetch_ids,
             "primary",
             pri_since,
             cutoffs=pri_cutoffs,
-            per_account_row_cap=_PROJECTION_EWMA_TAIL_ROWS,
-            uncapped_recent_floor=uncapped_floor,
+            per_account_row_cap=0,
+            uncapped_recent_floor=history_floor,
         )
         if pri_fetch_ids
         else {}
@@ -431,8 +402,8 @@ async def _load_projection_histories(
             "secondary",
             sec_since,
             cutoffs=sec_cutoffs,
-            per_account_row_cap=_PROJECTION_EWMA_TAIL_ROWS,
-            uncapped_recent_floor=uncapped_floor,
+            per_account_row_cap=0,
+            uncapped_recent_floor=history_floor,
         )
         if sec_fetch_ids
         else {}

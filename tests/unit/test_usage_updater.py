@@ -13,7 +13,11 @@ from unittest.mock import AsyncMock
 import pytest
 
 from app.core.auth.refresh import RefreshError
-from app.core.balancer import account_status_for_permanent_failure
+from app.core.balancer import (
+    PERMANENT_FAILURE_CODES,
+    account_status_for_permanent_failure,
+    reauth_reason_blocks_routing,
+)
 from app.core.clients import usage as usage_client_module
 from app.core.crypto import TokenEncryptor
 from app.core.upstream_proxy import ResolvedProxyEndpoint, ResolvedUpstreamRoute
@@ -3284,7 +3288,7 @@ async def test_usage_updater_deactivated_workspace_excludes_only_its_record(monk
     assert result.usage_written is False
     assert result.fetch_succeeded is False
     assert unavailable.status == AccountStatus.DEACTIVATED
-    assert unavailable.deactivation_reason == "Usage API error: HTTP 402 - Workspace has been deactivated"
+    assert unavailable.deactivation_reason == PERMANENT_FAILURE_CODES["deactivated_workspace"]
     assert healthy.status == AccountStatus.ACTIVE
     assert healthy.deactivation_reason is None
     assert routing_unavailable_calls == [unavailable.id]
@@ -3355,17 +3359,22 @@ async def test_usage_updater_does_not_deactivate_on_401(monkeypatch) -> None:
 
 
 @pytest.mark.parametrize(
-    ("error_code", "message", "message_hint"),
+    ("error_code", "message", "blocks_routing"),
     [
         (
             "token_invalidated",
             "Your authentication token has been invalidated. Please try signing in again.",
-            "invalidated",
+            True,
+        ),
+        (
+            "token_revoked",
+            "Encountered invalidated oauth token for user, failing request",
+            True,
         ),
         (
             "app_session_terminated",
             "Your session has been terminated. Please sign in again.",
-            "terminated",
+            False,
         ),
     ],
 )
@@ -3374,7 +3383,7 @@ async def test_usage_updater_marks_session_failures_as_reauth_required(
     monkeypatch: pytest.MonkeyPatch,
     error_code: str,
     message: str,
-    message_hint: str,
+    blocks_routing: bool,
 ) -> None:
     from app.core.clients.usage import UsageFetchError
 
@@ -3382,6 +3391,12 @@ async def test_usage_updater_marks_session_failures_as_reauth_required(
         raise UsageFetchError(401, message, code=error_code)
 
     monkeypatch.setattr("app.modules.usage.updater.fetch_usage", stub_fetch_usage_401_session_failure)
+    routing_unavailable_calls: list[str] = []
+    monkeypatch.setattr(
+        usage_updater_module,
+        "mark_account_routing_unavailable",
+        routing_unavailable_calls.append,
+    )
 
     usage_repo = StubUsageRepository()
     accounts_repo = StubAccountsRepository()
@@ -3396,8 +3411,9 @@ async def test_usage_updater_marks_session_failures_as_reauth_required(
     update = accounts_repo.status_updates[0]
     assert update["account_id"] == f"acc_401_{error_code}"
     assert update["status"] == account_status_for_permanent_failure(error_code)
-    assert "401" in update["deactivation_reason"]
-    assert message_hint in update["deactivation_reason"]
+    assert update["deactivation_reason"] == PERMANENT_FAILURE_CODES[error_code]
+    assert reauth_reason_blocks_routing(update["deactivation_reason"]) is blocks_routing
+    assert routing_unavailable_calls == ([acc.id] if blocks_routing else [])
     assert acc.status == AccountStatus.REAUTH_REQUIRED
 
 
@@ -3426,8 +3442,7 @@ async def test_usage_updater_deactivates_on_401_account_deactivated_code(monkeyp
     assert len(accounts_repo.status_updates) == 1
     update = accounts_repo.status_updates[0]
     assert update["status"] == AccountStatus.DEACTIVATED
-    assert "401" in update["deactivation_reason"]
-    assert "deactivated" in update["deactivation_reason"].lower()
+    assert update["deactivation_reason"] == PERMANENT_FAILURE_CODES["account_deactivated"]
 
 
 @pytest.mark.asyncio

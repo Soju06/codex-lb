@@ -1188,16 +1188,16 @@ class UsageUpdater:
     async def _deactivate_for_client_error(self, account: Account, exc: UsageFetchError) -> None:
         if not self._auth_manager or self._bundle_validation_mode:
             return
-        reason = (
-            f"Usage API error: HTTP {exc.status_code}"
-            if self._redact_sensitive_logs
-            else f"Usage API error: HTTP {exc.status_code} - {exc.message}"
-        )
-        status = (
-            account_status_for_permanent_failure(exc.code)
-            if exc.code in PERMANENT_FAILURE_CODES
-            else AccountStatus.DEACTIVATED
-        )
+        if exc.code in PERMANENT_FAILURE_CODES:
+            reason = PERMANENT_FAILURE_CODES[exc.code]
+            status = account_status_for_permanent_failure(exc.code)
+        else:
+            reason = (
+                f"Usage API error: HTTP {exc.status_code}"
+                if self._redact_sensitive_logs
+                else f"Usage API error: HTTP {exc.status_code} - {exc.message}"
+            )
+            status = AccountStatus.DEACTIVATED
         logger.warning(
             "Marking account unavailable due to client error account_id=%s account_status=%s status=%s "
             "message=%s request_id=%s",
@@ -1210,7 +1210,9 @@ class UsageUpdater:
         await self._auth_manager._repo.update_status(account.id, status, reason)
         account.status = status
         account.deactivation_reason = reason
-        if status == AccountStatus.DEACTIVATED:
+        if status == AccountStatus.DEACTIVATED or (
+            status == AccountStatus.REAUTH_REQUIRED and reauth_reason_blocks_routing(reason)
+        ):
             mark_account_routing_unavailable(account.id)
         get_account_selection_cache().invalidate()
 

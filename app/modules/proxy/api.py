@@ -9761,6 +9761,12 @@ async def _normalize_public_responses_stream(
                     yield event_block
                 continue
             parsed_payload = payload
+            if enforce_openai_sdk_contract:
+                # Normalization can replace an upstream response envelope.
+                response = parsed_payload.get("response")
+                model = response.get("model") if is_json_mapping(response) else None
+                if isinstance(model, str) and model:
+                    failure_model = model
             transport_failure = payload.get(SYNTHETIC_TRANSPORT_FAILURE_MARKER) is True
             if SYNTHETIC_TRANSPORT_FAILURE_MARKER in payload or TRANSPORT_RETRY_EXHAUSTED_MARKER in payload:
                 payload = dict(payload)
@@ -9827,14 +9833,8 @@ async def _normalize_public_responses_stream(
                     pre_created_buffer.clear()
                 normalized_payload = _public_response_failed_payload_from_error(normalized_payload)
                 event_type = "response.failed"
-            if enforce_openai_sdk_contract:
-                if event_type == "response.created":
-                    response = normalized_payload.get("response")
-                    model = response.get("model") if is_json_mapping(response) else None
-                    if isinstance(model, str) and model:
-                        failure_model = model
-                elif event_type == "response.failed":
-                    normalized_payload = _public_failure_with_model(normalized_payload, failure_model)
+            if enforce_openai_sdk_contract and event_type == "response.failed":
+                normalized_payload = _public_failure_with_model(normalized_payload, failure_model)
             synthetic_created = None
             if (
                 enforce_openai_sdk_contract

@@ -10,7 +10,7 @@ Public Responses failure envelopes with a missing model MUST include the known e
 - **AND** the failed event MUST retain the truncation error
 
 #### Scenario: Existing response model takes precedence
-- **GIVEN** upstream supplies a non-empty model in a response envelope
+- **GIVEN** upstream supplies a non-empty model in an original response envelope, regardless of event type
 - **WHEN** a public failure envelope is normalized
 - **THEN** the reported model MUST be preserved
 - **AND** a later synthetic failure MUST use the observed model if its own model is absent

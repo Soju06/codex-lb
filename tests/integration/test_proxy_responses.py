@@ -3116,6 +3116,43 @@ async def test_v1_responses_routes_under_root_path(app_instance):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["/v1/responses", "/v1/responses/"])
+async def test_public_failure_preserves_model_from_in_progress_envelope(async_client, monkeypatch, route):
+    auth_json = _make_auth_json("acc_observed_model", "observed-model@example.com")
+    imported = await async_client.post(
+        "/api/accounts/import",
+        files={"auth_json": ("auth.json", json.dumps(auth_json), "application/json")},
+    )
+    assert imported.status_code == 200
+    calls = 0
+
+    async def fake_stream(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        yield (
+            'data: {"type":"response.in_progress","response":{"id":"resp_observed_model",'
+            '"object":"response","status":"in_progress","model":"gpt-5.2","output":[]}}\n\n'
+        )
+        yield (
+            'data: {"type":"response.failed","response":{"id":"resp_observed_model","object":"response",'
+            '"status":"failed","error":{"code":"server_error","message":"stream failed","type":"server_error"}}}\n\n'
+        )
+
+    monkeypatch.setattr(proxy_module, "core_stream_responses", fake_stream)
+    response = await async_client.post(
+        route, json={"model": "gpt-5.1", "instructions": "hi", "input": [], "stream": True}
+    )
+    assert response.status_code == 200
+    events = list(_iter_sse_events(response.text.splitlines()))
+    (created,) = [event for event in events if event["type"] == "response.created"]
+    (failed,) = [event for event in events if event["type"] == "response.failed"]
+    assert created["response"]["model"] == failed["response"]["model"] == "gpt-5.2"
+    assert failed["response"]["error"]["code"] == "server_error"
+    assert not any(event["type"] == "response.completed" for event in events)
+    assert calls == 1
+
+
+@pytest.mark.asyncio
 async def test_v1_responses_previous_response_not_found_without_http_bridge_returns_stream_incomplete(
     async_client,
     monkeypatch,

@@ -5,7 +5,7 @@ Public Responses failure envelopes with a missing model MUST include the known e
 
 #### Scenario: Truncated public stream before response creation provides model metadata
 - **GIVEN** an effective request model is known
-- **WHEN** the public stream terminates before a response envelope is observed
+- **WHEN** the public stream ends before a response envelope or a contract violation is observed, without forwarding unparseable SSE data
 - **THEN** the synthetic created and failed response events MUST include that model
 - **AND** the failed event MUST retain the truncation error
 
@@ -14,6 +14,11 @@ Public Responses failure envelopes with a missing model MUST include the known e
 - **WHEN** a public failure envelope is normalized
 - **THEN** the reported model MUST be preserved
 - **AND** a later synthetic failure MUST use the observed model if its own model is absent
+
+#### Scenario: Unparseable source data is passed through
+- **GIVEN** a public source-routed stream forwards unparseable SSE data
+- **WHEN** the stream ends without an interpretable terminal event
+- **THEN** the normalizer MUST NOT synthesize a terminal failure solely because the stream ended
 
 #### Scenario: Native Codex failure is unaffected
 - **GIVEN** the public Responses compatibility contract is disabled

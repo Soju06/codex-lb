@@ -1478,6 +1478,32 @@ async def test_public_truncation_preserves_observed_response_model(event_type: s
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("block", [": keepalive\n\n", "retry: 100\n\n", "data: {not-json}\n\n"])
+async def test_source_passthrough_only_unparseable_data_suppresses_failure(block: str) -> None:
+    blocks = [
+        emitted
+        async for emitted in proxy_api_module._normalize_public_responses_stream(
+            _iter_blocks(block), request_model="gpt-5.1", forward_unparseable_data=True
+        )
+    ]
+    assert blocks[0] == block
+    if block.startswith("data:"):
+        assert blocks == [block]
+        return
+
+    created, failed = [event for raw in blocks[1:] if (event := proxy_api_module._parse_sse_payload(raw))]
+    assert created["type"] == "response.created"
+    assert failed["type"] == "response.failed"
+    created_response, failed_response = created["response"], failed["response"]
+    assert isinstance(created_response, dict)
+    assert isinstance(failed_response, dict)
+    assert created_response["model"] == failed_response["model"] == "gpt-5.1"
+    error = failed_response["error"]
+    assert isinstance(error, dict)
+    assert error["code"] == "upstream_stream_truncated"
+
+
+@pytest.mark.asyncio
 async def test_normalize_public_responses_stream_sequences_created_before_unsequenced_leading_failure() -> None:
     blocks = [
         block

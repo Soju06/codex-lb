@@ -200,8 +200,10 @@ def observed_rate_per_second(history: list) -> float | None:
             and abs(previous.reset_at - current.reset_at) > _RESET_AT_MATCH_TOLERANCE_SECONDS
         ):
             continue
+        if current.used_percent < previous.used_percent:
+            continue  # The counter only falls at a reset, which may carry no timestamp.
         observed_seconds += (to_utc_naive(current.recorded_at) - to_utc_naive(previous.recorded_at)).total_seconds()
-        used += max(0.0, current.used_percent - previous.used_percent)
+        used += current.used_percent - previous.used_percent
     return used / max(1800.0, observed_seconds) if observed_seconds > 0 else None
 
 

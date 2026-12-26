@@ -653,6 +653,18 @@ def test_no_comparable_interval_reports_nothing() -> None:
     assert compute_depletion_for_account("acc1", "standard", "secondary", across_reset, now=BASE_TIME) is None
 
 
+def test_reset_without_timestamp_is_not_measured() -> None:
+    history = [
+        _entry(90, BASE_TIME - timedelta(hours=3)),
+        _entry(95, BASE_TIME - timedelta(hours=2)),
+        _entry(5, BASE_TIME),
+    ]
+    result = compute_depletion_for_account("acc1", "standard", "primary", history, now=BASE_TIME)
+    assert result is not None
+    assert result.rate_per_second == pytest.approx(5 / 3600, rel=1e-12)
+    assert compute_depletion_for_account("acc1", "standard", "primary", history[1:], now=BASE_TIME) is None
+
+
 def test_other_window_length_does_not_count_as_burn() -> None:
     reset = int((BASE_TIME + timedelta(days=2)).timestamp())
     history = [

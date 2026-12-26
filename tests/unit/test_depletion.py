@@ -3,87 +3,14 @@ from __future__ import annotations
 import pytest
 
 from app.core.usage.depletion import (
-    EWMAState,
     aggregate_risks,
     classify_risk,
     compute_burn_rate,
     compute_depletion_risk,
     compute_safe_usage_percent,
-    ewma_update,
 )
 
 pytestmark = pytest.mark.unit
-
-ALPHA = 0.4
-
-
-def test_ewma_state_dataclass_shape() -> None:
-    state = EWMAState(rate=0.1, last_used_percent=42.0, last_timestamp=1000.0)
-
-    assert state.rate == pytest.approx(0.1)
-    assert state.last_used_percent == pytest.approx(42.0)
-    assert state.last_timestamp == pytest.approx(1000.0)
-
-
-def test_ewma_first_observation_has_no_rate() -> None:
-    state = ewma_update(None, used_percent=10.0, timestamp=0.0)
-
-    assert state is not None
-    assert state.rate is None
-
-
-def test_ewma_second_observation_computes_rate() -> None:
-    s1 = ewma_update(None, used_percent=10.0, timestamp=0.0)
-    s2 = ewma_update(s1, used_percent=15.0, timestamp=60.0)
-
-    assert s2.rate is not None
-    assert s2.rate == pytest.approx(0.0833, abs=0.01)
-
-
-def test_ewma_smooths_multiple_observations() -> None:
-    s1 = ewma_update(None, used_percent=10.0, timestamp=0.0)
-    s2 = ewma_update(s1, used_percent=15.0, timestamp=60.0)
-    s3 = ewma_update(s2, used_percent=22.0, timestamp=120.0)
-
-    assert s3.rate is not None
-    assert s3.rate == pytest.approx(0.0967, abs=0.01)
-
-
-def test_ewma_resets_on_window_reset() -> None:
-    s1 = ewma_update(None, used_percent=90.0, timestamp=0.0)
-    s2 = ewma_update(s1, used_percent=95.0, timestamp=60.0)
-    s3 = ewma_update(s2, used_percent=5.0, timestamp=120.0)
-
-    assert s2.rate is not None
-    assert s3.rate is None or s3.rate >= 0.0
-
-
-def test_ewma_zero_time_delta_is_skipped() -> None:
-    s1 = ewma_update(None, used_percent=50.0, timestamp=100.0)
-    s2 = ewma_update(s1, used_percent=55.0, timestamp=100.0)
-
-    assert s2 is not None
-    assert s2 == s1
-
-
-def test_ewma_any_decrease_resets_state() -> None:
-    """Any decrease in used_percent (even small) triggers a reset because it
-    indicates a window rollover.  Post-reset the rate starts from None."""
-    s1 = ewma_update(None, used_percent=60.0, timestamp=0.0)
-    s2 = ewma_update(s1, used_percent=70.0, timestamp=100.0)
-    s3 = ewma_update(s2, used_percent=69.0, timestamp=200.0)
-
-    assert s2.rate is not None
-    # 70 -> 69 is a decrease: EWMA resets
-    assert s3.rate is None
-    assert s3.last_used_percent == 69.0
-
-
-def test_ewma_stores_last_values() -> None:
-    s1 = ewma_update(None, used_percent=42.0, timestamp=1000.0)
-
-    assert s1.last_used_percent == 42.0
-    assert s1.last_timestamp == 1000.0
 
 
 def test_burn_rate_sustainable_pace() -> None:

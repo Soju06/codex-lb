@@ -1099,102 +1099,56 @@ async def test_dashboard_projections_weekly_only_depletion_uses_current_stream(a
 
     payload = response.json()
     assert payload["depletionSecondary"] is not None
-    assert payload["depletionSecondary"]["risk"] == pytest.approx(0.37, abs=0.02)
-
-
-def _assert_json_close(actual: object, expected: object, path: str = "$") -> None:
-    if isinstance(expected, dict):
-        assert isinstance(actual, dict), path
-        assert actual.keys() == expected.keys(), path
-        for key in expected:
-            _assert_json_close(actual[key], expected[key], f"{path}.{key}")
-    elif isinstance(expected, list):
-        assert isinstance(actual, list) and len(actual) == len(expected), path
-        for index, (left, right) in enumerate(zip(actual, expected)):
-            _assert_json_close(left, right, f"{path}[{index}]")
-    elif isinstance(expected, float) and not isinstance(expected, bool):
-        assert actual == pytest.approx(expected, rel=1e-12, abs=1e-12), path
-    else:
-        assert actual == expected, path
+    assert payload["depletionSecondary"]["risk"] == pytest.approx(0.08, abs=0.001)
 
 
 @pytest.mark.asyncio
-async def test_dashboard_projections_ewma_tail_cap_matches_uncapped_history(async_client, db_setup, monkeypatch):
-    """The projections fetch caps rows older than the equal-weight floor to
-    the newest 64 per account. For a dense weekly-only account sourced from
-    the primary stream (the production shape) the response must be
-    equivalent to the uncapped fetch: exact for the floor-covered weekly
-    pace values, within floating-point noise for the EWMA-derived fields."""
+async def test_dashboard_routes_measure_dense_weekly_primary_stream(async_client, db_setup, monkeypatch):
     from app.db.models import UsageHistory
-    from app.modules.dashboard import service as dashboard_service
     from app.modules.dashboard.repository import DashboardRepository
 
     now = utcnow().replace(microsecond=0)
-    # Freeze the service clock so both responses are computed for the same
-    # instant and only the fetched history can differ between them.
-    monkeypatch.setattr(dashboard_service, "utcnow", lambda: now)
-    fetched_row_counts: list[int] = []
-    real_bulk_fetch = DashboardRepository.bulk_usage_history_since
+    monkeypatch.setattr("app.modules.dashboard.service.utcnow", lambda: now)
+    fetched_counts = []
+    real_fetch = DashboardRepository.bulk_usage_history_since
 
-    async def _recording_bulk_fetch(self, *args, **kwargs):
-        grouped = await real_bulk_fetch(self, *args, **kwargs)
-        fetched_row_counts.append(sum(len(rows) for rows in grouped.values()))
+    async def record_fetch(self, *args, **kwargs):
+        grouped = await real_fetch(self, *args, **kwargs)
+        fetched_counts.append(sum(map(len, grouped.values())))
         return grouped
 
-    monkeypatch.setattr(DashboardRepository, "bulk_usage_history_since", _recording_bulk_fetch)
-    reset_at = int(naive_utc_to_epoch(now + timedelta(days=2)))
-
+    monkeypatch.setattr(DashboardRepository, "bulk_usage_history_since", record_fetch)
+    reset_at = naive_utc_to_epoch(now + timedelta(hours=84))
     async with SessionLocal() as session:
-        accounts_repo = AccountsRepository(session)
-        await accounts_repo.upsert(_make_account("acc_dense_weekly", "dense@example.com", plan_type="pro"))
-        # One row every 10 minutes for 7 days on the primary stream carrying
-        # the weekly window: ~1000 rows, far more than the 64-row tail
-        # between the 7-day cutoff and the 3h floor.
-        rows = []
-        used = 3.0
-        for index in range(7 * 24 * 6, 0, -1):
-            used += 0.04 + 0.03 * ((index * 7919) % 11) / 11.0
-            rows.append(
-                UsageHistory(
-                    account_id="acc_dense_weekly",
-                    window="primary",
-                    window_minutes=10080,
-                    used_percent=round(used, 6),
-                    reset_at=reset_at,
-                    recorded_at=now - timedelta(minutes=10 * (index - 1) + 1),
-                )
+        await AccountsRepository(session).upsert(_make_account("dense", "dense@example.com", plan_type="pro"))
+        # Whole-percent steps 20–90 minutes apart, ending with 75 flat polls. The older
+        # outlier must be excluded from the fetch on either database backend.
+        session.add_all(
+            UsageHistory(
+                account_id="dense",
+                window="primary",
+                window_minutes=10080,
+                reset_at=reset_at,
+                used_percent=0 if i < 0 else 50 + sum(i >= step for step in (30, 165, 195, 285, 375, 465)),
+                recorded_at=now - timedelta(seconds=(540 - i) * 40),
             )
-        session.add_all(rows)
+            for i in range(-1, 541)
+        )
         await session.commit()
 
-    await prepare_read_snapshot("/api/dashboard/projections")
-    capped = await async_client.get("/api/dashboard/projections")
-    assert capped.status_code == 200
-    capped_payload = capped.json()
-    assert capped_payload["depletionSecondary"] is not None
-    assert capped_payload["weeklyCreditPace"] is not None
-    assert capped_payload["weeklyCreditPace"]["burnRateRecentCreditsPerHour"] > 0
-
-    # Same database, same instant: lift the cap so every in-cutoff row is
-    # hydrated, and compare against the capped response.
-    monkeypatch.setattr(dashboard_service, "_PROJECTION_EWMA_TAIL_ROWS", 10**6)
-    await prepare_read_snapshot("/api/dashboard/projections")
-    uncapped = await async_client.get("/api/dashboard/projections")
-    assert uncapped.status_code == 200
-    uncapped_payload = uncapped.json()
-
-    # One primary-window fetch per request (weekly-only primary-source
-    # account, no secondary rows). The capped fetch hydrates the 18 rows
-    # inside the 3h floor plus the 64-row tail across both PostgreSQL and SQLite.
-    assert len(fetched_row_counts) == 2
-    capped_rows, uncapped_rows = fetched_row_counts
-    assert uncapped_rows == 7 * 24 * 6
-    assert capped_rows == 18 + 64
-
-    _assert_json_close(
-        capped_payload["depletionSecondary"], uncapped_payload["depletionSecondary"], "$.depletionSecondary"
-    )
-    _assert_json_close(capped_payload["weeklyCreditPace"], uncapped_payload["weeklyCreditPace"], "$.weeklyCreditPace")
+    for route in ("overview", "projections"):
+        await prepare_read_snapshot(f"/api/dashboard/{route}")
+        response = await async_client.get(f"/api/dashboard/{route}")
+        assert response.status_code == 200
+        payload = response.json()
+        pace = payload["weeklyCreditPace"]
+        assert pace["forecastBurnRateCreditsPerHour"] == pytest.approx(504.0, rel=1e-12)
+        assert pace["burnRateRecentCreditsPerHour"] == pace["forecastBurnRateCreditsPerHour"]
+        if route == "projections":
+            depletion = payload["depletionSecondary"]
+            assert depletion["burnRate"] == pytest.approx(84 / 44, rel=1e-12)
+            assert depletion["secondsUntilExhaustion"] == pytest.approx(44 * 3600, rel=1e-12)
+    assert fetched_counts == [541, 541]
 
 
 @pytest.mark.asyncio

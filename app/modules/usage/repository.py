@@ -1305,16 +1305,16 @@ class UsageRepository:
         its newest rows inside the cutoff (supported on both PostgreSQL and
         SQLite). Live snapshot ingestion appends usage rows per proxied request,
         so a busy account's 7-day window can hold tens of thousands of rows
-        while the projection consumers (EWMA depletion, weekly-pace burn/smoothing)
-        only read the recent tail. Each capped slice keeps oldest-first ordering.
+        while the dashboard only needs recent observations. Each capped slice
+        keeps oldest-first ordering.
 
         ``uncapped_recent_floor`` exempts rows at or after the given time
         from the row cap: every in-cutoff row newer than the floor is always
         returned, and the cap bounds only the older remainder. Consumers
         whose math weighs every sample in a fixed time window equally (the
         weekly-pace smoothing mean) pass their window start here so a
-        write-rate burst can never silently truncate that window, while
-        tail-weighted consumers (EWMA) stay covered by the cap alone.
+        write-rate burst can never silently truncate that window. A cap of
+        zero restricts the read to the time window alone.
         Honored whenever ``per_account_row_cap`` is set on PostgreSQL or SQLite.
         """
         if not account_ids:
@@ -2088,7 +2088,7 @@ class AdditionalUsageRepository:
         *,
         limit_name: str | None = None,
     ) -> list[AdditionalUsageHistory]:
-        """Returns time-series entries for EWMA computation."""
+        """Returns time-series entries for depletion computation."""
         scope = _resolve_additional_quota_query_scope(
             quota_key=quota_key,
             limit_name=limit_name,

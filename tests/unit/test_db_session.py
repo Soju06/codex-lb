@@ -4,12 +4,13 @@ import asyncio
 import contextlib
 import logging
 import os
+import sqlite3
 import subprocess
 import sys
 import threading
 import time
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, cast
 
@@ -557,6 +558,54 @@ async def test_init_db_fails_when_backup_module_is_missing_even_with_fail_fast_d
 
     with pytest.raises(RuntimeError, match="app\\.db\\.backup is unavailable"):
         await session_module.init_db()
+
+
+@pytest.mark.asyncio
+async def test_init_db_keeps_the_newest_backup_of_one_second(monkeypatch, tmp_path) -> None:
+    from app.db.backup import create_sqlite_pre_migration_backup, list_sqlite_pre_migration_backups
+
+    db_path = tmp_path / "store.db"
+    now = datetime(2026, 2, 13, 12, 0, 0, tzinfo=timezone.utc)
+
+    async def _run_startup_migrations(_: str) -> _FakeMigrationRunResult:
+        return _FakeMigrationRunResult()
+
+    needs_upgrade = _FakeMigrationState(
+        current_revision=None,
+        head_revision="head",
+        has_alembic_version_table=False,
+        has_legacy_migrations_table=False,
+        needs_upgrade=True,
+    )
+    monkeypatch.setattr(
+        session_module,
+        "_settings",
+        _FakeSettings(
+            database_url=f"sqlite+aiosqlite:///{db_path}",
+            database_sqlite_pre_migrate_backup_enabled=True,
+            database_sqlite_pre_migrate_backup_max_files=1,
+        ),
+    )
+    monkeypatch.setattr(
+        session_module,
+        "_load_migration_entrypoints",
+        lambda: (lambda _: needs_upgrade, _run_startup_migrations, lambda _: ()),
+    )
+    monkeypatch.setattr(
+        session_module,
+        "_load_sqlite_backup_creator",
+        lambda: lambda source, *, max_files: create_sqlite_pre_migration_backup(source, max_files=max_files, now=now),
+    )
+
+    for value in ("before-first-start", "before-second-start"):
+        with sqlite3.connect(db_path) as conn:
+            conn.execute("CREATE TABLE IF NOT EXISTS items (name TEXT)")
+            conn.execute("INSERT INTO items VALUES (?)", (value,))
+        await session_module.init_db()
+
+    [backup] = list_sqlite_pre_migration_backups(db_path)
+    with sqlite3.connect(backup) as conn:
+        assert conn.execute("SELECT count(*) FROM items").fetchone() == (2,)
 
 
 @pytest.mark.asyncio

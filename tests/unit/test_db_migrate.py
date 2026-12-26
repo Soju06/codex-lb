@@ -1982,6 +1982,13 @@ def test_create_sqlite_pre_migration_backup_keeps_the_newest_of_one_second(tmp_p
         created.append(create_sqlite_pre_migration_backup(db_path, max_files=2, now=now))
         assert list_sqlite_pre_migration_backups(db_path) == created[-2:]
 
+    # Something else at the next name is skipped, not opened.
+    taken = created[-1].with_name("store.pre-migrate-20260213T120000Z-14.db")
+    taken.mkdir()
+    created.append(create_sqlite_pre_migration_backup(db_path, max_files=2, now=now))
+    assert created[-1].name.endswith("-15.db")
+    assert list_sqlite_pre_migration_backups(db_path) == created[-2:]
+
     # A clock that stepped back must not make rotation drop the new backup.
     late = create_sqlite_pre_migration_backup(db_path, max_files=1, now=now - timedelta(seconds=5))
     assert list_sqlite_pre_migration_backups(db_path) == [late]

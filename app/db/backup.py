@@ -8,12 +8,9 @@ from app.db.sqlite_utils import sqlite_connection
 
 
 def _numbered_backups(source: Path) -> list[tuple[str, int, Path]]:
-    pattern = re.compile(
-        rf"{re.escape(source.stem)}\.pre-migrate-(\d{{8}}T\d{{6}}Z)(?:-(\d+))?{re.escape(source.suffix)}"
-    )
     backups = []
-    for path in source.parent.iterdir():
-        match = pattern.fullmatch(path.name)
+    for path in source.parent.glob(f"{source.stem}.pre-migrate-*{source.suffix}"):
+        match = re.search(r"\.pre-migrate-(\d{8}T\d{6}Z)(?:-(\d+))?(?=\.|$)", path.name)
         if match and path.is_file():
             backups.append((match[1], int(match[2] or 0), path))
     # Plain name order would put "-1" before the first backup of that second.
@@ -24,8 +21,12 @@ def _next_backup_path(source: Path, timestamp: datetime) -> Path:
     stamp = timestamp.strftime("%Y%m%dT%H%M%SZ")
     # Never reuse a number that rotation freed: the new backup would sort as the oldest.
     sequence = 1 + max((number for second, number, _ in _numbered_backups(source) if second == stamp), default=-1)
-    suffix = f"-{sequence}" if sequence else ""
-    return source.with_name(f"{source.stem}.pre-migrate-{stamp}{suffix}{source.suffix}")
+    while True:
+        suffix = f"-{sequence}" if sequence else ""
+        candidate = source.with_name(f"{source.stem}.pre-migrate-{stamp}{suffix}{source.suffix}")
+        if not candidate.exists():
+            return candidate
+        sequence += 1
 
 
 def list_sqlite_pre_migration_backups(source: Path) -> list[Path]:

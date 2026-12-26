@@ -37,6 +37,13 @@ logger = logging.getLogger(__name__)
 # scheduler keeps ``interval_seconds`` as a constructor field so tests can
 # exercise the loop with a short interval.
 _REFRESH_INTERVAL_SECONDS = 300
+_CATALOG_RETAINED_STATUSES = frozenset(
+    {
+        AccountStatus.ACTIVE,
+        AccountStatus.RATE_LIMITED,
+        AccountStatus.QUOTA_EXCEEDED,
+    }
+)
 
 
 @dataclass(slots=True)
@@ -117,7 +124,15 @@ class ModelRefreshScheduler:
                 accounts = await accounts_repo.list_accounts()
                 detach_session_objects(session)
             grouped = _group_by_plan(accounts)
+            retained_account_plans = _retained_account_plans(accounts)
             if not grouped:
+                if retained_account_plans:
+                    logger.info(
+                        "Skipping model registry clear because %d account(s) are only temporarily rate/quota limited",
+                        len(retained_account_plans),
+                    )
+                    await reconcile_model_registry_from_store()
+                    return True
                 await get_model_registry().clear()
                 get_account_selection_cache().invalidate()
                 logger.info("Model registry cleared because no active accounts remain")
@@ -127,11 +142,8 @@ class ModelRefreshScheduler:
             encryptor = TokenEncryptor()
             per_plan_results: dict[str, list[UpstreamModel]] = {}
             per_account_results: dict[str, tuple[str, list[UpstreamModel]]] = {}
-            active_account_plans: dict[str, str] = {}
 
             for plan_type, candidates in grouped.items():
-                for account in candidates:
-                    active_account_plans[account.id] = plan_type
                 result = await _fetch_with_failover(
                     candidates,
                     encryptor,
@@ -145,7 +157,7 @@ class ModelRefreshScheduler:
                 await registry.update(
                     per_plan_results,
                     per_account_results=per_account_results,
-                    active_account_plans=active_account_plans,
+                    active_account_plans=retained_account_plans,
                 )
                 snapshot = registry.get_snapshot()
                 total_models = len(snapshot.models) if snapshot else 0
@@ -218,6 +230,18 @@ def _group_by_plan(accounts: list[Account]) -> dict[str, list[Account]]:
             continue
         grouped.setdefault(plan_type, []).append(account)
     return grouped
+
+
+def _retained_account_plans(accounts: list[Account]) -> dict[str, str]:
+    """Return plans for active and temporarily rate/quota-limited accounts."""
+    retained: dict[str, str] = {}
+    for account in accounts:
+        if account.status not in _CATALOG_RETAINED_STATUSES:
+            continue
+        if not account.plan_type:
+            continue
+        retained[account.id] = account.plan_type
+    return retained
 
 
 def _error_summary(exc: BaseException) -> str:

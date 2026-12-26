@@ -1170,7 +1170,10 @@ async def test_source_429_passes_through_with_its_retry_after_and_releases(async
 
 
 @pytest.mark.asyncio
-async def test_source_failure_terminal_releases_the_limited_key(async_client, source_upstream) -> None:
+@pytest.mark.parametrize("leading_failure", [False, True])
+async def test_source_failure_terminal_releases_the_limited_key(
+    async_client, source_upstream, leading_failure: bool
+) -> None:
     """A source that answers ``response.failed`` without usage produced no answer: release, never estimate."""
 
     await _enable_api_key_auth(async_client)
@@ -1187,7 +1190,8 @@ async def test_source_failure_terminal_releases_the_limited_key(async_client, so
             },
         }
     )
-    base_url = await source_upstream(_sse_handler(state, before_hold=[_created("resp_dispatch_failed"), failed]))
+    frames = [failed] if leading_failure else [_created("resp_dispatch_failed"), failed]
+    base_url = await source_upstream(_sse_handler(state, before_hold=frames))
     model = "dispatch-failure-terminal"
     source_id = await _create_model_source(
         async_client, name=model, model=model, base_url=base_url, supports_responses=True
@@ -1200,6 +1204,12 @@ async def test_source_failure_terminal_releases_the_limited_key(async_client, so
         assert response.status_code == 200
         text = "".join([chunk async for chunk in response.aiter_text()])
 
+    events = [json.loads(line[6:]) for line in text.splitlines() if line.startswith("data: {")]
+    terminal = next(event for event in events if event.get("type") == "response.failed")
+    assert terminal["response"]["model"] == model
+    if leading_failure:
+        created = next(event for event in events if event.get("type") == "response.created")
+        assert created["response"]["model"] == model
     assert "response.failed" in text
     reservations = await _reservations(key_id)
     assert [reservation.status for reservation in reservations] == ["released"]
@@ -1286,16 +1296,34 @@ async def test_native_client_tearing_down_on_a_typeless_error_record_is_an_error
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("leading_in_progress", [False, True])
 async def test_clean_eof_without_a_terminal_is_recorded_as_truncated_and_released(
-    async_client, source_upstream
+    async_client, source_upstream, leading_in_progress: bool
 ) -> None:
     """The source closes the body cleanly after content but before any terminal: the SDK client receives the
     synthesized ``response.failed upstream_stream_truncated``, so the row is an error and nothing is charged."""
 
     await _enable_api_key_auth(async_client)
     state = _StubState()
-    base_url = await source_upstream(_sse_handler(state, before_hold=[_created(), _ITEM_ADDED, _DELTA]))
     model = "dispatch-clean-eof"
+    started = (
+        _sse(
+            {
+                "type": "response.in_progress",
+                "sequence_number": 0,
+                "response": {
+                    "id": "resp_dispatch_1",
+                    "object": "response",
+                    "status": "in_progress",
+                    "model": "upstream-model",
+                    "output": [],
+                },
+            }
+        )
+        if leading_in_progress
+        else _created()
+    )
+    base_url = await source_upstream(_sse_handler(state, before_hold=[started, _ITEM_ADDED, _DELTA]))
     source_id = await _create_model_source(
         async_client, name=model, model=model, base_url=base_url, supports_responses=True
     )
@@ -1310,6 +1338,12 @@ async def test_clean_eof_without_a_terminal_is_recorded_as_truncated_and_release
     assert "response.output_text.delta" in text
     assert "response.failed" in text and "upstream_stream_truncated" in text
     assert "response.completed" not in text
+    events = [json.loads(line[6:]) for line in text.splitlines() if line.startswith("data: {")]
+    failed = next(event for event in events if event.get("type") == "response.failed")
+    assert failed["response"]["model"] == ("upstream-model" if leading_in_progress else model)
+    if leading_in_progress:
+        created = next(event for event in events if event.get("type") == "response.created")
+        assert created["response"]["model"] == "upstream-model"
     reservations = await _reservations(key_id)
     assert [reservation.status for reservation in reservations] == ["released"]
     rows = await _source_rows(source_id)

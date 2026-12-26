@@ -781,6 +781,7 @@ async def test_normalize_public_responses_stream_masks_nested_stale_error_but_ke
                 "response": {
                     "id": raw_response_id,
                     "status": "failed",
+                    "model": "gpt-5.2",
                     "error": {
                         "type": "invalid_request_error",
                         "code": "previous_response_not_found",
@@ -793,13 +794,22 @@ async def test_normalize_public_responses_stream_masks_nested_stale_error_but_ke
         + "\n\n"
     )
 
-    blocks = [block async for block in proxy_api_module._normalize_public_responses_stream(_iter_blocks(source))]
+    blocks = [
+        block
+        async for block in proxy_api_module._normalize_public_responses_stream(
+            _iter_blocks(source), request_model="gpt-5.1"
+        )
+    ]
 
     payloads = [proxy_api_module._parse_sse_payload(block) for block in blocks]
     payloads = [payload for payload in payloads if payload is not None]
     response = payloads[-1]["response"]
     assert isinstance(response, dict)
     assert response["id"] == raw_response_id
+    assert response["model"] == "gpt-5.2"
+    created = payloads[0]["response"]
+    assert isinstance(created, dict)
+    assert created["model"] == "gpt-5.2"
     error = response["error"]
     assert isinstance(error, dict)
     assert error == {
@@ -1385,6 +1395,115 @@ async def test_normalize_public_responses_stream_synthesizes_response_created_on
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("reported_model", [None, "gpt-5.2"])
+async def test_public_leading_failure_preserves_available_model(reported_model: str | None) -> None:
+    response = {
+        "id": "resp_fixture",
+        "object": "response",
+        "status": "failed",
+        "error": {"code": "upstream_error", "message": "stream failed"},
+    }
+    if reported_model is not None:
+        response["model"] = reported_model
+    failed = format_sse_event({"type": "response.failed", "sequence_number": 1, "response": response})
+    blocks = [
+        block
+        async for block in proxy_api_module._normalize_public_responses_stream(
+            _iter_blocks(failed), request_model="gpt-5.1"
+        )
+    ]
+    events = [proxy_api_module._parse_sse_payload(block) for block in blocks]
+    created, terminal = [event for event in events if event is not None]
+    assert created["type"] == "response.created"
+    assert terminal["type"] == "response.failed"
+    created_sequence, terminal_sequence = created["sequence_number"], terminal["sequence_number"]
+    assert isinstance(created_sequence, int)
+    assert isinstance(terminal_sequence, int)
+    assert created_sequence < terminal_sequence
+    created_response, terminal_response = created["response"], terminal["response"]
+    assert isinstance(created_response, dict)
+    assert isinstance(terminal_response, dict)
+    assert created_response["model"] == terminal_response["model"] == (reported_model or "gpt-5.1")
+    assert terminal_response["error"] == response["error"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("raw", [(), ("data: {not-json}\n\n",)])
+async def test_public_synthetic_failure_has_request_model(raw: tuple[str, ...]) -> None:
+    blocks = [
+        block
+        async for block in proxy_api_module._normalize_public_responses_stream(
+            _iter_blocks(*raw), request_model="gpt-5.1"
+        )
+    ]
+    created, failed = [event for block in blocks if (event := proxy_api_module._parse_sse_payload(block))]
+    assert created["type"] == "response.created"
+    assert failed["type"] == "response.failed"
+    created_response, failed_response = created["response"], failed["response"]
+    assert isinstance(created_response, dict)
+    assert isinstance(failed_response, dict)
+    assert created_response["model"] == failed_response["model"] == "gpt-5.1"
+    error = failed_response["error"]
+    assert isinstance(error, dict)
+    assert error["code"] == ("invalid_json" if raw else "upstream_stream_truncated")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event_type", ["response.created", "response.in_progress"])
+async def test_public_truncation_preserves_observed_response_model(event_type: str) -> None:
+    created = format_sse_event(
+        {
+            "type": event_type,
+            "sequence_number": 0,
+            "response": {"id": "resp_fixture", "object": "response", "status": "in_progress", "model": "gpt-5.2"},
+        }
+    )
+    blocks = [
+        block
+        async for block in proxy_api_module._normalize_public_responses_stream(
+            _iter_blocks(created), request_model="gpt-5.1"
+        )
+    ]
+    events = [event for block in blocks if (event := proxy_api_module._parse_sse_payload(block))]
+    started, failed = events[0], events[-1]
+    assert started["type"] == "response.created"
+    assert failed["type"] == "response.failed"
+    started_response, failed_response = started["response"], failed["response"]
+    assert isinstance(started_response, dict)
+    assert isinstance(failed_response, dict)
+    assert started_response["model"] == failed_response["model"] == "gpt-5.2"
+    error = failed_response["error"]
+    assert isinstance(error, dict)
+    assert error["code"] == "upstream_stream_truncated"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("block", [": keepalive\n\n", "retry: 100\n\n", "data: {not-json}\n\n"])
+async def test_source_passthrough_only_unparseable_data_suppresses_failure(block: str) -> None:
+    blocks = [
+        emitted
+        async for emitted in proxy_api_module._normalize_public_responses_stream(
+            _iter_blocks(block), request_model="gpt-5.1", forward_unparseable_data=True
+        )
+    ]
+    assert blocks[0] == block
+    if block.startswith("data:"):
+        assert blocks == [block]
+        return
+
+    created, failed = [event for raw in blocks[1:] if (event := proxy_api_module._parse_sse_payload(raw))]
+    assert created["type"] == "response.created"
+    assert failed["type"] == "response.failed"
+    created_response, failed_response = created["response"], failed["response"]
+    assert isinstance(created_response, dict)
+    assert isinstance(failed_response, dict)
+    assert created_response["model"] == failed_response["model"] == "gpt-5.1"
+    error = failed_response["error"]
+    assert isinstance(error, dict)
+    assert error["code"] == "upstream_stream_truncated"
+
+
+@pytest.mark.asyncio
 async def test_normalize_public_responses_stream_sequences_created_before_unsequenced_leading_failure() -> None:
     blocks = [
         block
@@ -1781,6 +1900,7 @@ async def test_normalize_public_responses_stream_codex_route_truncated_stream_do
         block
         async for block in proxy_api_module._normalize_public_responses_stream(
             _iter_blocks('data: {"type":"response.output_text.delta","delta":"hello"}\n\n'),
+            request_model="gpt-5.1",
             enforce_openai_sdk_contract=False,
         )
     ]
@@ -1788,6 +1908,10 @@ async def test_normalize_public_responses_stream_codex_route_truncated_stream_do
     payloads = [proxy_api_module._parse_sse_payload(b) for b in blocks]
     event_types = [p["type"] for p in payloads if p is not None]
     assert event_types == ["response.output_text.delta", "response.failed"]
+    failed = next(p for p in payloads if p and p.get("type") == "response.failed")
+    failed_response = failed["response"]
+    assert isinstance(failed_response, dict)
+    assert "model" not in failed_response
 
 
 @pytest.mark.asyncio

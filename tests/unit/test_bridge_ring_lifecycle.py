@@ -2169,6 +2169,471 @@ async def test_chunk_spool_blocks_rollback_and_is_cleared_by_reset(
 
 
 @pytest.mark.asyncio
+async def test_complete_transcript_rebind_clears_chunk_spool_and_resets_format(
+    async_session_factory: Callable[[], AsyncSession],
+) -> None:
+    """A transcript-recovery rebind clears stale chunk spool material.
+
+    The recovery replay replaces the old-anchor operation body in one
+    write.  If the old operation had reached the chunked spool format, a
+    rebind that left chunks behind would mix the stale events into the new
+    transcript and block the undispatched-rollback detection.  Rebind must
+    therefore reset both spool backends and the row format.
+    """
+    session = async_session_factory()
+    try:
+        repository = DurableBridgeRepository(session)
+        claim = await _claim(repository, instance_id="inst-rebind-spool", session_key_value="sid-rebind-spool")
+        fingerprint = durable_bridge_hash("rebind-spool")
+        operation_id = durable_bridge_operation_id(claim.id, fingerprint)
+        assert await repository.record_operation(
+            operation_id=operation_id,
+            session_id=claim.id,
+            instance_id="inst-rebind-spool",
+            owner_epoch=claim.owner_epoch,
+            request_fingerprint=fingerprint,
+            account_id="account-rebind-spool",
+            model="gpt-5.6",
+            parent_response_id="resp-parent",
+            request_text='{"type":"response.create","input":[]}',
+        )
+        encoded = encode_durable_bridge_transcript_chunk(("stale-event",))
+        await session.execute(
+            update(HttpBridgeOperationRecord)
+            .where(HttpBridgeOperationRecord.operation_id == operation_id)
+            .values(
+                spool_format=HTTP_BRIDGE_SPOOL_FORMAT_CHUNKS_V2,
+                event_bytes=encoded.uncompressed_bytes,
+            )
+        )
+        session.add(
+            HttpBridgeOperationEventChunk(
+                operation_id=operation_id,
+                first_sequence_number=1,
+                event_count=encoded.event_count,
+                codec=encoded.codec,
+                uncompressed_bytes=encoded.uncompressed_bytes,
+                payload=encoded.payload,
+                payload_sha256=encoded.payload_sha256,
+            )
+        )
+        await session.commit()
+
+        rebound = await repository.rebind_operation_for_complete_transcript(
+            operation_id=operation_id,
+            session_id=claim.id,
+            instance_id="inst-rebind-spool",
+            owner_epoch=claim.owner_epoch,
+            account_id="account-rebind-spool",
+            model="gpt-5.6",
+            request_text='{"type":"response.create","input":[{"type":"message"}]}',
+            expected_recovery_dispatch_count=0,
+        )
+
+        assert rebound is not None
+        assert rebound.rebound is True
+        assert rebound.state == "submitted"
+        assert rebound.recovery_dispatch_count == 1
+        assert (
+            await session.scalar(
+                select(HttpBridgeOperationEventChunk).where(HttpBridgeOperationEventChunk.operation_id == operation_id)
+            )
+            is None
+        )
+        rebound_row = await session.get(HttpBridgeOperationRecord, operation_id)
+        assert rebound_row is not None
+        assert rebound_row.spool_format == HTTP_BRIDGE_SPOOL_FORMAT_ROWS_V1
+        assert rebound_row.event_bytes == 0
+        assert rebound_row.event_spool_complete is False
+    finally:
+        await session.close()
+
+
+@pytest.mark.asyncio
+async def test_complete_transcript_rebind_rollback_generation_cas(
+    async_session_factory: Callable[[], AsyncSession],
+) -> None:
+    """The rebind/rollback pair is fenced by the recovery generation count.
+
+    ``rebind_operation_for_complete_transcript`` claims ``expected`` and
+    advances the row's ``recovery_dispatch_count``.  A pre-dispatch rollback
+    must then claim ``expected + 1`` to refund that exact generation, so a
+    second concurrent recovery winner is never undone and a stale cleanup
+    cannot roll back a newer dispatch.  A retried failed row can advance the
+    generation again after a refund.
+    """
+    session = async_session_factory()
+    try:
+        repository = DurableBridgeRepository(session)
+        claim = await _claim(repository, instance_id="inst-rebind-cas", session_key_value="sid-rebind-cas")
+        fingerprint = durable_bridge_hash("rebind-cas")
+        operation_id = durable_bridge_operation_id(claim.id, fingerprint)
+        operation = await repository.record_operation(
+            operation_id=operation_id,
+            session_id=claim.id,
+            instance_id="inst-rebind-cas",
+            owner_epoch=claim.owner_epoch,
+            request_fingerprint=fingerprint,
+            account_id="account-rebind-cas",
+            model="gpt-5.6",
+            parent_response_id="resp-parent",
+        )
+        assert operation is not None and operation.recovery_dispatch_count == 0
+
+        first_rebind = await repository.rebind_operation_for_complete_transcript(
+            operation_id=operation_id,
+            session_id=claim.id,
+            instance_id="inst-rebind-cas",
+            owner_epoch=claim.owner_epoch,
+            account_id="account-rebind-cas",
+            model="gpt-5.6",
+            request_text='{"type":"response.create","input":[]}',
+            expected_recovery_dispatch_count=0,
+        )
+        assert first_rebind is not None and first_rebind.rebound is True
+        assert first_rebind.recovery_dispatch_count == 1
+
+        # A rollback claiming a generation this row never advanced (expected
+        # 1 against count 1; the fence demands count == expected + 1 == 2)
+        # must fail.
+        assert not await repository.rollback_operation_before_dispatch(
+            operation_id=operation_id,
+            session_id=claim.id,
+            instance_id="inst-rebind-cas",
+            owner_epoch=claim.owner_epoch,
+            restore_rebound=True,
+            expected_recovery_dispatch_count=1,
+        )
+        winner = await repository.get_operation(operation_id=operation_id)
+        assert winner is not None
+        assert winner.state == "submitted"
+        assert winner.recovery_dispatch_count == 1
+
+        # The exact-generation winner can refund its claim.
+        assert await repository.rollback_operation_before_dispatch(
+            operation_id=operation_id,
+            session_id=claim.id,
+            instance_id="inst-rebind-cas",
+            owner_epoch=claim.owner_epoch,
+            restore_rebound=True,
+            expected_recovery_dispatch_count=0,
+        )
+        refunded = await repository.get_operation(operation_id=operation_id)
+        assert refunded is not None
+        assert refunded.state == "failed"
+        assert refunded.recovery_dispatch_count == 0
+        assert refunded.event_spool_complete is False
+
+        # A later retry can re-submit the refunded failed row and advance the
+        # generation again, representing a newer concurrent winner.
+        retried = await repository.record_operation(
+            operation_id=operation_id,
+            session_id=claim.id,
+            instance_id="inst-rebind-cas",
+            owner_epoch=claim.owner_epoch,
+            request_fingerprint=fingerprint,
+            account_id="account-rebind-cas",
+            model="gpt-5.6",
+            parent_response_id="resp-parent",
+        )
+        assert retried is not None and retried.state == "submitted"
+
+        newer_rebind = await repository.rebind_operation_for_complete_transcript(
+            operation_id=operation_id,
+            session_id=claim.id,
+            instance_id="inst-rebind-cas",
+            owner_epoch=claim.owner_epoch,
+            account_id="account-rebind-cas",
+            model="gpt-5.6",
+            request_text='{"type":"response.create","input":[]}',
+            expected_recovery_dispatch_count=0,
+        )
+        assert newer_rebind is not None and newer_rebind.recovery_dispatch_count == 1
+
+        second_rebind = await repository.rebind_operation_for_complete_transcript(
+            operation_id=operation_id,
+            session_id=claim.id,
+            instance_id="inst-rebind-cas",
+            owner_epoch=claim.owner_epoch,
+            account_id="account-rebind-cas",
+            model="gpt-5.6",
+            request_text='{"type":"response.create","input":[]}',
+            expected_recovery_dispatch_count=1,
+        )
+        assert second_rebind is not None and second_rebind.recovery_dispatch_count == 2
+
+        # The first recovery's stale cleanup (expected 0 against a row at
+        # count 2) must not roll back the second winner.
+        assert not await repository.rollback_operation_before_dispatch(
+            operation_id=operation_id,
+            session_id=claim.id,
+            instance_id="inst-rebind-cas",
+            owner_epoch=claim.owner_epoch,
+            restore_rebound=True,
+            expected_recovery_dispatch_count=0,
+        )
+        # A cleanup claiming the second winner's generation (fence demands
+        # count == expected + 1 == 3) also fails the CAS fence.
+        assert not await repository.rollback_operation_before_dispatch(
+            operation_id=operation_id,
+            session_id=claim.id,
+            instance_id="inst-rebind-cas",
+            owner_epoch=claim.owner_epoch,
+            restore_rebound=True,
+            expected_recovery_dispatch_count=2,
+        )
+        current = await repository.get_operation(operation_id=operation_id)
+        assert current is not None
+        assert current.state == "submitted"
+        assert current.recovery_dispatch_count == 2
+    finally:
+        await session.close()
+
+
+@pytest.mark.asyncio
+async def test_complete_transcript_rollback_restores_original_request_body(
+    async_session_factory: Callable[[], AsyncSession],
+) -> None:
+    """A pre-dispatch rollback restores the pre-rebind request body.
+
+    ``rebind_operation_for_complete_transcript`` replaces the operation's
+    ``request_text`` with the recovery replay body.  If dispatch never
+    starts, the refund must restore the *original* body alongside the
+    rebound session/account/model/parent identities; otherwise a later
+    retry would re-dispatch the recovery replay text against a refunded
+    generation instead of the original request.
+    """
+    session = async_session_factory()
+    try:
+        repository = DurableBridgeRepository(session)
+        claim = await _claim(repository, instance_id="inst-rebind-body", session_key_value="sid-rebind-body")
+        fingerprint = durable_bridge_hash("rebind-body")
+        operation_id = durable_bridge_operation_id(claim.id, fingerprint)
+        original_body = '{"type":"response.create","input":"original"}'
+        replay_body = '{"type":"response.create","input":"recovery replay"}'
+        operation = await repository.record_operation(
+            operation_id=operation_id,
+            session_id=claim.id,
+            instance_id="inst-rebind-body",
+            owner_epoch=claim.owner_epoch,
+            request_fingerprint=fingerprint,
+            account_id="account-rebind-body",
+            model="gpt-5.6",
+            parent_response_id="resp-parent",
+            request_text=original_body,
+        )
+        assert operation is not None and operation.created is True
+
+        rebound = await repository.rebind_operation_for_complete_transcript(
+            operation_id=operation_id,
+            session_id=claim.id,
+            instance_id="inst-rebind-body",
+            owner_epoch=claim.owner_epoch,
+            account_id="account-recovery",
+            model="gpt-5.7",
+            request_text=replay_body,
+            expected_recovery_dispatch_count=0,
+        )
+        assert rebound is not None and rebound.rebound is True
+        assert rebound.request_text == replay_body
+        assert rebound.rebound_from_request_text == original_body
+
+        # The pre-dispatch rollback refunds the generation and restores the
+        # original body captured in the rebind snapshot.
+        assert await repository.rollback_operation_before_dispatch(
+            operation_id=operation_id,
+            session_id=claim.id,
+            instance_id="inst-rebind-body",
+            owner_epoch=claim.owner_epoch,
+            restore_rebound=True,
+            rebound_from_session_id=rebound.rebound_from_session_id,
+            rebound_from_account_id=rebound.rebound_from_account_id,
+            rebound_from_model=rebound.rebound_from_model,
+            rebound_from_parent_response_id=rebound.rebound_from_parent_response_id,
+            rebound_from_request_text=rebound.rebound_from_request_text,
+            expected_recovery_dispatch_count=0,
+        )
+        restored = await repository.get_operation(operation_id=operation_id)
+        assert restored is not None
+        assert restored.state == "failed"
+        assert restored.recovery_dispatch_count == 0
+        assert restored.request_text == original_body
+        assert restored.account_id == "account-rebind-body"
+        assert restored.model == "gpt-5.6"
+        assert restored.parent_response_id == "resp-parent"
+    finally:
+        await session.close()
+
+
+@pytest.mark.asyncio
+async def test_coordinator_rollback_forwards_rebound_request_body(
+    async_session_factory: Callable[[], AsyncSession],
+) -> None:
+    """The coordinator wrapper forwards ``rebound_from_request_text``.
+
+    The recovery reader calls ``rollback_operation_before_dispatch`` through
+    the coordinator (not the repository), so the wrapper must accept the
+    pre-rebound body and pass it to the repository; otherwise the durable
+    rollback restores identities without the original body.
+    """
+    session = async_session_factory()
+    try:
+        repository = DurableBridgeRepository(session)
+        claim = await _claim(repository, instance_id="inst-coordinator-body", session_key_value="sid-coordinator-body")
+        fingerprint = durable_bridge_hash("coordinator-body")
+        operation_id = durable_bridge_operation_id(claim.id, fingerprint)
+        original_body = '{"type":"response.create","input":"original"}'
+        replay_body = '{"type":"response.create","input":"recovery replay"}'
+        operation = await repository.record_operation(
+            operation_id=operation_id,
+            session_id=claim.id,
+            instance_id="inst-coordinator-body",
+            owner_epoch=claim.owner_epoch,
+            request_fingerprint=fingerprint,
+            account_id="account-coordinator-body",
+            model="gpt-5.6",
+            parent_response_id="resp-parent",
+            request_text=original_body,
+        )
+        assert operation is not None and operation.created is True
+
+        rebound = await repository.rebind_operation_for_complete_transcript(
+            operation_id=operation_id,
+            session_id=claim.id,
+            instance_id="inst-coordinator-body",
+            owner_epoch=claim.owner_epoch,
+            account_id="account-recovery",
+            model="gpt-5.7",
+            request_text=replay_body,
+            expected_recovery_dispatch_count=0,
+        )
+        assert rebound is not None and rebound.rebound is True
+
+        coordinator = DurableBridgeSessionCoordinator(async_session_factory)
+        assert await coordinator.rollback_operation_before_dispatch(
+            operation_id=operation_id,
+            session_id=claim.id,
+            instance_id="inst-coordinator-body",
+            owner_epoch=claim.owner_epoch,
+            restore_rebound=True,
+            rebound_from_session_id=rebound.rebound_from_session_id,
+            rebound_from_account_id=rebound.rebound_from_account_id,
+            rebound_from_model=rebound.rebound_from_model,
+            rebound_from_parent_response_id=rebound.rebound_from_parent_response_id,
+            rebound_from_request_text=rebound.rebound_from_request_text,
+            expected_recovery_dispatch_count=0,
+        )
+        restored = await repository.get_operation(operation_id=operation_id)
+        assert restored is not None
+        assert restored.state == "failed"
+        assert restored.recovery_dispatch_count == 0
+        assert restored.request_text == original_body
+        assert restored.account_id == "account-coordinator-body"
+        assert restored.model == "gpt-5.6"
+    finally:
+        await session.close()
+
+
+@pytest.mark.asyncio
+async def test_complete_transcript_claim_token_fences_compensation(
+    async_session_factory: Callable[[], AsyncSession],
+) -> None:
+    """The claim token fences compensation to the attempt that committed.
+
+    ``rebind_operation_for_complete_transcript`` writes a durable
+    ``rebind_claim_id`` token unique to the recovery attempt.  A pre-dispatch
+    rollback presenting that token refunds the generation and restores the
+    pre-rebound state; a rollback presenting a *different* attempt's token
+    must fail closed even when the generation count matches, so a losing
+    caller whose rebind raised before reading the row can never refund a
+    concurrent winner's committed generation.
+    """
+    session = async_session_factory()
+    try:
+        repository = DurableBridgeRepository(session)
+        claim = await _claim(repository, instance_id="inst-claim-token", session_key_value="sid-claim-token")
+        fingerprint = durable_bridge_hash("claim-token")
+        operation_id = durable_bridge_operation_id(claim.id, fingerprint)
+        original_body = '{"type":"response.create","input":"original"}'
+        replay_body = '{"type":"response.create","input":"recovery replay"}'
+        assert await repository.record_operation(
+            operation_id=operation_id,
+            session_id=claim.id,
+            instance_id="inst-claim-token",
+            owner_epoch=claim.owner_epoch,
+            request_fingerprint=fingerprint,
+            account_id="account-claim-token",
+            model="gpt-5.6",
+            parent_response_id="resp-parent",
+            request_text=original_body,
+        )
+
+        # The winner's rebind commits generation 1 under its own claim token.
+        winner_claim_id = "claim-winner-attempt"
+        rebound = await repository.rebind_operation_for_complete_transcript(
+            operation_id=operation_id,
+            session_id=claim.id,
+            instance_id="inst-claim-token",
+            owner_epoch=claim.owner_epoch,
+            account_id="account-recovery",
+            model="gpt-5.7",
+            request_text=replay_body,
+            expected_recovery_dispatch_count=0,
+            rebind_claim_id=winner_claim_id,
+        )
+        assert rebound is not None and rebound.rebound is True
+        assert rebound.rebind_claim_id == winner_claim_id
+
+        # A losing caller presenting its own token must fail closed: the
+        # generation count matches (the winner advanced to 1) but the row
+        # carries the winner's token, not the loser's.
+        loser_claim_id = "claim-loser-attempt"
+        assert not await repository.rollback_operation_before_dispatch(
+            operation_id=operation_id,
+            session_id=claim.id,
+            instance_id="inst-claim-token",
+            owner_epoch=claim.owner_epoch,
+            restore_rebound=True,
+            rebound_from_session_id=rebound.rebound_from_session_id,
+            rebound_from_account_id=rebound.rebound_from_account_id,
+            rebound_from_model=rebound.rebound_from_model,
+            rebound_from_parent_response_id=rebound.rebound_from_parent_response_id,
+            rebound_from_request_text=rebound.rebound_from_request_text,
+            expected_recovery_dispatch_count=0,
+            rebind_claim_id=loser_claim_id,
+        )
+        winner_row = await repository.get_operation(operation_id=operation_id)
+        assert winner_row is not None
+        assert winner_row.state == "submitted"
+        assert winner_row.recovery_dispatch_count == 1
+        assert winner_row.request_text == replay_body
+
+        # The winner's own compensation presents the committed token and
+        # refunds the generation, restoring the pre-rebound body.
+        assert await repository.rollback_operation_before_dispatch(
+            operation_id=operation_id,
+            session_id=claim.id,
+            instance_id="inst-claim-token",
+            owner_epoch=claim.owner_epoch,
+            restore_rebound=True,
+            rebound_from_session_id=rebound.rebound_from_session_id,
+            rebound_from_account_id=rebound.rebound_from_account_id,
+            rebound_from_model=rebound.rebound_from_model,
+            rebound_from_parent_response_id=rebound.rebound_from_parent_response_id,
+            rebound_from_request_text=rebound.rebound_from_request_text,
+            expected_recovery_dispatch_count=0,
+            rebind_claim_id=winner_claim_id,
+        )
+        refunded = await repository.get_operation(operation_id=operation_id)
+        assert refunded is not None
+        assert refunded.state == "failed"
+        assert refunded.recovery_dispatch_count == 0
+        assert refunded.request_text == original_body
+    finally:
+        await session.close()
+
+
+@pytest.mark.asyncio
 async def test_durable_bridge_presence_query_includes_chunk_table(
     async_session_factory: Callable[[], AsyncSession],
 ) -> None:

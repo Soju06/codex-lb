@@ -28,6 +28,7 @@ from app.modules.proxy.durable_bridge_repository import (
     DurableBridgeRepository,
     DurableBridgeRetryCircuitSnapshot,
     DurableBridgeSessionSnapshot,
+    DurableBridgeTranscriptRejected,
     DurableBridgeTranscriptTurn,
     durable_bridge_api_key_scope,
 )
@@ -924,9 +925,13 @@ class DurableBridgeSessionCoordinator:
         instance_id: str,
         owner_epoch: int,
         state: str,
+        expected_recovery_dispatch_count: int | None = None,
         response_id: str | None = None,
         response_output_items_json: str | None = None,
         response_output_items_complete: bool = False,
+        response_replay_input_json: str | None = None,
+        response_replay_input_complete: bool = False,
+        response_replay_input_turn_count: int = 0,
     ) -> bool:
         async with self._session() as session:
             return await DurableBridgeRepository(session).update_operation(
@@ -935,9 +940,13 @@ class DurableBridgeSessionCoordinator:
                 instance_id=instance_id,
                 owner_epoch=owner_epoch,
                 state=state,
+                expected_recovery_dispatch_count=expected_recovery_dispatch_count,
                 response_id=response_id,
                 response_output_items_json=response_output_items_json,
                 response_output_items_complete=response_output_items_complete,
+                response_replay_input_json=response_replay_input_json,
+                response_replay_input_complete=response_replay_input_complete,
+                response_replay_input_turn_count=response_replay_input_turn_count,
             )
 
     async def get_operation(self, *, operation_id: str) -> DurableBridgeOperationSnapshot | None:
@@ -1032,6 +1041,9 @@ class DurableBridgeSessionCoordinator:
         rebound_from_account_id: str | None = None,
         rebound_from_model: str | None = None,
         rebound_from_parent_response_id: str | None = None,
+        rebound_from_request_text: str | None = None,
+        expected_recovery_dispatch_count: int | None = None,
+        rebind_claim_id: str | None = None,
     ) -> bool:
         async with self._session() as session:
             return await DurableBridgeRepository(session).rollback_operation_before_dispatch(
@@ -1044,6 +1056,51 @@ class DurableBridgeSessionCoordinator:
                 rebound_from_account_id=rebound_from_account_id,
                 rebound_from_model=rebound_from_model,
                 rebound_from_parent_response_id=rebound_from_parent_response_id,
+                rebound_from_request_text=rebound_from_request_text,
+                expected_recovery_dispatch_count=expected_recovery_dispatch_count,
+                rebind_claim_id=rebind_claim_id,
+            )
+
+    async def rebind_operation_for_complete_transcript(
+        self,
+        *,
+        operation_id: str,
+        session_id: str,
+        instance_id: str,
+        owner_epoch: int,
+        account_id: str | None,
+        model: str | None,
+        request_text: str,
+        expected_recovery_dispatch_count: int | None = None,
+        rebind_claim_id: str | None = None,
+    ) -> DurableBridgeOperationSnapshot | None:
+        async with self._session() as session:
+            return await DurableBridgeRepository(session).rebind_operation_for_complete_transcript(
+                operation_id=operation_id,
+                session_id=session_id,
+                instance_id=instance_id,
+                owner_epoch=owner_epoch,
+                account_id=account_id,
+                model=model,
+                request_text=request_text,
+                expected_recovery_dispatch_count=expected_recovery_dispatch_count,
+                rebind_claim_id=rebind_claim_id,
+            )
+
+    async def get_complete_transcript(
+        self,
+        *,
+        response_id: str,
+        max_turns: int = 256,
+        max_bytes: int = 8 * 1024 * 1024,
+        api_key_scope: str | None = None,
+    ) -> list[DurableBridgeTranscriptTurn] | DurableBridgeTranscriptRejected | None:
+        async with self._session() as session:
+            return await DurableBridgeRepository(session).get_complete_transcript(
+                response_id=response_id,
+                max_turns=max_turns,
+                max_bytes=max_bytes,
+                api_key_scope=api_key_scope,
             )
 
     async def get_operation_by_fingerprint(

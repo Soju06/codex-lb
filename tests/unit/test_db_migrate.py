@@ -1969,6 +1969,24 @@ def test_create_sqlite_pre_migration_backup_rotates_old_files(tmp_path: Path) ->
         assert not Path(f"{backup}-wal").exists()
 
 
+def test_create_sqlite_pre_migration_backup_keeps_the_newest_of_one_second(tmp_path: Path) -> None:
+    db_path = tmp_path / "store.db"
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)")
+    now = datetime(2026, 2, 13, 12, 0, 0, tzinfo=timezone.utc)
+
+    created = [create_sqlite_pre_migration_backup(db_path, max_files=20, now=now) for _ in range(12)]
+    assert list_sqlite_pre_migration_backups(db_path) == created
+
+    for _ in range(2):
+        created.append(create_sqlite_pre_migration_backup(db_path, max_files=2, now=now))
+        assert list_sqlite_pre_migration_backups(db_path) == created[-2:]
+
+    # A clock that stepped back must not make rotation drop the new backup.
+    late = create_sqlite_pre_migration_backup(db_path, max_files=1, now=now - timedelta(seconds=5))
+    assert list_sqlite_pre_migration_backups(db_path) == [late]
+
+
 def test_create_sqlite_pre_migration_backup_consolidates_wal_rows(tmp_path: Path) -> None:
     db_path = tmp_path / "store.db"
     with sqlite3.connect(db_path) as conn:

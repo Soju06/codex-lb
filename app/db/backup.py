@@ -1,33 +1,35 @@
 from __future__ import annotations
 
+import re
 from datetime import datetime, timezone
 from pathlib import Path
 
 from app.db.sqlite_utils import sqlite_connection
 
 
-def _backup_name(source: Path, timestamp: datetime) -> str:
-    return f"{source.stem}.pre-migrate-{timestamp.strftime('%Y%m%dT%H%M%SZ')}{source.suffix}"
+def _numbered_backups(source: Path) -> list[tuple[str, int, Path]]:
+    pattern = re.compile(
+        rf"{re.escape(source.stem)}\.pre-migrate-(\d{{8}}T\d{{6}}Z)(?:-(\d+))?{re.escape(source.suffix)}"
+    )
+    backups = []
+    for path in source.parent.iterdir():
+        match = pattern.fullmatch(path.name)
+        if match and path.is_file():
+            backups.append((match[1], int(match[2] or 0), path))
+    # Plain name order would put "-1" before the first backup of that second.
+    return sorted(backups)
 
 
 def _next_backup_path(source: Path, timestamp: datetime) -> Path:
-    base_name = _backup_name(source, timestamp)
-    candidate = source.parent / base_name
-    if not candidate.exists():
-        return candidate
-
-    sequence = 1
-    while True:
-        name = f"{source.stem}.pre-migrate-{timestamp.strftime('%Y%m%dT%H%M%SZ')}-{sequence}{source.suffix}"
-        candidate = source.parent / name
-        if not candidate.exists():
-            return candidate
-        sequence += 1
+    stamp = timestamp.strftime("%Y%m%dT%H%M%SZ")
+    # Never reuse a number that rotation freed: the new backup would sort as the oldest.
+    sequence = 1 + max((number for second, number, _ in _numbered_backups(source) if second == stamp), default=-1)
+    suffix = f"-{sequence}" if sequence else ""
+    return source.with_name(f"{source.stem}.pre-migrate-{stamp}{suffix}{source.suffix}")
 
 
 def list_sqlite_pre_migration_backups(source: Path) -> list[Path]:
-    pattern = f"{source.stem}.pre-migrate-*{source.suffix}"
-    return sorted((path for path in source.parent.glob(pattern) if path.is_file()))
+    return [path for _, _, path in _numbered_backups(source)]
 
 
 def _sqlite_backup(source: Path, backup_path: Path) -> None:
@@ -55,10 +57,9 @@ def create_sqlite_pre_migration_backup(
 
     _sqlite_backup(source, backup_path)
 
-    backups = list_sqlite_pre_migration_backups(source)
-    excess = len(backups) - max_files
-    if excess > 0:
-        for old_backup in backups[:excess]:
-            old_backup.unlink()
+    # Spare the new backup even if the clock stepped back and older ones carry later stamps.
+    others = [path for path in list_sqlite_pre_migration_backups(source) if path != backup_path]
+    for old_backup in others[: max(0, len(others) + 1 - max_files)]:
+        old_backup.unlink()
 
     return backup_path

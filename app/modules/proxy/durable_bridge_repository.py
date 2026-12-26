@@ -238,6 +238,10 @@ class DurableBridgeOperationSnapshot:
     state: str
     response_id: str | None
     recovery_dispatch_count: int = 0
+    # Durable claim token written by the complete-transcript recovery rebind.
+    # ``rollback_operation_before_dispatch`` requires it when supplied so
+    # compensation is fenced to the recovery attempt that actually committed.
+    rebind_claim_id: str | None = None
     request_text: str | None = None
     event_spool_complete: bool = True
     transcript_version: int = 0
@@ -2077,6 +2081,7 @@ class DurableBridgeRepository:
         model: str | None,
         request_text: str,
         expected_recovery_dispatch_count: int | None = None,
+        rebind_claim_id: str | None = None,
     ) -> DurableBridgeOperationSnapshot | None:
         """Atomically replace a pending operation with a complete replay.
 
@@ -2087,7 +2092,11 @@ class DurableBridgeRepository:
 
         A supplied ``expected_recovery_dispatch_count`` is a compare-and-set
         claim and advances the recovery generation so late events and
-        concurrent recovery attempts remain fenced.
+        concurrent recovery attempts remain fenced.  A supplied
+        ``rebind_claim_id`` is the durable token written to the row so the
+        pre-dispatch compensation can prove which attempt committed the
+        generation, fencing compensation to the recovery attempt that
+        actually committed.
         """
         async with sqlite_writer_section():
             owner_exists = await self._session.scalar(
@@ -2149,6 +2158,11 @@ class DurableBridgeRepository:
                 # caller that read the same prior generation before awaiting
                 # transcript reconstruction.
                 operation.recovery_dispatch_count += 1
+            # Write the durable claim token so the pre-dispatch compensation
+            # can prove which attempt committed the generation.  The token
+            # is unique per recovery attempt; a losing caller's compensation
+            # presents its own token and cannot match the winner's row.
+            operation.rebind_claim_id = rebind_claim_id
             operation.updated_at = utcnow()
             snapshot = _to_operation_snapshot(
                 operation,
@@ -2599,6 +2613,7 @@ class DurableBridgeRepository:
         rebound_from_parent_response_id: str | None = None,
         rebound_from_request_text: str | None = None,
         expected_recovery_dispatch_count: int | None = None,
+        rebind_claim_id: str | None = None,
     ) -> bool:
         """Undo an operation transition that never reached upstream."""
         async with sqlite_writer_section():
@@ -2625,6 +2640,12 @@ class DurableBridgeRepository:
                 rollback_filters.append(
                     HttpBridgeOperationRecord.recovery_dispatch_count == expected_recovery_dispatch_count + 1
                 )
+            if rebind_claim_id is not None:
+                # The durable claim token fences compensation to the recovery
+                # attempt that actually committed.  A losing caller whose
+                # rebind raised before reading the row cannot present the
+                # winner's token, so the winner's generation is never refunded.
+                rollback_filters.append(HttpBridgeOperationRecord.rebind_claim_id == rebind_claim_id)
             operation = await self._session.scalar(
                 select(HttpBridgeOperationRecord).where(*rollback_filters).with_for_update()
             )
@@ -5038,6 +5059,7 @@ def _to_operation_snapshot(
         state=row.state,
         response_id=row.response_id,
         recovery_dispatch_count=row.recovery_dispatch_count,
+        rebind_claim_id=getattr(row, "rebind_claim_id", None),
         request_text=row.request_text,
         event_spool_complete=bool(row.event_spool_complete),
         transcript_version=int(row.transcript_version or 0),

@@ -2535,6 +2535,105 @@ async def test_coordinator_rollback_forwards_rebound_request_body(
 
 
 @pytest.mark.asyncio
+async def test_complete_transcript_claim_token_fences_compensation(
+    async_session_factory: Callable[[], AsyncSession],
+) -> None:
+    """The claim token fences compensation to the attempt that committed.
+
+    ``rebind_operation_for_complete_transcript`` writes a durable
+    ``rebind_claim_id`` token unique to the recovery attempt.  A pre-dispatch
+    rollback presenting that token refunds the generation and restores the
+    pre-rebound state; a rollback presenting a *different* attempt's token
+    must fail closed even when the generation count matches, so a losing
+    caller whose rebind raised before reading the row can never refund a
+    concurrent winner's committed generation.
+    """
+    session = async_session_factory()
+    try:
+        repository = DurableBridgeRepository(session)
+        claim = await _claim(repository, instance_id="inst-claim-token", session_key_value="sid-claim-token")
+        fingerprint = durable_bridge_hash("claim-token")
+        operation_id = durable_bridge_operation_id(claim.id, fingerprint)
+        original_body = '{"type":"response.create","input":"original"}'
+        replay_body = '{"type":"response.create","input":"recovery replay"}'
+        assert await repository.record_operation(
+            operation_id=operation_id,
+            session_id=claim.id,
+            instance_id="inst-claim-token",
+            owner_epoch=claim.owner_epoch,
+            request_fingerprint=fingerprint,
+            account_id="account-claim-token",
+            model="gpt-5.6",
+            parent_response_id="resp-parent",
+            request_text=original_body,
+        )
+
+        # The winner's rebind commits generation 1 under its own claim token.
+        winner_claim_id = "claim-winner-attempt"
+        rebound = await repository.rebind_operation_for_complete_transcript(
+            operation_id=operation_id,
+            session_id=claim.id,
+            instance_id="inst-claim-token",
+            owner_epoch=claim.owner_epoch,
+            account_id="account-recovery",
+            model="gpt-5.7",
+            request_text=replay_body,
+            expected_recovery_dispatch_count=0,
+            rebind_claim_id=winner_claim_id,
+        )
+        assert rebound is not None and rebound.rebound is True
+        assert rebound.rebind_claim_id == winner_claim_id
+
+        # A losing caller presenting its own token must fail closed: the
+        # generation count matches (the winner advanced to 1) but the row
+        # carries the winner's token, not the loser's.
+        loser_claim_id = "claim-loser-attempt"
+        assert not await repository.rollback_operation_before_dispatch(
+            operation_id=operation_id,
+            session_id=claim.id,
+            instance_id="inst-claim-token",
+            owner_epoch=claim.owner_epoch,
+            restore_rebound=True,
+            rebound_from_session_id=rebound.rebound_from_session_id,
+            rebound_from_account_id=rebound.rebound_from_account_id,
+            rebound_from_model=rebound.rebound_from_model,
+            rebound_from_parent_response_id=rebound.rebound_from_parent_response_id,
+            rebound_from_request_text=rebound.rebound_from_request_text,
+            expected_recovery_dispatch_count=0,
+            rebind_claim_id=loser_claim_id,
+        )
+        winner_row = await repository.get_operation(operation_id=operation_id)
+        assert winner_row is not None
+        assert winner_row.state == "submitted"
+        assert winner_row.recovery_dispatch_count == 1
+        assert winner_row.request_text == replay_body
+
+        # The winner's own compensation presents the committed token and
+        # refunds the generation, restoring the pre-rebound body.
+        assert await repository.rollback_operation_before_dispatch(
+            operation_id=operation_id,
+            session_id=claim.id,
+            instance_id="inst-claim-token",
+            owner_epoch=claim.owner_epoch,
+            restore_rebound=True,
+            rebound_from_session_id=rebound.rebound_from_session_id,
+            rebound_from_account_id=rebound.rebound_from_account_id,
+            rebound_from_model=rebound.rebound_from_model,
+            rebound_from_parent_response_id=rebound.rebound_from_parent_response_id,
+            rebound_from_request_text=rebound.rebound_from_request_text,
+            expected_recovery_dispatch_count=0,
+            rebind_claim_id=winner_claim_id,
+        )
+        refunded = await repository.get_operation(operation_id=operation_id)
+        assert refunded is not None
+        assert refunded.state == "failed"
+        assert refunded.recovery_dispatch_count == 0
+        assert refunded.request_text == original_body
+    finally:
+        await session.close()
+
+
+@pytest.mark.asyncio
 async def test_durable_bridge_presence_query_includes_chunk_table(
     async_session_factory: Callable[[], AsyncSession],
 ) -> None:

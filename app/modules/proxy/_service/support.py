@@ -1442,6 +1442,13 @@ class _WebSocketRequestState:
     # by the immediate post-rebind compensation. ``None`` means no recovery
     # rebind was authorized for this request state.
     complete_transcript_recovery_expected_dispatch_count: int | None = None
+    # Durable claim token captured when this request's recovery rebind
+    # committed. Pre-dispatch cleanup passes it back into
+    # ``rollback_operation_before_dispatch`` so the refund is fenced to the
+    # attempt that actually committed, not merely to a generation another
+    # concurrent recovery also advanced. ``None`` means no recovery rebind
+    # was authorized for this request state.
+    complete_transcript_recovery_rebind_claim_id: str | None = None
     # Represented-turn depth of the last dispatched complete-transcript
     # replay (``-1`` marks an explicitly unknown depth). Terminal
     # persistence adds one represented turn for the operation itself and

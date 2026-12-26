@@ -50,9 +50,11 @@ the default-off release keeps the request path on the fail-closed rewrite.
   mistaken for one represented turn.
 - The recovery generation is fenced by CAS claims on the operation row
   (`recovery_dispatch_count == expected` for rebind, `expected + 1` for the
-  refund rollback), not by a claim-id column: no migration, and the worst
-  case of the residual ambiguous-exception window is a lost retry, never a
-  duplicate dispatch.
+  refund rollback) plus a durable `rebind_claim_id` claim token written by the
+  rebind and required by the rollback, so compensation is fenced to the
+  recovery attempt that actually committed and a concurrent winner's
+  generation is never refunded. The worst case of the residual
+  ambiguous-exception window is a lost retry, never a duplicate dispatch.
 
 ## Capabilities
 

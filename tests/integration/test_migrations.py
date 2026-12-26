@@ -3963,6 +3963,85 @@ async def test_http_bridge_terminal_append_phase_migration_upgrade_and_downgrade
 
 
 @pytest.mark.asyncio
+async def test_http_bridge_rebind_claim_id_migration_upgrade_and_downgrade(tmp_path):
+    """The recovery claim token expands the operation row without wiring behavior."""
+    from alembic import command
+    from alembic.script import ScriptDirectory
+    from sqlalchemy import inspect as sa_inspect
+
+    from app.db.migrate import _build_alembic_config
+
+    db_url = f"sqlite+aiosqlite:///{tmp_path / 'http-bridge-rebind-claim-id.sqlite'}"
+    revision = "20261226_000000_add_http_bridge_rebind_claim_id"
+    parent_revision = ScriptDirectory.from_config(_build_alembic_config(db_url)).get_revision(revision).down_revision
+    assert isinstance(parent_revision, str)
+    table = "http_bridge_operations"
+    column = "rebind_claim_id"
+
+    def _columns(sync_conn):
+        inspector = sa_inspect(sync_conn)
+        return {item["name"]: item for item in inspector.get_columns(table)}
+
+    def _schema(sync_conn):
+        return set(_columns(sync_conn))
+
+    await to_thread.run_sync(lambda: run_upgrade(db_url, parent_revision, bootstrap_legacy=False))
+    engine = create_async_engine(db_url, future=True)
+    try:
+        async with engine.connect() as conn:
+            assert column not in await conn.run_sync(_schema)
+        async with engine.begin() as conn:
+            await conn.execute(
+                text(
+                    """
+                    INSERT INTO http_bridge_sessions (
+                        id, session_key_kind, session_key_value, session_key_hash,
+                        api_key_scope, owner_instance_id, owner_epoch, state,
+                        created_at, updated_at, last_seen_at
+                    ) VALUES (
+                        'legacy-claim-session', 'conversation', 'legacy-claim-conversation',
+                        'legacy-claim-hash', 'legacy-claim-scope', 'legacy-claim-instance',
+                        1, 'active', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+                    )
+                    """
+                )
+            )
+            await conn.execute(
+                text(
+                    """
+                    INSERT INTO http_bridge_operations (
+                        operation_id, session_id, request_fingerprint, state,
+                        event_bytes, event_spool_complete, spool_format,
+                        created_at, updated_at
+                    ) VALUES (
+                        'legacy-claim-operation', 'legacy-claim-session', 'legacy-claim-fingerprint',
+                        'submitted', 0, 0, 'rows_v1', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP
+                    )
+                    """
+                )
+            )
+
+        await to_thread.run_sync(lambda: run_upgrade(db_url, revision, bootstrap_legacy=False))
+        async with engine.connect() as conn:
+            after_columns = await conn.run_sync(_columns)
+            assert column in after_columns
+            assert after_columns[column]["nullable"] is True
+            legacy_value = (
+                await conn.execute(text(f"SELECT {column} FROM {table} WHERE operation_id = 'legacy-claim-operation'"))
+            ).scalar_one()
+            assert legacy_value is None
+
+        await to_thread.run_sync(lambda: command.downgrade(_build_alembic_config(db_url), parent_revision))
+        async with engine.connect() as conn:
+            assert column not in await conn.run_sync(_schema)
+        await to_thread.run_sync(lambda: run_upgrade(db_url, revision, bootstrap_legacy=False))
+        async with engine.connect() as conn:
+            assert column in await conn.run_sync(_schema)
+    finally:
+        await engine.dispose()
+
+
+@pytest.mark.asyncio
 async def test_http_bridge_transcript_core_migration_upgrade_and_downgrade(tmp_path):
     """Transcript storage expands the operation row without wiring behavior."""
     from alembic import command

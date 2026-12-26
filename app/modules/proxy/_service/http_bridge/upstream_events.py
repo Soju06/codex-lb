@@ -4,6 +4,7 @@ import asyncio
 import inspect
 import json
 import logging
+import uuid
 from collections.abc import Awaitable, Callable, Iterable
 from copy import deepcopy
 from dataclasses import replace
@@ -1155,6 +1156,11 @@ async def _try_complete_transcript_recovery(
                     rebound_from_parent_response_id=rebound_operation.rebound_from_parent_response_id,
                     rebound_from_request_text=rebound_operation.rebound_from_request_text,
                     expected_recovery_dispatch_count=expected_recovery_dispatch_count,
+                    # Fence the refund to the claim token this attempt's
+                    # rebind committed.  When the snapshot carries no token
+                    # (older fake rows) the fence stays ``None`` and the
+                    # generation-count CAS alone fences the refund.
+                    rebind_claim_id=getattr(rebound_operation, "rebind_claim_id", None),
                 )
             )
             return rolled_back
@@ -1208,6 +1214,12 @@ async def _try_complete_transcript_recovery(
     if original_operation is None:
         return False
     expected_recovery_dispatch_count = int(getattr(original_operation, "recovery_dispatch_count", 0))
+    # Durable claim token for this recovery attempt.  The rebind writes it to
+    # the operation row; every compensation this attempt runs presents it so
+    # a losing caller that never committed cannot refund the winner's
+    # generation (the generation-count CAS alone cannot prove which attempt
+    # committed the generation when the rebind raises before the row read).
+    rebind_claim_id = str(uuid.uuid4())
 
     rebind_task = scheduler_for(service).create_task(
         rebind_operation(
@@ -1219,6 +1231,7 @@ async def _try_complete_transcript_recovery(
             model=request_state.model,
             request_text=replay_text,
             expected_recovery_dispatch_count=expected_recovery_dispatch_count,
+            rebind_claim_id=rebind_claim_id,
         )
     )
     try:
@@ -1243,6 +1256,14 @@ async def _try_complete_transcript_recovery(
                 rebound_from_model=original_operation.model,
                 rebound_from_parent_response_id=original_operation.parent_response_id,
                 rebound_from_request_text=original_operation.request_text,
+                # Present THIS attempt's claim token, not the pre-rebind
+                # snapshot's stale token: if our rebind committed before its
+                # response was lost the row carries the new token and only
+                # that token matches. If our rebind never committed the token
+                # cannot match a concurrent winner's row, so the loser's
+                # compensation fails closed instead of refunding the winner's
+                # generation (a lost retry, never an undone dispatch).
+                rebind_claim_id=rebind_claim_id,
             )
             with anyio.CancelScope(shield=True):
                 if not await rollback_rebound_operation(rollback_snapshot):
@@ -1341,6 +1362,7 @@ async def _try_complete_transcript_recovery(
     # generic pre-dispatch cleanup can fence its refund against this exact
     # recovery generation (see ``_cleanup_http_bridge_submit_interruption``).
     request_state.complete_transcript_recovery_expected_dispatch_count = expected_recovery_dispatch_count
+    request_state.complete_transcript_recovery_rebind_claim_id = rebind_claim_id
     request_enqueued = False
     request_counted_in_queue = False
     try:

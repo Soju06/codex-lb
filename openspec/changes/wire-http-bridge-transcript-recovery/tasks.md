@@ -24,10 +24,13 @@
 - [x] 3.2 Add `rebind_operation_for_complete_transcript`: atomic rebind +
   spool reset (chunk and row backends) + recovery generation advance under
   the owner fence; a CAS-claimed `expected_recovery_dispatch_count` fences
-  concurrent recoveries.
+  concurrent recoveries, and the rebind writes the durable `rebind_claim_id`
+  claim token unique to the attempt.
 - [x] 3.3 Extend `rollback_operation_before_dispatch` with the fenced
-  `expected_recovery_dispatch_count` refund claim; extend `update_operation`
-  and the coordinator with the replay-input snapshot fields.
+  `expected_recovery_dispatch_count` refund claim and the required
+  `rebind_claim_id` token so compensation is fenced to the attempt that
+  committed; extend `update_operation` and the coordinator with the
+  replay-input snapshot fields.
 - [x] 3.4 Add sqlite-backed CAS tests: chunk spool cleared on rebind,
   generation advance, stale-refund rejection, and a retried failed row
   advancing the generation again.
@@ -46,7 +49,9 @@
   while the flag is enabled, with the proven represented-turn depth and the
   positive over-bound marker for an unsnapshotted root.
 - [x] 4.5 Run the pre-dispatch compensation on every recovery failure so a
-  fenced rebind cannot strand the operation.
+  fenced rebind cannot strand the operation, presenting the attempt's
+  `rebind_claim_id` token so a losing caller never refunds a concurrent
+  winner's committed generation.
 
 ## 5. Verification
 

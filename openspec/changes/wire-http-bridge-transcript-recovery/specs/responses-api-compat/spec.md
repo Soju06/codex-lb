@@ -42,9 +42,10 @@ account-neutral; every other failure MUST leave fail-closed handling intact.
 A complete-transcript recovery MUST claim the operation's
 `recovery_dispatch_count` generation with a compare-and-set on the durable
 row: the rebind claims the generation it observed and advances it, and a
-pre-dispatch rollback MUST refund exactly the generation it advanced. A
-second concurrent recovery MUST NOT rebind or roll back the winner's
-generation, and a retried failed row MAY advance the generation again.
+pre-dispatch rollback MUST refund exactly the generation it advanced. The
+rebind MUST also write a durable `rebind_claim_id` token so compensation is
+fenced to the attempt that committed. A second concurrent recovery MUST NOT
+roll back the winner's generation.
 
 #### Scenario: Concurrent recovery loses the CAS claim
 
@@ -52,6 +53,17 @@ generation, and a retried failed row MAY advance the generation again.
 - **WHEN** a second recovery rebinds against the stale observed generation
 - **THEN** the durable row is unchanged by the loser
 - **AND** the loser does not roll back the winner's dispatch
+
+#### Scenario: An ambiguous rebind exception cannot refund a concurrent winner
+
+- **GIVEN** a recovery rebind raised before its response was read and a
+  concurrent recovery committed the generation advance
+- **WHEN** the losing caller's ambiguous-exception compensation attempts the
+  pre-dispatch rollback
+- **THEN** the rollback presents the losing attempt's own claim token, which
+  the winner's row does not carry
+- **AND** the rollback fails closed and the winner's generation and in-flight
+  replay are preserved
 
 #### Scenario: A confirmed concurrent winner returns early
 

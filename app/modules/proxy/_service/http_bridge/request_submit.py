@@ -4138,6 +4138,14 @@ class _HTTPBridgeRequestSubmitMixin:
                                         "expected_recovery_dispatch_count": (
                                             request_state.complete_transcript_recovery_expected_dispatch_count
                                         ),
+                                        # Fence the refund to the claim token
+                                        # this request's rebind committed, so a
+                                        # stale cleanup cannot refund a
+                                        # concurrent winner's generation even
+                                        # when the generation counts match.
+                                        # ``None`` for ordinary (non-recovery)
+                                        # operations keeps the unfenced cleanup.
+                                        "rebind_claim_id": (request_state.complete_transcript_recovery_rebind_claim_id),
                                     },
                                     operation_id=request_state.operation_id,
                                     session_id=session.durable_session_id,

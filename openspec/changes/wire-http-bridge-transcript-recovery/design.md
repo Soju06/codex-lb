@@ -40,16 +40,20 @@ a later, independently-gated release.
   old-anchor retirement and the replay rebind.
 - The recovery generation is fenced by compare-and-set claims on
   `recovery_dispatch_count` (rebind claims `expected`; the pre-dispatch
-  rollback refunds exactly `expected + 1`), not by a claim-id column. The
-  per-session reader serializes stale-anchor handlers, so two callers cannot
-  observe the same generation and then race to compensate; the generation
-  equality alone does not distinguish same-observation callers, and this
-  serialization is the invariant that makes "the losing caller can never
-  compensate the winner's generation" hold. A stale cleanup cannot roll back
-  a newer dispatch because the fence demands the exact advanced generation.
-  The worst case of the residual ambiguous-exception window (cleanup invoked
-  without the fenced expectation) is a lost retry, never a duplicate
-  dispatch; this is documented rather than bounded by a new column.
+  rollback refunds exactly `expected + 1`) plus a durable `rebind_claim_id`
+  token written by the rebind and required by the rollback. The generation
+  count alone cannot prove *which attempt* committed the generation: a losing
+  caller whose rebind raised before reading the row still observes the
+  winner's advanced count, and its compensation would refund the winner's
+  in-flight replay. The claim token is unique per recovery attempt, so a
+  rollback only matches the row this attempt's rebind actually committed; a
+  concurrent winner's generation is never undone. The per-session reader
+  serializes stale-anchor handlers, so the token is a second fence for the
+  ambiguous-exception window, not a replacement for the generation CAS. A
+  stale cleanup cannot roll back a newer dispatch because the fence demands
+  the exact advanced generation and the committed claim token; the worst
+  case of a lost response after a committed rebind is a lost retry, never a
+  duplicate dispatch or an undone winner.
 - The rebind clears the spool and marks the operation
   `event_spool_complete=False`, which makes mixed stale flushes
   replay-ineligible; the recovery reader reads the generation from the
@@ -78,8 +82,6 @@ a later, independently-gated release.
 - No unsafe partial-replay path (`_try_unsafe_partial_transcript_recovery`,
   `unsafe_partial_replay_*`): it ships later behind its own independent
   gate.
-- No `rebind_claim_id` column and no Alembic revision: the generation-count
-  CAS fences the rebind and rollback.
 - No pre-created-retry entry or fork-specific recovery-candidate reader:
   only the stale-anchor trigger is ported.
 - No dashboard toggle: the flag is a T4 environment kill switch like the

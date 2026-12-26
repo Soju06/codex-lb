@@ -10383,6 +10383,7 @@ def _make_recovery_snapshot(
     recovery_dispatch_count: int = 0,
     state: str = "submitted",
     request_text: str | None = None,
+    rebind_claim_id: str | None = None,
 ) -> DurableBridgeOperationSnapshot:
     """Build the durable operation snapshot the recovery CAS reads.
 
@@ -10401,6 +10402,7 @@ def _make_recovery_snapshot(
         state=state,
         response_id=None,
         recovery_dispatch_count=recovery_dispatch_count,
+        rebind_claim_id=rebind_claim_id,
         request_text=request_text,
     )
 
@@ -11358,9 +11360,80 @@ async def test_complete_transcript_recovery_rolls_back_ambiguous_rebind_exceptio
     # synthesized snapshot that lacks it.
     assert rollback_operation.await_args.kwargs["rebound_from_request_text"] == original_request_text
     assert rollback_operation.await_args.kwargs["expected_recovery_dispatch_count"] == 0
+    # The compensation presents THIS attempt's claim token so a concurrent
+    # winner whose rebind committed a different token is never refunded.  The
+    # token is unique per attempt, so it must be a non-empty uuid distinct
+    # from the pre-rebind snapshot's (absent) token.
+    compensation_claim = rollback_operation.await_args.kwargs["rebind_claim_id"]
+    assert isinstance(compensation_claim, str) and compensation_claim
     rebind_operation.assert_awaited_once()
     assert rebind_operation.await_args is not None
     assert rebind_operation.await_args.kwargs["expected_recovery_dispatch_count"] == 0
+    # The rebind receives the same token the compensation presents, so the
+    # row this attempt committed (if any) carries exactly that token.
+    assert rebind_operation.await_args.kwargs["rebind_claim_id"] == compensation_claim
+
+
+@pytest.mark.asyncio
+async def test_complete_transcript_recovery_ambiguous_exception_fences_concurrent_winner(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A losing caller whose rebind raised before reading the row can still
+    # observe the concurrent winner's advanced generation through the
+    # generation-only fence.  The durable claim token is the second fence:
+    # the compensation must present THIS attempt's token, which the
+    # winner's committed row does not carry, so the refund fails closed and
+    # the winner's in-flight replay is preserved.
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    session = _make_bridge_session(key_value="recovery-ambiguous-concurrent-winner")
+    session.durable_session_id = "durable-recovery-ambiguous-concurrent-winner"
+    session.durable_owner_epoch = 3
+    request_state = _make_recovery_request_state("recovery-ambiguous-concurrent-winner")
+    rebind_operation = AsyncMock(side_effect=RuntimeError("connection lost after commit"))
+    rollback_operation = AsyncMock(return_value=False)
+    original_operation = _make_recovery_snapshot(
+        operation_id="op-recovery-ambiguous-concurrent-winner",
+        session_id="durable-recovery-ambiguous-concurrent-winner",
+    )
+    service._durable_bridge = cast(
+        Any,
+        SimpleNamespace(
+            get_complete_transcript=AsyncMock(return_value=[object()]),
+            rebind_operation_for_complete_transcript=rebind_operation,
+            rollback_operation_before_dispatch=rollback_operation,
+            get_operation=AsyncMock(return_value=original_operation),
+        ),
+    )
+    monkeypatch.setattr(
+        http_bridge_upstream_events_module,
+        "build_complete_replay_payload",
+        lambda *_args, **_kwargs: '{"type":"response.create","input":[{"type":"message"}]}',
+    )
+    _make_recovery_settings(monkeypatch, instance_id="instance-recovery-ambiguous-concurrent-winner")
+    monkeypatch.setattr(service, "_http_bridge_retry_circuit_generation", AsyncMock(return_value=(True, None)))
+
+    assert (
+        await http_bridge_upstream_events_module._try_complete_transcript_recovery(
+            service,
+            session,
+            request_state,
+        )
+        is False
+    )
+    rollback_operation.assert_awaited_once()
+    assert rollback_operation.await_args is not None
+    # The compensation presented this attempt's unique claim token — never
+    # the (absent) pre-rebind token and never a guess — so the durable
+    # rollback can prove which attempt committed the generation.  The
+    # winner's row carries a different token and its generation survives.
+    presented_claim = rollback_operation.await_args.kwargs["rebind_claim_id"]
+    assert isinstance(presented_claim, str) and presented_claim
+    assert rebind_operation.await_args is not None
+    assert rebind_operation.await_args.kwargs["rebind_claim_id"] == presented_claim
+    # A failed compensation preserves the registration so a later cleanup
+    # can retry the fenced rollback instead of stranding the row.
+    assert request_state.operation_registered is True
+    assert request_state.operation_rebind_required is False
 
 
 @pytest.mark.asyncio
@@ -36166,9 +36239,10 @@ async def test_submit_anchored_turn_rolls_back_operation_before_retiring_session
         "rebound_from_model": None,
         "rebound_from_parent_response_id": None,
         # Ordinary (non-recovery) operations carry no recovery generation and
-        # no rebound body snapshot, so both fence fields stay ``None``.
+        # no rebound body snapshot, so all fence fields stay ``None``.
         "rebound_from_request_text": None,
         "expected_recovery_dispatch_count": None,
+        "rebind_claim_id": None,
     }
     assert request_state.operation_created is False
     assert request_state.operation_rebound is False
@@ -36369,9 +36443,10 @@ async def test_submit_cancelled_while_growing_the_reservation_rolls_back_the_ope
         "rebound_from_model": None,
         "rebound_from_parent_response_id": None,
         # Ordinary (non-recovery) operations carry no recovery generation and
-        # no rebound body snapshot, so both fence fields stay ``None``.
+        # no rebound body snapshot, so all fence fields stay ``None``.
         "rebound_from_request_text": None,
         "expected_recovery_dispatch_count": None,
+        "rebind_claim_id": None,
     }
     assert request_state.operation_created is False
     assert request_state.operation_rebound is False

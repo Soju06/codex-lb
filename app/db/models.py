@@ -2737,6 +2737,14 @@ class HttpBridgeOperationRecord(Base):
     state: Mapped[str] = mapped_column(String(32), nullable=False, server_default=text("'submitted'"))
     response_id: Mapped[str | None] = mapped_column(Text, nullable=True)
     recovery_dispatch_count: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
+    # Durable claim token written by a complete-transcript recovery rebind and
+    # required by the pre-dispatch compensation.  The generation-count CAS
+    # fences *which* generation a rollback may refund, but it cannot prove
+    # *which attempt* committed that generation: a losing caller whose rebind
+    # raised before reading the row still observes the winner's advanced count
+    # and would refund it.  The token is unique per recovery attempt, so a
+    # rollback only matches the row this attempt's rebind actually committed.
+    rebind_claim_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     event_bytes: Mapped[int] = mapped_column(Integer, nullable=False, server_default=text("0"))
     event_spool_complete: Mapped[bool] = mapped_column(Boolean, nullable=False, server_default=text("false"))
     terminal_append_phase: Mapped[str] = mapped_column(

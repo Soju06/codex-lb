@@ -617,3 +617,174 @@ async def test_warmed_version_reaches_the_non_native_upstream_fingerprint(monkey
         assert warm["originator"] == "codex_cli_rs"
     finally:
         await cache.invalidate()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "unavailable_status",
+    [AccountStatus.RATE_LIMITED, AccountStatus.QUOTA_EXCEEDED],
+)
+async def test_refresh_retains_temporarily_unavailable_account_and_sole_plan(
+    monkeypatch: pytest.MonkeyPatch,
+    unavailable_status: AccountStatus,
+) -> None:
+    from app.core.openai.model_registry import ModelRegistry, UpstreamModel
+
+    team_model = UpstreamModel(
+        slug="gpt-6.3-astra",
+        display_name="GPT-6.3 Astra",
+        description="Astra",
+        base_instructions="",
+        context_window=272_000,
+        input_modalities=("text",),
+        supported_reasoning_levels=(),
+        default_reasoning_level="high",
+        supports_reasoning_summaries=True,
+        support_verbosity=False,
+        default_verbosity=None,
+        prefer_websockets=True,
+        supports_parallel_tool_calls=True,
+        supported_in_api=True,
+        minimal_client_version=None,
+        priority=0,
+        available_in_plans=frozenset({"promax", "team"}),
+    )
+    registry = ModelRegistry()
+    await registry.update(
+        {"promax": [team_model], "team": [team_model]},
+        per_account_results={
+            "acc-promax": ("promax", [team_model]),
+            "acc-team": ("team", [team_model]),
+        },
+        active_account_plans={"acc-promax": "promax", "acc-team": "team"},
+    )
+
+    def _make_typed_account(account_id: str, plan_type: str, status: AccountStatus) -> Account:
+        account = _account(account_id)
+        account.plan_type = plan_type
+        account.status = status
+        return account
+
+    accounts = [
+        _make_typed_account("acc-promax", "promax", AccountStatus.ACTIVE),
+        _make_typed_account("acc-team", "team", unavailable_status),
+        _make_typed_account("acc-paused", "plus", AccountStatus.PAUSED),
+        _make_typed_account("acc-deactivated", "edu", AccountStatus.DEACTIVATED),
+        _make_typed_account("acc-reauth", "pro", AccountStatus.REAUTH_REQUIRED),
+    ]
+    # Also seed the permanently/administratively excluded accounts so we prove they ARE pruned.
+    await registry.update(
+        {"promax": [team_model], "team": [team_model], "plus": [team_model], "edu": [team_model], "pro": [team_model]},
+        per_account_results={
+            "acc-promax": ("promax", [team_model]),
+            "acc-team": ("team", [team_model]),
+            "acc-paused": ("plus", [team_model]),
+            "acc-deactivated": ("edu", [team_model]),
+            "acc-reauth": ("pro", [team_model]),
+        },
+        active_account_plans={
+            "acc-promax": "promax",
+            "acc-team": "team",
+            "acc-paused": "plus",
+            "acc-deactivated": "edu",
+            "acc-reauth": "pro",
+        },
+    )
+
+    class _Leader:
+        async def run_if_leader(self, fn: Callable[[], Awaitable[object]]) -> object:
+            return await fn()
+
+    class _Session:
+        def expunge_all(self) -> None:
+            return None
+
+    @contextlib.asynccontextmanager
+    async def _background_session():
+        yield _Session()
+
+    class _AccountsRepo:
+        def __init__(self, _session: object) -> None:
+            pass
+
+        async def list_accounts(self) -> list[Account]:
+            return accounts
+
+    async def _fake_fetch(candidates: list[Account], _encryptor: object) -> scheduler_module._FetchResult:
+        assert [c.id for c in candidates] == ["acc-promax"]
+        return scheduler_module._FetchResult(
+            models=[team_model],
+            account_models={"acc-promax": ("promax", [team_model])},
+        )
+
+    monkeypatch.setattr(scheduler_module, "_get_leader_election", lambda: _Leader())
+    monkeypatch.setattr(scheduler_module, "get_background_session", _background_session)
+    monkeypatch.setattr(scheduler_module, "AccountsRepository", _AccountsRepo)
+    monkeypatch.setattr(scheduler_module, "get_model_registry", lambda: registry)
+    monkeypatch.setattr(scheduler_module, "TokenEncryptor", lambda: object())
+    monkeypatch.setattr(scheduler_module, "_fetch_with_failover", _fake_fetch)
+    monkeypatch.setattr(scheduler_module, "_persist_registry_state_and_bump", AsyncMock())
+    monkeypatch.setattr(
+        scheduler_module,
+        "get_account_selection_cache",
+        lambda: SimpleNamespace(invalidate=MagicMock()),
+    )
+
+    scheduler = scheduler_module.ModelRefreshScheduler(interval_seconds=60, enabled=True)
+    await scheduler._refresh_once()
+
+    snap = registry.get_snapshot()
+    assert snap is not None
+    assert "team" in snap.plan_models
+    assert "gpt-6.3-astra" in snap.plan_models["team"]
+    assert snap.account_plans == {"acc-promax": "promax", "acc-team": "team"}
+    assert snap.model_accounts["gpt-6.3-astra"] == frozenset({"acc-promax", "acc-team"})
+    assert snap.account_catalogs_authoritative is True
+    assert "plus" not in snap.plan_models
+    assert "edu" not in snap.plan_models
+    assert "pro" not in snap.plan_models
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "status",
+    [AccountStatus.RATE_LIMITED, AccountStatus.QUOTA_EXCEEDED],
+)
+async def test_refresh_does_not_clear_registry_when_all_accounts_temporarily_limited(
+    monkeypatch: pytest.MonkeyPatch,
+    status: AccountStatus,
+) -> None:
+    class _Leader:
+        async def run_if_leader(self, fn: Callable[[], Awaitable[object]]) -> object:
+            return await fn()
+
+    class _Session:
+        def expunge_all(self) -> None:
+            return None
+
+    @contextlib.asynccontextmanager
+    async def _background_session():
+        yield _Session()
+
+    class _AccountsRepo:
+        def __init__(self, _session: object) -> None:
+            pass
+
+        async def list_accounts(self) -> list[Account]:
+            account = _account("acc-team")
+            account.status = status
+            return [account]
+
+    clear = AsyncMock()
+    reconcile = AsyncMock()
+    monkeypatch.setattr(scheduler_module, "_get_leader_election", lambda: _Leader())
+    monkeypatch.setattr(scheduler_module, "get_background_session", _background_session)
+    monkeypatch.setattr(scheduler_module, "AccountsRepository", _AccountsRepo)
+    monkeypatch.setattr(scheduler_module, "get_model_registry", lambda: SimpleNamespace(clear=clear))
+    monkeypatch.setattr(scheduler_module, "reconcile_model_registry_from_store", reconcile)
+
+    scheduler = scheduler_module.ModelRefreshScheduler(interval_seconds=60, enabled=True)
+    await scheduler._refresh_once()
+
+    clear.assert_not_awaited()
+    reconcile.assert_awaited_once_with()

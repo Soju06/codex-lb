@@ -11312,16 +11312,17 @@ async def test_complete_transcript_recovery_rolls_back_ambiguous_rebind_exceptio
             )
             is False
         )
-        # A successful rollback clears the registration (and marks the fence
-        # for rebinding) so a later identical request can retry instead of
-        # inheriting a stale submitted generation.  A failed rollback
-        # (false or exception) early-returns False with the registration
-        # preserved, so a later cleanup can retry the rollback.
-        assert request_state.operation_registered is (rollback_failure is not None)
-        assert request_state.operation_id == ("op-recovery-ambiguous-rebind" if rollback_failure is not None else None)
+        # Every ambiguous-exception outcome — successful compensation or a
+        # rejected/failed one — detaches the operation identity and
+        # registration, exactly like the other rebind-failure branches.  The
+        # fallback's terminal persistence must never run against a row this
+        # attempt did not commit (a concurrent winner's), so the loser
+        # delivers its fail-closed response without the durable identity.
+        assert request_state.operation_registered is False
+        assert request_state.operation_id is None
         assert request_state.operation_rebound is False
         assert request_state.operation_dispatched is False
-        assert request_state.operation_rebind_required is (rollback_failure is None)
+        assert request_state.operation_rebind_required is True
     else:
         recovery_task = asyncio.create_task(
             http_bridge_upstream_events_module._try_complete_transcript_recovery(
@@ -11430,10 +11431,17 @@ async def test_complete_transcript_recovery_ambiguous_exception_fences_concurren
     assert isinstance(presented_claim, str) and presented_claim
     assert rebind_operation.await_args is not None
     assert rebind_operation.await_args.kwargs["rebind_claim_id"] == presented_claim
-    # A failed compensation preserves the registration so a later cleanup
-    # can retry the fenced rollback instead of stranding the row.
-    assert request_state.operation_registered is True
-    assert request_state.operation_rebind_required is False
+    # The rejected compensation detaches the loser's operation identity and
+    # registration, exactly like the other rebind-failure branches, so the
+    # fail-closed fallback cannot persist terminal state onto the concurrent
+    # winner's row.  The client still receives the fail-closed response
+    # without that durable identity.
+    assert request_state.operation_registered is False
+    assert request_state.operation_id is None
+    assert request_state.operation_created is False
+    assert request_state.operation_rebound is False
+    assert request_state.operation_rebind_required is True
+    assert request_state.operation_dispatched is False
 
 
 @pytest.mark.asyncio

@@ -1267,6 +1267,21 @@ async def _try_complete_transcript_recovery(
             )
             with anyio.CancelScope(shield=True):
                 if not await rollback_rebound_operation(rollback_snapshot):
+                    # The compensation was rejected by the claim-token
+                    # fence (the durable row was never committed by this
+                    # attempt, or a concurrent winner owns it now) or it
+                    # failed outright.  Detach the operation identity and
+                    # registration exactly like the other rebind-failure
+                    # branches so the fail-closed fallback cannot persist
+                    # terminal state onto a row this attempt did not
+                    # commit; the client still receives the fail-closed
+                    # response without that durable identity.
+                    request_state.operation_id = None
+                    request_state.operation_registered = False
+                    request_state.operation_created = False
+                    request_state.operation_rebound = False
+                    request_state.operation_rebind_required = True
+                    request_state.operation_dispatched = False
                     return False
         logger.warning(
             "Complete HTTP bridge transcript recovery operation rebind failed request_id=%s",

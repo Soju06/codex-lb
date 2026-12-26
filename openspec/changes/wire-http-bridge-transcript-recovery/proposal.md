@@ -65,6 +65,10 @@ the default-off release keeps the request path on the fail-closed rewrite.
 ## Impact
 
 This is a reader-only, default-off release. With the flag unset the relay,
-terminal persistence, and database writes behave exactly as the capture
-release. No endpoint, schema, migration, or replay-dispatch behavior
-changes for the default path.
+terminal persistence, and replay-dispatch behavior behave exactly as the
+capture release: no endpoint behavior or dispatch path changes for the
+default path. One schema change ships with it regardless of the flag: the
+unconditional migration adds the nullable `rebind_claim_id` column to
+`http_bridge_operations` and the ORM maps it, so the default path has no
+recovery behavior change but does carry this additive, expand-only schema
+change.

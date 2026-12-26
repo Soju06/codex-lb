@@ -303,6 +303,7 @@ from app.modules.proxy.helpers import (
 )
 from app.modules.proxy.replay_safety import (
     AccountNeutralReplayProjection,
+    is_codex_all_turns_context_payload,
     project_responses_input_for_account_neutral_fresh_replay,
     responses_input_suffix_has_response_owned_prefix_settling_output_ids,
     responses_payload_is_account_neutral_fresh_replay,
@@ -553,10 +554,12 @@ class _VerifiedDurableFullResend:
         input_items = cast(list[JsonValue], payload.input)
         replay_input_items = cast(list[JsonValue], payload.replay_safety_input())
         pending_tool_calls = durable_lookup.latest_pending_tool_calls
+        codex_context_all_turns = is_codex_all_turns_context_payload(payload)
         raw_prefix_settling_rejected = responses_input_suffix_has_response_owned_prefix_settling_output_ids(
             replay_input_items,
             stored_count=stored_count,
             pending_tool_calls=pending_tool_calls,
+            codex_context_all_turns=codex_context_all_turns,
         )
         safe_fresh_context = False
         if not raw_prefix_settling_rejected:
@@ -569,17 +572,20 @@ class _VerifiedDurableFullResend:
                 # the exact-manifest check rejects response-owned messages.
                 preserve_developer_message_ids=True,
                 hoisted_instruction_positions=payload._codex_lb_hoisted_instruction_positions,
+                codex_context_all_turns=codex_context_all_turns,
             )
             if replay_projection is not None:
                 safe_fresh_context = _durable_full_resend_suffix_has_safe_context(
                     replay_projection,
                     pending_tool_calls=pending_tool_calls,
+                    codex_context_all_turns=codex_context_all_turns,
                 )
         if not safe_fresh_context and (
             responses_suffix_has_response_owned_prefix_settling_output_ids(
                 replay_input_items,
                 stored_count=stored_count,
                 pending_tool_calls=pending_tool_calls,
+                codex_context_all_turns=codex_context_all_turns,
             )
             or not retains_owner_bound_tool_context(
                 input_items, stored_count=stored_count, pending_tool_calls=pending_tool_calls
@@ -602,11 +608,13 @@ def _durable_full_resend_suffix_has_safe_context(
     replay_projection: AccountNeutralReplayProjection,
     *,
     pending_tool_calls: Mapping[str, str] | None,
+    codex_context_all_turns: bool = False,
 ) -> bool:
     return responses_replay_projection_retains_required_context(
         replay_projection,
         pending_tool_calls=pending_tool_calls,
         allow_same_owner_agent_messages=True,
+        codex_context_all_turns=codex_context_all_turns,
     )
 
 
@@ -2090,6 +2098,8 @@ class _HTTPBridgeStreamingMixin:
         # wedged reattach through the session-state side door.
         fresh_reattach_anchor_suppressed_quarantined = False
 
+        codex_context_all_turns = is_codex_all_turns_context_payload(payload)
+
         def replay_projection_retains_required_context(
             replay_projection: AccountNeutralReplayProjection,
             lookup: DurableBridgeLookup,
@@ -2097,6 +2107,7 @@ class _HTTPBridgeStreamingMixin:
             return _durable_full_resend_suffix_has_safe_context(
                 replay_projection,
                 pending_tool_calls=lookup.latest_pending_tool_calls,
+                codex_context_all_turns=codex_context_all_turns,
             )
 
         def classify_durable_full_resend(
@@ -2117,6 +2128,7 @@ class _HTTPBridgeStreamingMixin:
                 replay_input_items,
                 stored_count=stored_count,
                 pending_tool_calls=lookup.latest_pending_tool_calls,
+                codex_context_all_turns=codex_context_all_turns,
             ):
                 durable_full_resend_raw_response_owned_rejection = True
             if durable_full_resend_raw_response_owned_rejection:
@@ -2131,6 +2143,7 @@ class _HTTPBridgeStreamingMixin:
                 # default ID-stripping projection below.
                 preserve_developer_message_ids=True,
                 hoisted_instruction_positions=payload._codex_lb_hoisted_instruction_positions,
+                codex_context_all_turns=codex_context_all_turns,
             )
             safe_fresh_context = False
             if replay_projection is not None:
@@ -2829,6 +2842,7 @@ class _HTTPBridgeStreamingMixin:
                     strip_encrypted_client_tool_calls=True,
                     preserve_developer_message_ids=True,
                     hoisted_instruction_positions=payload._codex_lb_hoisted_instruction_positions,
+                    codex_context_all_turns=codex_context_all_turns,
                 )
                 if eligibility_projection is None or durable_lookup is None:
                     # A body the projection cannot rebuild carries state that

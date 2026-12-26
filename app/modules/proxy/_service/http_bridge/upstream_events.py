@@ -1242,6 +1242,7 @@ async def _try_complete_transcript_recovery(
                 rebound_from_account_id=original_operation.account_id,
                 rebound_from_model=original_operation.model,
                 rebound_from_parent_response_id=original_operation.parent_response_id,
+                rebound_from_request_text=original_operation.request_text,
             )
             with anyio.CancelScope(shield=True):
                 if not await rollback_rebound_operation(rollback_snapshot):

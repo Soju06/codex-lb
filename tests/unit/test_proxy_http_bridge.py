@@ -10382,6 +10382,7 @@ def _make_recovery_snapshot(
     session_id: str,
     recovery_dispatch_count: int = 0,
     state: str = "submitted",
+    request_text: str | None = None,
 ) -> DurableBridgeOperationSnapshot:
     """Build the durable operation snapshot the recovery CAS reads.
 
@@ -10400,6 +10401,7 @@ def _make_recovery_snapshot(
         state=state,
         response_id=None,
         recovery_dispatch_count=recovery_dispatch_count,
+        request_text=request_text,
     )
 
 
@@ -10685,7 +10687,10 @@ async def test_complete_transcript_recovery_root_fallback_skips_control_rejected
         ),
     )
     monkeypatch.setattr(http_bridge_upstream_events_module, "build_unanchored_root_replay_payload", build_root_replay)
-    _make_recovery_settings(monkeypatch, instance_id="instance-recovery-root-rejected", max_turns=1)
+    # max_turns=2 keeps the root (two user messages => two turns) within the
+    # configured bound, so the rejected-transcript guard is the only reason
+    # the client-root fallback must not run.
+    _make_recovery_settings(monkeypatch, instance_id="instance-recovery-root-rejected", max_turns=2)
     retry = AsyncMock(return_value=True)
     service._retry_http_bridge_request_on_fresh_upstream = retry
     monkeypatch.setattr(service, "_http_bridge_retry_circuit_generation", AsyncMock(return_value=(True, None)))
@@ -11270,9 +11275,11 @@ async def test_complete_transcript_recovery_rolls_back_ambiguous_rebind_exceptio
 
     if cancel_stage == "rollback":
         rollback_operation.side_effect = blocked_compensation
+    original_request_text = '{"type":"response.create","input":[{"type":"message"}]}'
     original_operation = _make_recovery_snapshot(
         operation_id="op-recovery-ambiguous-rebind",
         session_id="durable-recovery-ambiguous-rebind",
+        request_text=original_request_text,
     )
     service._durable_bridge = cast(
         Any,
@@ -11342,6 +11349,11 @@ async def test_complete_transcript_recovery_rolls_back_ambiguous_rebind_exceptio
     assert rollback_operation.await_args.kwargs["rebound_from_account_id"] == "acc-original"
     assert rollback_operation.await_args.kwargs["rebound_from_model"] == "gpt-original"
     assert rollback_operation.await_args.kwargs["rebound_from_parent_response_id"] == "resp-original"
+    # The ambiguous-exception compensation synthesizes a rollback snapshot
+    # from the admitted operation; it must carry the original request body so
+    # the durable rollback can restore the pre-rebound body instead of a
+    # synthesized snapshot that lacks it.
+    assert rollback_operation.await_args.kwargs["rebound_from_request_text"] == original_request_text
     assert rollback_operation.await_args.kwargs["expected_recovery_dispatch_count"] == 0
     rebind_operation.assert_awaited_once()
     assert rebind_operation.await_args is not None

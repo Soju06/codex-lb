@@ -11657,6 +11657,231 @@ async def test_v1_responses_http_bridge_rebinds_when_a_policy_excluded_owner_can
 
 
 @pytest.mark.asyncio
+async def test_backend_responses_codex_all_turns_full_resend_fails_over_from_rate_limited_owner(
+    async_client,
+    app_instance,
+    monkeypatch,
+    caplog,
+):
+    """A modern Codex ``all_turns`` full resend must fail over when its owner is rate limited."""
+    _install_bridge_settings(monkeypatch, enabled=True)
+    owner_account_id = await _import_account(
+        async_client,
+        "acc_http_bridge_all_turns_owner",
+        "http-bridge-all-turns-owner@example.com",
+    )
+    healthy_account_id = await _import_account(
+        async_client,
+        "acc_http_bridge_all_turns_repl",
+        "http-bridge-all-turns-repl@example.com",
+    )
+    owner_account = await _get_account(owner_account_id)
+    healthy_account = await _get_account(healthy_account_id)
+    upstream = _ClosingBridgeUpstreamWebSocket()
+    served_account_ids: list[str] = []
+
+    async def fake_select_account_with_budget(self, deadline, **kwargs):
+        del self, deadline
+        preferred_account_id = cast(str | None, kwargs.get("preferred_account_id"))
+        if preferred_account_id == owner_account.id:
+            return AccountSelection(
+                account=None,
+                error_message="Rate limit exceeded. Try again in 3600s",
+                error_code=CONTINUITY_OWNER_UNAVAILABLE,
+            )
+        account = owner_account if not served_account_ids else healthy_account
+        served_account_ids.append(account.id)
+        return AccountSelection(account=account, error_message=None, error_code=None)
+
+    async def fake_ensure_fresh_with_budget(self, target, *, force=False, timeout_seconds):
+        del self, force, timeout_seconds
+        return target
+
+    async def fake_connect_responses_websocket(
+        headers,
+        access_token,
+        account_id_header,
+        *,
+        base_url=None,
+        session=None,
+    ):
+        del headers, access_token, account_id_header, base_url, session
+        return upstream
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_select_account_with_budget", fake_select_account_with_budget)
+    monkeypatch.setattr(proxy_module.ProxyService, "_ensure_fresh_with_budget", fake_ensure_fresh_with_budget)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", fake_connect_responses_websocket)
+
+    at_id = "at_01a2b1ea-ca7f-7b60-99f1-75c5fa3820c1"
+    dev_base_id = "msg_01a2b1ea-ca7f-7b60-99f1-75da225b4c76"
+    dev_tail_id = "msg_01a2b1f0-6f67-7213-a1bf-cda3342ec943"
+    user_id = "msg_01a2b1ea-ca80-7000-8000-000000000002"
+    first_input = [
+        {
+            "type": "additional_tools",
+            "id": at_id,
+            "role": "developer",
+            "tools": [{"type": "function", "name": "exec", "parameters": {"type": "object"}}],
+        },
+        {
+            "type": "message",
+            "id": dev_base_id,
+            "role": "developer",
+            "content": [{"type": "input_text", "text": "Base instructions"}],
+            "internal_chat_message_metadata_passthrough": {
+                "turn_id": "01a2b1ea-c4e4-7b13-884a-e64b56169c40",
+                "create_time": 1798281284.22,
+                "content_item_kinds": ["model.base_instructions"],
+                "content_item_metadata": [{"provenance": {"type": "harness", "hook": False}}],
+            },
+        },
+        {
+            "type": "message",
+            "id": user_id,
+            "role": "user",
+            "content": [{"type": "input_text", "text": "Run the check."}],
+            "internal_chat_message_metadata_passthrough": {
+                "turn_id": "01a2b1ea-c4e4-7b13-884a-e64b56169c40",
+                "create_time": 1798281284.3,
+            },
+        },
+        {"type": "configuration_update", "reasoning": {"effort": "disabled"}},
+        {
+            "type": "message",
+            "id": "msg_0123456789abcdef0123456789abcdef0123456789abcdef01",
+            "role": "assistant",
+            "phase": "commentary",
+            "status": "completed",
+            "content": [{"type": "output_text", "text": "Checking now.", "annotations": [], "logprobs": []}],
+        },
+        {
+            "type": "message",
+            "id": "msg_01a2b1f0-3d30-7000-8000-000000000001",
+            "role": "developer",
+            "content": [{"type": "input_text", "text": "<command_sessions>none</command_sessions>"}],
+            "internal_chat_message_metadata_passthrough": {
+                "turn_id": "01a2b1ea-c4e4-7b13-884a-e64b56169c40",
+                "create_time": 1798281650.0,
+                "content_item_kinds": ["exec.command_sessions"],
+                "content_item_metadata": [{"provenance": {"type": "harness", "hook": False}}],
+            },
+        },
+    ]
+    thread_headers = {"session_id": "session-all-turns-failover", "thread-id": "thread-all-turns-failover"}
+    first = await asyncio.wait_for(
+        async_client.post(
+            "/backend-api/codex/responses",
+            headers=thread_headers,
+            json={
+                "model": "gpt-5.1",
+                "instructions": "Return exactly OK.",
+                "input": first_input,
+                "reasoning": {"context": "all_turns", "effort": "high"},
+                "client_metadata": {"parent_turn_id": "01a2b1ea-c4fd-7500-b6c4-5d87b8e009e4"},
+                "prompt_cache_key": "http-bridge-all-turns-failover",
+            },
+        ),
+        timeout=_TEST_SYNC_TIMEOUT_SECONDS,
+    )
+    assert first.status_code == 200
+
+    service = get_proxy_service_for_app(app_instance)
+    deadline = time.monotonic() + _TEST_SYNC_TIMEOUT_SECONDS
+    owned: list[HttpBridgeSessionRecord] = []
+    while time.monotonic() < deadline:
+        async with SessionLocal() as session:
+            owned = list(
+                (
+                    await session.execute(
+                        select(HttpBridgeSessionRecord).where(HttpBridgeSessionRecord.account_id == owner_account.id)
+                    )
+                )
+                .scalars()
+                .all()
+            )
+        if owned:
+            break
+        await asyncio.sleep(0.05)
+    assert owned, "the first turn did not persist a durable bridge row"
+    async with service._http_bridge_lock:
+        service._http_bridge_sessions.clear()
+
+    pending_manifest = json.dumps(
+        {
+            "response_id": owned[0].latest_response_id,
+            "calls": {"call_89c89685648348a9abfcb231d2047026": "custom_tool_call"},
+        }
+    )
+    async with SessionLocal() as session:
+        await session.execute(
+            update(HttpBridgeSessionRecord)
+            .where(HttpBridgeSessionRecord.id == owned[0].id)
+            .values(latest_pending_tool_calls_json=pending_manifest)
+        )
+        await session.execute(
+            update(Account)
+            .where(Account.id == owner_account.id)
+            .values(status=AccountStatus.RATE_LIMITED, reset_at=int(time.time()) + 6 * 3600)
+        )
+        await session.commit()
+
+    caplog.set_level(logging.INFO, logger="app.modules.proxy.service")
+    second_input = [
+        *first_input,
+        {
+            "type": "custom_tool_call",
+            "id": "ctc_0145e50591d9c802016b2f99afa26887d2afeb2ea02bad0f2f",
+            "call_id": "call_89c89685648348a9abfcb231d2047026",
+            "name": "exec",
+            "input": "ls",
+            "status": "completed",
+        },
+        {
+            "type": "custom_tool_call_output",
+            "id": "ctco_01a2b1f0-6f60-7000-8000-000000000003",
+            "call_id": "call_89c89685648348a9abfcb231d2047026",
+            "output": [
+                {"type": "input_text", "text": "Script completed\nOutput:\n"},
+                {"type": "input_text", "text": ""},
+                {"type": "input_text", "text": "ok"},
+            ],
+        },
+        {
+            "type": "message",
+            "id": dev_tail_id,
+            "role": "developer",
+            "content": [{"type": "input_text", "text": "<current_time_reminder>now</current_time_reminder>"}],
+            "internal_chat_message_metadata_passthrough": {
+                "turn_id": "01a2b1ea-c4e4-7b13-884a-e64b56169c40",
+                "create_time": 1798281654.1,
+                "content_item_kinds": ["current_time.reminder"],
+                "content_item_metadata": [{"provenance": {"type": "tool", "namespace": "clock"}}],
+            },
+        },
+    ]
+    retry = await asyncio.wait_for(
+        async_client.post(
+            "/backend-api/codex/responses",
+            headers=thread_headers,
+            json={
+                "model": "gpt-5.1",
+                "instructions": "Return exactly OK.",
+                "input": second_input,
+                "reasoning": {"context": "all_turns", "effort": "high"},
+                "client_metadata": {"parent_turn_id": "01a2b1ea-c4fd-7500-b6c4-5d87b8e009e4"},
+                "prompt_cache_key": "http-bridge-all-turns-failover",
+            },
+        ),
+        timeout=_TEST_SYNC_TIMEOUT_SECONDS,
+    )
+    assert retry.status_code == 200, retry.text
+    replay = json.loads(upstream.sent_text[-1])
+    assert "previous_response_id" not in replay
+    assert served_account_ids[-1] == healthy_account.id
+    assert not any("owner_unavailable_replay_rejected" in record.getMessage() for record in caplog.records)
+
+
+@pytest.mark.asyncio
 async def test_v1_responses_http_bridge_keeps_policy_conflict_for_an_available_owner(
     async_client,
     app_instance,

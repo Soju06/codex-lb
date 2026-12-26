@@ -11275,7 +11275,10 @@ async def test_complete_transcript_recovery_rolls_back_ambiguous_rebind_exceptio
 
     if cancel_stage == "rollback":
         rollback_operation.side_effect = blocked_compensation
-    original_request_text = '{"type":"response.create","input":[{"type":"message"}]}'
+    # Distinct from the mocked replay body below: if compensation regressed to
+    # rebound_from_request_text=replay_text, the exact-equality assertion still
+    # fails instead of silently matching the replay body.
+    original_request_text = '{"type":"response.create","input":[{"type":"message","role":"user","content":"original"}]}'
     original_operation = _make_recovery_snapshot(
         operation_id="op-recovery-ambiguous-rebind",
         session_id="durable-recovery-ambiguous-rebind",

@@ -2466,6 +2466,75 @@ async def test_complete_transcript_rollback_restores_original_request_body(
 
 
 @pytest.mark.asyncio
+async def test_coordinator_rollback_forwards_rebound_request_body(
+    async_session_factory: Callable[[], AsyncSession],
+) -> None:
+    """The coordinator wrapper forwards ``rebound_from_request_text``.
+
+    The recovery reader calls ``rollback_operation_before_dispatch`` through
+    the coordinator (not the repository), so the wrapper must accept the
+    pre-rebound body and pass it to the repository; otherwise the durable
+    rollback restores identities without the original body.
+    """
+    session = async_session_factory()
+    try:
+        repository = DurableBridgeRepository(session)
+        claim = await _claim(repository, instance_id="inst-coordinator-body", session_key_value="sid-coordinator-body")
+        fingerprint = durable_bridge_hash("coordinator-body")
+        operation_id = durable_bridge_operation_id(claim.id, fingerprint)
+        original_body = '{"type":"response.create","input":"original"}'
+        replay_body = '{"type":"response.create","input":"recovery replay"}'
+        operation = await repository.record_operation(
+            operation_id=operation_id,
+            session_id=claim.id,
+            instance_id="inst-coordinator-body",
+            owner_epoch=claim.owner_epoch,
+            request_fingerprint=fingerprint,
+            account_id="account-coordinator-body",
+            model="gpt-5.6",
+            parent_response_id="resp-parent",
+            request_text=original_body,
+        )
+        assert operation is not None and operation.created is True
+
+        rebound = await repository.rebind_operation_for_complete_transcript(
+            operation_id=operation_id,
+            session_id=claim.id,
+            instance_id="inst-coordinator-body",
+            owner_epoch=claim.owner_epoch,
+            account_id="account-recovery",
+            model="gpt-5.7",
+            request_text=replay_body,
+            expected_recovery_dispatch_count=0,
+        )
+        assert rebound is not None and rebound.rebound is True
+
+        coordinator = DurableBridgeSessionCoordinator(async_session_factory)
+        assert await coordinator.rollback_operation_before_dispatch(
+            operation_id=operation_id,
+            session_id=claim.id,
+            instance_id="inst-coordinator-body",
+            owner_epoch=claim.owner_epoch,
+            restore_rebound=True,
+            rebound_from_session_id=rebound.rebound_from_session_id,
+            rebound_from_account_id=rebound.rebound_from_account_id,
+            rebound_from_model=rebound.rebound_from_model,
+            rebound_from_parent_response_id=rebound.rebound_from_parent_response_id,
+            rebound_from_request_text=rebound.rebound_from_request_text,
+            expected_recovery_dispatch_count=0,
+        )
+        restored = await repository.get_operation(operation_id=operation_id)
+        assert restored is not None
+        assert restored.state == "failed"
+        assert restored.recovery_dispatch_count == 0
+        assert restored.request_text == original_body
+        assert restored.account_id == "account-coordinator-body"
+        assert restored.model == "gpt-5.6"
+    finally:
+        await session.close()
+
+
+@pytest.mark.asyncio
 async def test_durable_bridge_presence_query_includes_chunk_table(
     async_session_factory: Callable[[], AsyncSession],
 ) -> None:

@@ -201,6 +201,8 @@ class _FakeUpstreamMessage:
         close_code: int | None = None,
         error: str | None = None,
         error_code: str | None = None,
+        close_frame_received: bool = False,
+        transport_ended: bool = False,
     ) -> None:
         self.kind = kind
         self.text = text
@@ -208,6 +210,8 @@ class _FakeUpstreamMessage:
         self.close_code = close_code
         self.error = error
         self.error_code = error_code
+        self.close_frame_received = close_frame_received
+        self.transport_ended = transport_ended
 
 
 class _FakeUpstreamWebSocket:
@@ -20211,3 +20215,77 @@ def test_backend_responses_websocket_preserves_developer_messages_in_non_lite_pr
     assert sent_payloads[0]["input"] == [reference_developer]
     assert sent_payloads[1]["previous_response_id"] == "resp_nonlite_prewarm"
     assert sent_payloads[1]["input"] == [question_user]
+
+
+@pytest.mark.parametrize("path", ["/backend-api/codex/responses", "/v1/responses"])
+@pytest.mark.parametrize(
+    ("ending", "penalized"),
+    [
+        (_FakeUpstreamMessage("error", error="no close frame received or sent", transport_ended=True), False),
+        (_FakeUpstreamMessage("close", close_code=1006, transport_ended=True), False),
+        (_FakeUpstreamMessage("close", close_code=1000, transport_ended=True), False),
+        (_FakeUpstreamMessage("close", close_code=1011, close_frame_received=True, transport_ended=True), True),
+        (_FakeUpstreamMessage("error", error="protocol error"), True),
+    ],
+    ids=["no-close-frame", "synthetic-1006", "eof-1000", "upstream-1011", "protocol-error"],
+)
+def test_direct_websocket_frameless_drop_after_output_is_account_neutral(
+    app_instance, monkeypatch, path, ending, penalized
+):
+    created = {"type": "response.created", "response": {"id": "resp_ws_drop", "status": "in_progress"}}
+    delta = {"type": "response.output_text.delta", "response_id": "resp_ws_drop", "delta": "hi"}
+    upstream = _FakeUpstreamWebSocket(
+        [
+            _FakeUpstreamMessage("text", text=json.dumps(created)),
+            _FakeUpstreamMessage("text", text=json.dumps(delta)),
+            ending,
+        ]
+    )
+    stream_errors: list[str] = []
+    connects: list[str] = []
+    log_calls: list[dict[str, object]] = []
+
+    class _FakeSettingsCache:
+        async def get(self):
+            return _websocket_settings()
+
+    async def allow_firewall(_websocket):
+        return None
+
+    async def allow_proxy_api_key(_authorization: str | None, *, request: object | None = None):
+        return None
+
+    async def fake_connect_proxy_websocket(self, headers, **_kwargs):
+        del self, headers
+        connects.append("acct_ws_drop")
+        # Account-health writes only happen for real ``Account`` rows.
+        return Account(id="acct_ws_drop"), upstream
+
+    async def spy_handle_stream_error(self, account, error, code, *args, **kwargs):
+        del self, account, error, args, kwargs
+        stream_errors.append(code)
+
+    async def fake_write_request_log(self, **kwargs):
+        del self
+        log_calls.append(kwargs)
+
+    monkeypatch.setattr(proxy_api_module, "_websocket_firewall_denial_response", allow_firewall)
+    monkeypatch.setattr(proxy_api_module, "validate_proxy_api_key_authorization", allow_proxy_api_key)
+    monkeypatch.setattr(proxy_module, "get_settings_cache", lambda: _FakeSettingsCache())
+    monkeypatch.setattr(proxy_module.ProxyService, "_connect_proxy_websocket", fake_connect_proxy_websocket)
+    monkeypatch.setattr(proxy_module.ProxyService, "_handle_stream_error", spy_handle_stream_error)
+    monkeypatch.setattr(proxy_module.ProxyService, "_write_request_log", fake_write_request_log)
+
+    request = {"type": "response.create", "model": "gpt-5.4", "instructions": "", "input": [], "stream": True}
+    with TestClient(app_instance) as client:
+        with client.websocket_connect(path) as websocket:
+            websocket.send_text(json.dumps(request))
+            events = [json.loads(websocket.receive_text())]
+            while events[-1]["type"] not in ("response.failed", "error"):
+                events.append(json.loads(websocket.receive_text()))
+
+    assert events[-1]["response"]["error"]["code"] == "stream_incomplete"
+    assert [call["error_code"] for call in log_calls] == ["stream_incomplete"]
+    assert connects == ["acct_ws_drop"]
+    assert len(upstream.sent_text) == 1
+    assert stream_errors == (["stream_incomplete"] if penalized else [])

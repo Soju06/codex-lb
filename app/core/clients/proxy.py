@@ -3110,6 +3110,17 @@ async def _open_upstream_websocket(
             await circuit_breaker.release_half_open_probe()
 
 
+def _log_upstream_websocket_close(websocket: Any, message: Any) -> None:
+    """Keep the close code of a socket that ended before a terminal response event."""
+    data = message.data
+    close_code = data if isinstance(data, int) else getattr(websocket, "close_code", None)
+    logger.warning(
+        "upstream_websocket_closed_without_terminal request_id=%s close_code=%s",
+        get_request_id(),
+        close_code,
+    )
+
+
 async def _stream_websocket_events(
     websocket: aiohttp.ClientWebSocketResponse,
     *,
@@ -3141,6 +3152,7 @@ async def _stream_websocket_events(
             raise StreamIdleTimeoutError() from exc
 
         if message.type in {aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSING, aiohttp.WSMsgType.CLOSED}:
+            _log_upstream_websocket_close(websocket, message)
             break
         if message.type == aiohttp.WSMsgType.ERROR:
             exc = websocket.exception()
@@ -3202,6 +3214,7 @@ async def _stream_codex_websocket_events(
             raise StreamIdleTimeoutError() from exc
 
         if msg.type in (aiohttp.WSMsgType.CLOSE, aiohttp.WSMsgType.CLOSING, aiohttp.WSMsgType.CLOSED):
+            _log_upstream_websocket_close(websocket, msg)
             break
         if msg.type == aiohttp.WSMsgType.ERROR:
             exc = websocket.exception()

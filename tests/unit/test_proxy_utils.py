@@ -14983,6 +14983,38 @@ async def test_stream_responses_uses_websocket_upstream_in_auto_mode_for_preferr
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("iterator_name", ["_stream_websocket_events", "_stream_codex_websocket_events"])
+@pytest.mark.parametrize(
+    ("close_message", "socket_close_code", "expected"),
+    [
+        (_WsMessage(proxy_module.aiohttp.WSMsgType.CLOSE, 1011), 1011, "close_code=1011"),
+        (_WsMessage(proxy_module.aiohttp.WSMsgType.CLOSED), 1006, "close_code=1006"),
+        (_WsMessage(proxy_module.aiohttp.WSMsgType.CLOSED), None, "close_code=None"),
+    ],
+    ids=["close-frame", "abnormal", "unknown"],
+)
+async def test_upstream_websocket_stream_logs_close_code_without_terminal_event(
+    caplog, iterator_name, close_message, socket_close_code, expected
+):
+    websocket = _WsResponse([close_message])
+    setattr(websocket, "close_code", socket_close_code)
+    iterator = getattr(proxy_module, iterator_name)
+
+    with caplog.at_level(logging.WARNING, logger=proxy_module.__name__):
+        events = [
+            event
+            async for event in iterator(
+                websocket, idle_timeout_seconds=5.0, total_timeout_seconds=None, max_event_bytes=1024
+            )
+        ]
+
+    assert events == []
+    messages = [record.getMessage() for record in caplog.records if "upstream_websocket_closed" in record.getMessage()]
+    assert len(messages) == 1
+    assert messages[0].endswith(expected)
+
+
+@pytest.mark.asyncio
 async def test_stream_responses_websocket_emits_incomplete_when_upstream_closes_without_terminal(monkeypatch):
     class Settings:
         upstream_base_url = "https://chatgpt.com/backend-api"

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import re
 from datetime import datetime, timezone
 from pathlib import Path
@@ -10,7 +11,8 @@ from app.db.sqlite_utils import sqlite_connection
 def _numbered_backups(source: Path) -> list[tuple[str, int, Path]]:
     backups = []
     for path in source.parent.glob(f"{source.stem}.pre-migrate-*{source.suffix}"):
-        match = re.search(r"\.pre-migrate-(\d{8}T\d{6}Z)(?:-(\d+))?(?=\.|$)", path.name)
+        name = path.name[len(source.stem) : len(path.name) - len(source.suffix)]
+        match = re.fullmatch(r"\.pre-migrate-(\d{8}T\d{6}Z)(?:-(\d+))?", name)
         if match and path.is_file():
             backups.append((match[1], int(match[2] or 0), path))
     # Plain name order would put "-1" before the first backup of that second.
@@ -24,7 +26,7 @@ def _next_backup_path(source: Path, timestamp: datetime) -> Path:
     while True:
         suffix = f"-{sequence}" if sequence else ""
         candidate = source.with_name(f"{source.stem}.pre-migrate-{stamp}{suffix}{source.suffix}")
-        if not candidate.exists():
+        if not os.path.lexists(candidate):
             return candidate
         sequence += 1
 

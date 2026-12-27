@@ -1969,8 +1969,9 @@ def test_create_sqlite_pre_migration_backup_rotates_old_files(tmp_path: Path) ->
         assert not Path(f"{backup}-wal").exists()
 
 
-def test_create_sqlite_pre_migration_backup_keeps_the_newest_of_one_second(tmp_path: Path) -> None:
-    db_path = tmp_path / "store.db"
+@pytest.mark.parametrize("stem", ["store", "store.pre-migrate-20260213T120000Z"])
+def test_create_sqlite_pre_migration_backup_keeps_the_newest_of_one_second(tmp_path: Path, stem: str) -> None:
+    db_path = tmp_path / f"{stem}.db"
     with sqlite3.connect(db_path) as conn:
         conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY)")
     now = datetime(2026, 2, 13, 12, 0, 0, tzinfo=timezone.utc)
@@ -1983,7 +1984,7 @@ def test_create_sqlite_pre_migration_backup_keeps_the_newest_of_one_second(tmp_p
         assert list_sqlite_pre_migration_backups(db_path) == created[-2:]
 
     # Something else at the next name is skipped, not opened.
-    taken = created[-1].with_name("store.pre-migrate-20260213T120000Z-14.db")
+    taken = created[-1].with_name(f"{stem}.pre-migrate-20260213T120000Z-14.db")
     taken.mkdir()
     created.append(create_sqlite_pre_migration_backup(db_path, max_files=2, now=now))
     assert created[-1].name.endswith("-15.db")

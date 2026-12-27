@@ -219,11 +219,13 @@ def test_clean_upstream_close_during_preparation_defers_one_prepared_request(app
     """A reader completion during B preparation still replays A before B."""
 
     first = _SequencedUpstreamWebSocket([])
+    created_a, completed_a = _completed_first_turn_upstream_batch("resp_A")
     second = _SequencedUpstreamWebSocket(
         [],
         deferred_message_batches=[
-            _completed_first_turn_upstream_batch("resp_A"),
-            _completed_first_turn_upstream_batch("resp_B"),
+            [created_a],
+            # Withhold A's completion until B is sent. A's creation alone must release the gate.
+            [completed_a, *_completed_first_turn_upstream_batch("resp_B")],
         ],
     )
     fixture = _IdleSocketFixture(monkeypatch, [first, second], limited=True)
@@ -271,7 +273,9 @@ def test_clean_upstream_close_during_preparation_defers_one_prepared_request(app
         for _ in range(12):
             event = websocket.receive_json()
             events.append(event.get("type"))
-            if event.get("type") in {"error", "response.failed", "response.completed", "response.incomplete"}:
+            if event.get("type") in {"error", "response.failed", "response.incomplete"}:
+                pytest.fail(f"Unexpected terminal event: {event}")
+            if event.get("type") == "response.completed":
                 return
         pytest.fail("No terminal event")
 

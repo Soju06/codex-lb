@@ -7371,6 +7371,41 @@ def test_backend_responses_websocket_trims_replayed_tool_call_items_with_previou
     assert sent_payload["input"] == expected_input
 
 
+@pytest.mark.parametrize("route", ["/backend-api/codex/responses", "/v1/responses"])
+def test_websocket_preserves_visualization_state_on_explicit_followup(app_instance, monkeypatch, route):
+    upstream = _SequencedUpstreamWebSocket(
+        [],
+        deferred_message_batches=[
+            _websocket_response_batch("resp_visual_1"),
+            _websocket_response_batch("resp_visual_2"),
+        ],
+    )
+    account = SimpleNamespace(id="acct_ws_visualization", security_work_authorized=False)
+    _install_pinned_websocket(monkeypatch, account=account, upstreams=lambda: upstream)
+
+    call_id = "visualization_state_example"
+    items = [
+        {"type": "function_call", "name": "untrusted_input", "call_id": call_id, "arguments": "{}"},
+        {"type": "function_call_output", "call_id": call_id, "output": "{}"},
+        {"role": "user", "content": [{"type": "input_text", "text": "continue"}]},
+    ]
+    first = _websocket_response_create("start")
+    with TestClient(app_instance) as client, client.websocket_connect(route) as websocket:
+        websocket.send_json(first)
+        assert websocket.receive_json()["type"] == "response.created"
+        completed = websocket.receive_json()
+        assert completed["type"] == "response.completed"
+        anchor = completed["response"]["id"]
+        websocket.send_json({**first, "previous_response_id": anchor, "input": items})
+        assert websocket.receive_json()["type"] == "response.created"
+        assert websocket.receive_json()["type"] == "response.completed"
+
+    assert len(upstream.sent_text) == 2
+    followup = json.loads(upstream.sent_text[1])
+    assert followup["previous_response_id"] == anchor
+    assert followup["input"] == items
+
+
 def test_backend_responses_websocket_session_anchor_trims_replayed_completed_outputs(
     app_instance,
     monkeypatch,

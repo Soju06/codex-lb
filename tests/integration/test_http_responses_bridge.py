@@ -7393,6 +7393,40 @@ async def test_v1_responses_http_bridge_injected_interrupted_outputs_update_stor
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("route", ["/backend-api/codex/responses", "/v1/responses"])
+async def test_http_bridge_preserves_visualization_state_on_explicit_followup(async_client, monkeypatch, route):
+    _install_bridge_settings(monkeypatch, enabled=True)
+    account_id = await _import_account(async_client, "acc_bridge_visualization", "visualization@example.com")
+    upstream = _FakeBridgeUpstreamWebSocket()
+    _install_bridge_account_upstream(monkeypatch, account=await _get_account(account_id), upstream=upstream)
+
+    payload = {
+        "model": "gpt-5.1",
+        "instructions": "Return OK.",
+        "input": "start",
+        "stream": True,
+        "prompt_cache_key": "bridge-visualization",
+    }
+    first = await _collect_sse_events(async_client, route, json_body=payload)
+    assert first[-1]["type"] == "response.completed"
+    anchor = first[-1]["response"]["id"]
+    call_id = "visualization_state_example"
+    items = [
+        {"type": "function_call", "id": "fc_visual", "name": "untrusted_input", "call_id": call_id, "arguments": "{}"},
+        {"type": "function_call_output", "id": "fco_visual", "call_id": call_id, "output": "{}"},
+        {"role": "user", "content": [{"type": "input_text", "text": "continue"}]},
+    ]
+    second = await _collect_sse_events(
+        async_client, route, json_body={**payload, "previous_response_id": anchor, "input": items}
+    )
+    assert second[-1]["type"] == "response.completed"
+    assert len(upstream.sent_text) == 2
+    followup = json.loads(upstream.sent_text[1])
+    assert followup["previous_response_id"] == anchor
+    assert followup["input"] == items
+
+
+@pytest.mark.asyncio
 async def test_v1_responses_http_bridge_trims_replayed_apply_patch_previous_response_prefix(
     async_client,
     monkeypatch,

@@ -56668,6 +56668,39 @@ def test_prepare_response_bridge_request_state_dedupes_replayed_previous_respons
     assert upstream_input[2]["content"] == [{"type": "output_text", "text": "Process exited with code 0"}]
 
 
+@pytest.mark.parametrize(
+    "trim",
+    [
+        proxy_service._trim_http_bridge_previous_response_input_items,
+        proxy_service._trim_websocket_previous_response_input_items,
+    ],
+)
+@pytest.mark.parametrize(
+    ("name", "call_id", "output_id", "output_type", "retain_call"),
+    [
+        ("untrusted_input", "visualization_state_a", "visualization_state_a", "function_call_output", True),
+        ("untrusted_input", "visualization_state_a", "visualization_state_b", "function_call_output", False),
+        ("lookup", "visualization_state_a", "visualization_state_a", "function_call_output", False),
+        ("untrusted_input", "call_a", "call_a", "function_call_output", False),
+        ("untrusted_input", "visualization_state_a", "visualization_state_a", "custom_tool_call_output", False),
+    ],
+)
+def test_trim_only_retains_matched_visualization_call_after_replay(
+    trim: Callable[[list[JsonValue]], list[JsonValue]],
+    name: str,
+    call_id: str,
+    output_id: str,
+    output_type: str,
+    retain_call: bool,
+) -> None:
+    items: list[JsonValue] = [
+        {"type": "reasoning", "id": "rs_previous", "summary": []},
+        {"type": "function_call", "id": "fc_test", "name": name, "call_id": call_id, "arguments": "{}"},
+        {"type": output_type, "call_id": output_id, "output": "{}"},
+    ]
+    assert trim(items) == (items[1:] if retain_call else items[2:])
+
+
 def test_trim_websocket_previous_response_input_items_handles_apply_patch_replay():
     input_items: list[JsonValue] = [
         {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "patching"}]},

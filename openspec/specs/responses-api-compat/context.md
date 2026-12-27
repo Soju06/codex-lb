@@ -303,6 +303,14 @@ does not make the payload portable: unavailable-owner fallback and retirement
 cannot move that original body to another account. Account-neutral recovery
 retains its separate eligibility and projection rules.
 
+## Client visualization state on explicit follow-ups
+
+Codex Desktop can send `[untrusted_input call, function output, user message]`
+with a new `visualization_state_…` call ID. The previous response has no such
+call, so forwarding only the output and message causes an unmatched-output
+error. The [trim boundary](spec.md#requirement-explicit-continuations-preserve-client-visualization-state)
+keeps that pair together without resending ordinary calls or earlier reasoning.
+
 ## Previous-response replay owner fencing
 
 Removing a stale continuation anchor does not make every retained body

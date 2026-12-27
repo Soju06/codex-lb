@@ -2406,7 +2406,25 @@ def _trim_http_bridge_previous_response_input_items(input_items: list[JsonValue]
         return replay_safe_input_items
     if not _http_bridge_tool_search_pairs_are_self_contained(input_items, first_output_index):
         return replay_safe_input_items
-    return replay_safe_input_items[first_output_index:]
+    return _trim_replayed_prefix(replay_safe_input_items, first_output_index)
+
+
+def _trim_replayed_prefix(items: list[JsonValue], first_output_index: int) -> list[JsonValue]:
+    # Codex Desktop supplies this pair on the new turn, not in the anchored response.
+    call = items[first_output_index - 1]
+    output = items[first_output_index]
+    if (
+        isinstance(call, dict)
+        and call.get("type") == "function_call"
+        and call.get("name") == "untrusted_input"
+        and isinstance(call_id := call.get("call_id"), str)
+        and call_id.startswith("visualization_state_")
+        and isinstance(output, dict)
+        and output.get("type") == "function_call_output"
+        and output.get("call_id") == call_id
+    ):
+        return items[first_output_index - 1 :]
+    return items[first_output_index:]
 
 
 def _http_bridge_tool_search_pairs_are_self_contained(

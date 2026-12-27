@@ -204,6 +204,7 @@ from app.modules.proxy._service.http_bridge.helpers import (
 )
 from app.modules.proxy._service.http_bridge.helpers import (
     _http_bridge_should_attempt_local_previous_response_recovery,  # noqa: F401
+    _trim_replayed_prefix,
 )
 from app.modules.proxy._service.http_bridge.helpers import (
     _http_bridge_should_attempt_soft_affinity_reroute as _http_bridge_should_attempt_soft_affinity_reroute,
@@ -2534,7 +2535,7 @@ def _trim_websocket_previous_response_input_items(input_items: list[JsonValue]) 
         return replay_safe_input_items
     if not _websocket_tool_search_pairs_are_self_contained(input_items, first_output_index):
         return replay_safe_input_items
-    return replay_safe_input_items[first_output_index:]
+    return _trim_replayed_prefix(replay_safe_input_items, first_output_index)
 
 
 def _sanitize_websocket_previous_response_input_items(input_items: list[JsonValue]) -> list[JsonValue]:

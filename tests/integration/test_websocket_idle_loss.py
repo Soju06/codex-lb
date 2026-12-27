@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
+import time
 from collections import deque
 
 import pytest
@@ -136,6 +137,171 @@ def _complete(websocket, payload, expected):
     websocket.send_json(payload)
     events, disconnect = _receive_until_terminal(websocket)
     assert _assert_ws_single_response_lifecycle_completed(events, disconnect) == expected
+
+
+def _first_upstream_send_event(upstream):
+    sent = threading.Event()
+    original_send_text = upstream.send_text
+
+    async def send_text(text):
+        await original_send_text(text)
+        sent.set()
+
+    upstream.send_text = send_text
+    return sent
+
+
+@pytest.mark.parametrize("close_early", [False, True], ids=["ordered", "B_waiting_when_A_closes"])
+def test_clean_upstream_close_replays_before_queued_response_create(app_instance, monkeypatch, close_early):
+    """A queued turn survives the clean-close replay boundary exactly once."""
+
+    first = _SequencedUpstreamWebSocket([])
+    second = _SequencedUpstreamWebSocket(
+        [],
+        deferred_message_batches=[
+            _completed_first_turn_upstream_batch("resp_A"),
+            _completed_first_turn_upstream_batch("resp_B"),
+        ],
+    )
+    fixture = _IdleSocketFixture(monkeypatch, [first, second])
+    first_send = _first_upstream_send_event(first)
+    original_admit = proxy_module.ProxyService._acquire_request_state_response_create_admission
+    waiting = threading.Event()
+    gate_states: list[bool] = []
+
+    async def admit(service, state, **kwargs):
+        gate_states.append(kwargs["response_create_gate"].locked())
+        if len(gate_states) == 2:
+            waiting.set()
+        return await original_admit(service, state, **kwargs)
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_acquire_request_state_response_create_admission", admit)
+
+    events: list[tuple[str | None, str | None, str | None]] = []
+
+    def read_terminal(websocket, start):
+        for _ in range(12):
+            event = websocket.receive_json()
+            response = event.get("response") or {}
+            error = response.get("error") or event.get("error") or {}
+            events.append((event.get("type"), response.get("id"), error.get("code")))
+            if event.get("type") in {"error", "response.failed", "response.completed", "response.incomplete"}:
+                return
+        pytest.fail(f"No terminal event after {time.monotonic() - start:.3f}s")
+
+    with TestClient(app_instance) as client:
+        assert client.portal is not None
+        client.portal.call(fixture.prepare)
+        with client.websocket_connect(_PATH, headers=fixture.headers()) as websocket:
+            websocket.send_json(_create([_FIRST]))
+            assert first_send.wait(10)
+            assert len(first.sent_text) == 1
+            if close_early:
+                websocket.send_json(_create([_DELTA]))
+                assert waiting.wait(4)
+                assert gate_states == [False, True]
+            start = time.monotonic()
+            client.portal.call(first._messages.put_nowait, _FakeUpstreamMessage(kind="close", close_code=1000))
+            read_terminal(websocket, start)
+            if not close_early:
+                websocket.send_json(_create([_DELTA]))
+            read_terminal(websocket, start)
+
+    assert [event_id for event_type, event_id, _error in events if event_type == "response.completed"] == [
+        "resp_A",
+        "resp_B",
+    ]
+    sent_payloads = [json.loads(text) for text in second.sent_text]
+    assert [payload["input"] for payload in sent_payloads] == [[_FIRST], [_DELTA]]
+
+
+def test_clean_upstream_close_during_preparation_defers_one_prepared_request(app_instance, monkeypatch):
+    """A reader completion during B preparation still replays A before B."""
+
+    first = _SequencedUpstreamWebSocket([])
+    created_a, completed_a = _completed_first_turn_upstream_batch("resp_A")
+    second = _SequencedUpstreamWebSocket(
+        [],
+        deferred_message_batches=[
+            [created_a],
+            # Withhold A's completion until B is sent. A's creation alone must release the gate.
+            [completed_a, *_completed_first_turn_upstream_batch("resp_B")],
+        ],
+    )
+    fixture = _IdleSocketFixture(monkeypatch, [first, second], limited=True)
+    first_send = _first_upstream_send_event(first)
+    original_prepare = proxy_module.ProxyService._prepare_websocket_response_create_request
+    original_admit = proxy_module.ProxyService._acquire_request_state_response_create_admission
+    preparing = threading.Event()
+    replay_ready = threading.Event()
+    prepare_resume = asyncio.Event()
+    prepare_calls = 0
+    prepared_states = []
+    reservation_ids: list[str | None] = []
+    gate_states: list[bool] = []
+
+    async def prepare(service, *args, **kwargs):
+        nonlocal prepare_calls
+        result = await original_prepare(service, *args, **kwargs)
+        prepare_calls += 1
+        prepared_states.append(result.request_state)
+        reservation = result.request_state.api_key_reservation
+        reservation_ids.append(reservation.reservation_id if reservation is not None else None)
+        if prepare_calls == 2:
+            preparing.set()
+            await prepare_resume.wait()
+        return result
+
+    async def admit(service, state, **kwargs):
+        gate_states.append(kwargs["response_create_gate"].locked())
+        return await original_admit(service, state, **kwargs)
+
+    original_relay = proxy_module.ProxyService._relay_upstream_websocket_messages
+
+    async def relay(service, websocket, upstream, **kwargs):
+        await original_relay(service, websocket, upstream, **kwargs)
+        if upstream is first:
+            replay_ready.set()
+
+    monkeypatch.setattr(proxy_module.ProxyService, "_prepare_websocket_response_create_request", prepare)
+    monkeypatch.setattr(proxy_module.ProxyService, "_acquire_request_state_response_create_admission", admit)
+    monkeypatch.setattr(proxy_module.ProxyService, "_relay_upstream_websocket_messages", relay)
+
+    events: list[str] = []
+
+    def read_terminal(websocket):
+        for _ in range(12):
+            event = websocket.receive_json()
+            events.append(event.get("type"))
+            if event.get("type") in {"error", "response.failed", "response.incomplete"}:
+                pytest.fail(f"Unexpected terminal event: {event}")
+            if event.get("type") == "response.completed":
+                return
+        pytest.fail("No terminal event")
+
+    with TestClient(app_instance) as client:
+        assert client.portal is not None
+        client.portal.call(fixture.prepare)
+        with client.websocket_connect(_PATH, headers=fixture.headers()) as websocket:
+            websocket.send_json(_create([_FIRST]))
+            assert first_send.wait(10)
+            assert len(first.sent_text) == 1
+            websocket.send_json(_create([_DELTA]))
+            assert preparing.wait(4)
+            client.portal.call(first._messages.put_nowait, _FakeUpstreamMessage(kind="close", close_code=1000))
+            assert replay_ready.wait(4)
+            client.portal.call(prepare_resume.set)
+            read_terminal(websocket)
+            read_terminal(websocket)
+
+    assert prepare_calls == 2
+    assert len({state.request_id for state in prepared_states}) == 2
+    assert all(reservation_id is not None for reservation_id in reservation_ids)
+    assert len(set(reservation_ids)) == 2
+    assert gate_states == [False, False]
+    assert events.count("response.completed") == 2
+    sent_payloads = [json.loads(text) for text in second.sent_text]
+    assert [payload["input"] for payload in sent_payloads] == [[_FIRST], [_DELTA]]
 
 
 @pytest.mark.parametrize("ending", ["close", "error"])

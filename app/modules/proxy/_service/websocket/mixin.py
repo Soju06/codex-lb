@@ -1385,6 +1385,12 @@ async def _process_upstream_websocket_transport_end(
     # already-sent response.create was accepted. Keep it account-neutral and
     # terminal: replay here could duplicate work, billing, or tool side effects.
     account_neutral = is_account_neutral_websocket_error_code(message_error_code)
+    # An ending without an upstream close frame is transport evidence, not
+    # account evidence. It only skips the health write; replay is unchanged.
+    frameless_drop = getattr(message, "transport_ended", False) and _facade()._is_account_neutral_transport_drop(
+        message.close_code,
+        close_frame_received=getattr(message, "close_frame_received", False),
+    )
     if account_neutral or payload_too_large_close:
         if any(state.last_downstream_sequence_number is not None for state in reader_owned):
             replay_refusal_reasons.append("sequenced_downstream_frame")
@@ -1448,7 +1454,7 @@ async def _process_upstream_websocket_transport_end(
         client_send_lock=client_send_lock,
         response_create_gate=response_create_gate,
         downstream_activity=downstream_activity,
-        penalize_account=not account_neutral and not payload_too_large_close,
+        penalize_account=not account_neutral and not payload_too_large_close and not frameless_drop,
         suppress_sequenced_downstream_errors=sequenced_downstream_replay_refused,
     )
     # A terminal receive can race the outer session cleanup, especially when

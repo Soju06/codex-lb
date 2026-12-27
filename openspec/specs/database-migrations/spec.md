@@ -230,6 +230,16 @@ sidecar WAL file.
 - **THEN** those rows are queryable from the backup database
 - **AND** the backup passes SQLite integrity checking
 
+### Requirement: SQLite pre-migration backup rotation removes the oldest first
+
+Rotation MUST order backups by timestamp and then by numeric sequence suffix, where a name without a suffix is the first of its second. It MUST NOT remove the backup it has just created, even when existing backups carry later timestamps, and a new backup MUST NOT take a sequence number at or below one already present for its second.
+
+#### Scenario: Several backups in one second
+
+- **GIVEN** more backups were created in one second than the retention limit allows
+- **WHEN** rotation runs
+- **THEN** the most recently created backups are kept
+
 ### Requirement: Online migration revision progress
 
 Online upgrades MUST log each revision and direction before execution and its elapsed seconds on completion or failure. Progress MUST omit SQL, parameters, DSNs, revision descriptions and exception text. CLI upgrades MUST use configured text or JSON output. Completion MUST NOT claim transaction commit. Failures MUST propagate and prevent later revisions. No-op upgrades MUST omit execution events.

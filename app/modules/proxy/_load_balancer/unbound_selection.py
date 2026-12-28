@@ -178,6 +178,7 @@ async def run_unbound_selection_path(
                 account_map,
                 required_account_id,
                 check_owner_pool=request.owner_restricted_selection and allow_usage_exhaustion_error,
+                weekly_exhaustion_states=selection_inputs.weekly_exhaustion_states,
                 now=selection_now,
             )
             effective_routing_costs = (

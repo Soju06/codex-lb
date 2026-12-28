@@ -98,6 +98,9 @@ class SelectionInputsProtocol(Protocol):
     def weekly_used(self, account_id: str) -> float | None: ...
 
     @property
+    def weekly_exhaustion_states(self) -> list[AccountState] | None: ...
+
+    @property
     def accounts(self) -> list[Account]: ...
 
     @property
@@ -377,6 +380,7 @@ def _scope_required_account(
     required_account_id: str | None,
     *,
     check_owner_pool: bool,
+    weekly_exhaustion_states: list[AccountState] | None,
     now: float,
 ) -> tuple[list[AccountState], dict[str, Account], list[AccountState]]:
     """Narrow dispatch to the owner while retaining the eligible pool for quota evidence."""
@@ -385,12 +389,12 @@ def _scope_required_account(
     pinned = [state for state in states if state.account_id == required_account_id]
     # A configured single account defines its own pool. A continuity pin
     # restricts dispatch only, and must itself have usable quota evidence.
-    if not check_owner_pool:
-        quota_states = pinned
-    elif not pinned or pinned[0].blocks_routing or pool_usage_exhaustion(pinned, current=now) is None:
-        quota_states = []
-    else:
-        quota_states = states
+    quota_states = pinned
+    if check_owner_pool:
+        quota_states = weekly_exhaustion_states or states
+        owner = next((state for state in quota_states if state.account_id == required_account_id), None)
+        if owner is None or owner.blocks_routing or pool_usage_exhaustion([owner], current=now) is None:
+            quota_states = []
     return (
         pinned,
         {required_account_id: account_map[required_account_id]} if required_account_id in account_map else {},
@@ -911,6 +915,7 @@ async def run_sticky_selection_path(
                 account_map,
                 required_account_id,
                 check_owner_pool=request.owner_restricted_selection and allow_usage_exhaustion_error,
+                weekly_exhaustion_states=selection_inputs.weekly_exhaustion_states,
                 now=owner._clock.time(),
             )
             effective_routing_costs = (

@@ -75,6 +75,7 @@ from app.modules.proxy._service.http_bridge.helpers import (
     _release_http_bridge_unanchored_handoff,
     _reserve_http_bridge_unanchored_handoff,
 )
+from app.modules.proxy.account_cache import get_account_selection_cache
 from app.modules.proxy.affinity import _codex_session_selection_key
 from app.modules.proxy.durable_bridge_repository import DurableBridgeRepository, durable_bridge_hash
 from app.modules.proxy.http_bridge_event_batcher import TerminalOperationEventAppendResult
@@ -9787,7 +9788,56 @@ async def test_backend_responses_http_bridge_startup_error_omits_turn_state_head
     assert "x-codex-turn-state" not in response.headers
 
 
-async def _seed_exhausted_owner_and_peer(async_client) -> tuple[str, int]:
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/v1/responses", "/backend-api/codex/responses"])
+async def test_http_bridge_bound_replay_reports_pool_exhaustion(async_client, app_instance, monkeypatch, path):
+    _install_bridge_settings_with_limits(monkeypatch, enabled=True, instance_id=socket.gethostname())
+    owner = await _import_account(async_client, "quota-replay", "quota-replay@example.com")
+    reset_at = int(time.time()) + 3600
+
+    class ExhaustedBeforeReplay(_PrecreatedCloseUpstreamWebSocket):
+        async def send_text(self, text: str) -> None:
+            async with SessionLocal() as session:
+                await session.execute(
+                    update(Account)
+                    .where(Account.id == owner)
+                    .values(status=AccountStatus.QUOTA_EXCEEDED, reset_at=reset_at)
+                )
+                await UsageRepository(session).add_entry(
+                    owner, 100.0, window="primary", window_minutes=300, reset_at=reset_at
+                )
+            get_account_selection_cache().invalidate(propagate=False)
+            await super().send_text(text)
+
+    upstream = ExhaustedBeforeReplay(close_code=1000)
+    connect = AsyncMock(return_value=upstream)
+    monkeypatch.setattr(proxy_module, "connect_responses_websocket", connect)
+    response = await asyncio.wait_for(
+        async_client.post(
+            path,
+            json={
+                "model": "gpt-5.1",
+                "instructions": "Return OK",
+                "input": [{"type": "reasoning", "id": "rs_bound", "summary": []}, {"role": "user", "content": "hello"}],
+                "stream": True,
+                "prompt_cache_key": "quota-replay",
+            },
+        ),
+        timeout=_TEST_SYNC_TIMEOUT_SECONDS,
+    )
+
+    connect.assert_awaited_once()
+    assert len(upstream.sent_text) == 1
+    service = get_proxy_service_for_app(app_instance)
+    assert not service._http_bridge_inflight_sessions
+    assert not service._http_bridge_sessions
+    assert response.status_code == 429, response.text
+    error = response.json()["error"]
+    assert error["type"] == error["code"] == "usage_limit_reached"
+    assert error["resets_at"] == reset_at
+
+
+async def _seed_exhausted_owner_and_peer(async_client, *, weekly: bool = False) -> tuple[str, int]:
     owner = await _import_account(async_client, "acc_quota_owner", "quota-owner@example.com")
     peer = await _import_account(async_client, "acc_quota_peer", "quota-peer@example.com")
     first_reset = int(time.time()) + 3600
@@ -9799,7 +9849,13 @@ async def _seed_exhausted_owner_and_peer(async_client) -> tuple[str, int]:
                 .values(status=AccountStatus.QUOTA_EXCEEDED, reset_at=reset_at)
             )
             await UsageRepository(session).add_entry(
-                account_id, 100.0, window="primary", window_minutes=300, reset_at=reset_at
+                account_id,
+                100.0,
+                window="secondary" if weekly else "primary",
+                window_minutes=10_080 if weekly else 300,
+                reset_at=reset_at,
+                credits_has=False,
+                credits_balance=0.0,
             )
     return owner, first_reset
 
@@ -9823,7 +9879,21 @@ async def test_http_bridge_bound_reconnect_preserves_pool_exhaustion(async_clien
         started_at=time.monotonic(),
         previous_response_id="resp_quota",
         preferred_account_id=owner,
+        event_queue=asyncio.Queue(),
+        skip_request_log=True,
     )
+    sibling = proxy_module._WebSocketRequestState(
+        request_id="req_sibling",
+        model=session.request_model,
+        service_tier=None,
+        reasoning_effort=None,
+        api_key_reservation=None,
+        started_at=time.monotonic(),
+        event_queue=asyncio.Queue(),
+        skip_request_log=True,
+    )
+    session.pending_requests.extend([request, sibling])
+    session.queued_request_count = 2
 
     with pytest.raises(ProxyResponseError) as exc:
         await asyncio.wait_for(
@@ -9837,6 +9907,23 @@ async def test_http_bridge_bound_reconnect_preserves_pool_exhaustion(async_clien
     error = exc.value.payload["error"]
     assert error["type"] == error["code"] == "usage_limit_reached"
     assert error["resets_at"] == first_reset
+    for state in (request, sibling):
+        assert state.event_queue is not None
+        terminal = state.event_queue.get_nowait()
+        assert terminal is not None
+        event = proxy_module.parse_sse_data_json(terminal)
+        assert event is not None and event["type"] == "response.failed"
+        assert isinstance(event["response"], dict)
+        event_error = event["response"]["error"]
+        assert isinstance(event_error, dict)
+        if state is request:
+            assert event_error == error
+        else:
+            assert event_error["code"] == "previous_response_owner_unavailable"
+            assert "resets_at" not in event_error
+        assert state.event_queue.get_nowait() is None
+        assert state.event_queue.empty()
+    assert not session.pending_requests
     assert session.closed and not session.handoff_in_progress
     assert key not in service._http_bridge_sessions
     assert key not in service._http_bridge_inflight_sessions
@@ -9845,13 +9932,15 @@ async def test_http_bridge_bound_reconnect_preserves_pool_exhaustion(async_clien
 @pytest.mark.asyncio
 @pytest.mark.parametrize("path", ["/backend-api/codex/responses", "/v1/responses"])
 @pytest.mark.parametrize("transport", ["always_websocket", "always_http"])
+@pytest.mark.parametrize("strategy", ["usage_weighted", "weekly_first"])
 async def test_required_response_owner_reports_full_pool_exhaustion(
-    async_client, app_instance, monkeypatch, path, transport
+    async_client, app_instance, monkeypatch, path, transport, strategy
 ):
     dashboard = _make_dashboard_settings()
     dashboard.http_downstream_transport_policy = transport
+    dashboard.routing_strategy = strategy
     _install_proxy_settings(monkeypatch, app_settings=_make_app_settings(enabled=True), dashboard_settings=dashboard)
-    owner, first_reset = await _seed_exhausted_owner_and_peer(async_client)
+    owner, first_reset = await _seed_exhausted_owner_and_peer(async_client, weekly=strategy == "weekly_first")
 
     service = get_proxy_service_for_app(app_instance)
     durable = await service._durable_bridge.claim_live_session(

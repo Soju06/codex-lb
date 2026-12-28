@@ -8,7 +8,10 @@ target even though other accounts are eligible for fresh work.
 Use the same request-scoped state and usage windows as ordinary selection.
 Require evidence for the owner as well as the eligible pool. Keep peer states
 out of dispatch, sticky mutations and lease acquisition. Reuse the existing
-usage-limit envelope so only authoritative reset times reach the client.
+usage-limit envelope so only exhausted windows contribute a reset time.
+Weekly-first filtering can empty the candidate list, so keep the snapshot
+for error classification when all weekly balances are spent. During bridge
+cleanup, attach the error to the reconnecting turn before settling the queue.
 
 Preserve the ownership rules for accepted replays and file-bound work. An
 unavailable owner, a local cap or a retry hint alone cannot establish quota

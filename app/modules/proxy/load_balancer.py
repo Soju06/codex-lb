@@ -643,9 +643,21 @@ class LoadBalancer:
             stream_reserve_slots=stream_reserve_slots,
             traffic_class=traffic_class,
         )
-        return replace(selection_inputs, accounts=candidates, weekly_quota=weekly_quota), (
-            discovery.should_refresh_before_selection
-        )
+        # Weekly funding can remove every account before normal selection.
+        # Retain the evidence only for a known shortfall, never for dispatch.
+        exhausted = None
+        if (
+            not candidates
+            and required_account_id is not None
+            and all(
+                quota.used is not None and quota.used >= 100 and not quota.purchased_available
+                for quota in weekly_quota.values()
+            )
+        ):
+            exhausted = [state for state in probe_states if state.account_id not in excluded_ids]
+        return replace(
+            selection_inputs, accounts=candidates, weekly_quota=weekly_quota, weekly_exhaustion_states=exhausted
+        ), discovery.should_refresh_before_selection
 
     async def select_account(
         self,
@@ -2745,7 +2757,9 @@ def _state_from_account(
         plan_type=account.plan_type,
         capacity_credits=capacity_credits,
         health_tier=new_tier,
-        priority_used_percent=used_percent if usage_exhaustion_evidence_status else None,
+        # A full long window can raise the routing percentage to 100 without
+        # making the short window's reset an authoritative retry time.
+        priority_used_percent=primary_used if usage_exhaustion_evidence_status else None,
         priority_secondary_used_percent=secondary_used if usage_exhaustion_evidence_status else None,
         access_token_expires_at=access_token_expires_at,
         inflight_response_creates=runtime.inflight_response_creates,

@@ -14,6 +14,19 @@ routing while checking quota across the request's eligible accounts.
 - **AND** a WebSocket connect failure carries the same usage-limit error
 - **AND** the failure includes the pool's earliest authoritative `resets_at` when known
 - **AND** the proxy does not wait for local capacity or dispatch on another account
+- **AND** an unexhausted short window does not contribute a reset time
+
+#### Scenario: Weekly funding filters out every account
+
+- **WHEN** weekly-first selection has no funded candidate and the owner and eligible pool have confirmed exhaustion
+- **THEN** the proxy preserves the usage-limit response without admitting an unfunded account
+- **AND** missing weekly evidence or available purchased credits cannot establish pool exhaustion
+
+#### Scenario: A pending owner-bound turn loses its connection before output
+
+- **WHEN** reconnect proves pool exhaustion for the turn being replayed
+- **THEN** its terminal error retains the usage-limit code, type and any authoritative reset
+- **AND** cleanup does not reuse the turn's quota result for other pending requests
 
 #### Scenario: Continuity is the only constraint preventing service
 

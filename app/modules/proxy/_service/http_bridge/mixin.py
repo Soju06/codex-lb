@@ -2216,7 +2216,21 @@ class _HTTPBridgeMixin(
                 if selection.error_code in {USAGE_LIMIT_REACHED, CONTINUITY_OWNER_UNAVAILABLE} and bound_account:
                     owner_id = required_preferred_account_id or session.account.id
                     failure = _http_bridge_reconnect_selection_failure(selection, owner_id)
-                    await fail_owner_unavailable_after_probe(failure.payload["error"]["code"])
+                    error = failure.payload["error"]
+                    if (
+                        error["code"] == USAGE_LIMIT_REACHED
+                        and not request_state.preserve_upstream_terminal_on_retry_failure
+                        and request_state in session.pending_requests
+                    ):
+                        # Cleanup finalizes pending turns before this exception reaches the caller.
+                        # Only this replay has proof of exhaustion for its own routing scope.
+                        request_state.error_http_status_override = failure.status_code
+                        request_state.error_code_override = error["code"]
+                        request_state.error_message_override = error["message"]
+                        request_state.error_type_override = error["type"]
+                        request_state.error_param_override = None
+                        request_state.error_resets_at_override = error.get("resets_at")
+                    await fail_owner_unavailable_after_probe(error["code"])
                     raise failure
                 if selection.error_code == USAGE_LIMIT_REACHED:
                     record_selected_account_takeover(None)

@@ -7900,6 +7900,9 @@ class _WebSocketMixin:
                     error_type=request_error_type,
                     response_id=_websocket_downstream_response_id(request_state),
                     error_param=request_error_param,
+                    resets_at=request_state.error_resets_at_override
+                    if request_error_code == USAGE_LIMIT_REACHED
+                    else None,
                 )
             )
             # A liveness claimant revokes pre-consumer sibling queues while it

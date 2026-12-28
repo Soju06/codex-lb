@@ -8,6 +8,7 @@ from app.modules.proxy._load_balancer.sticky_selection import SelectionInputsPro
 from app.modules.quota_planner.logic import PlannerSettings
 
 if TYPE_CHECKING:
+    from app.core.balancer import AccountState
     from app.modules.proxy._load_balancer.quota_selection import StandardQuotaWindows, WeeklyQuota
 
 
@@ -41,6 +42,7 @@ class SelectionInputs(SelectionInputsProtocol):
     # Standard quota stays independent of model-specific usage windows.
     standard_windows: StandardQuotaWindows = field(default_factory=dict)
     weekly_quota: dict[str, WeeklyQuota] = field(default_factory=dict)
+    weekly_exhaustion_states: list[AccountState] | None = None
 
     def weekly_used(self, account_id: str) -> float | None:
         quota = self.weekly_quota.get(account_id)

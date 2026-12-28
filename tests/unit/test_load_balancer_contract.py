@@ -907,6 +907,56 @@ async def test_pinned_exhaustion_requires_usage_evidence_for_owner_and_pool(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("peer_quota", ["exhausted", "subscription", "credits", "unknown"])
+async def test_weekly_first_pinned_quota_requires_no_remaining_funding(
+    selection_cache: AccountSelectionCache, peer_quota: str
+) -> None:
+    owner, peer = _account("owner"), _account("peer")
+    owner.status = AccountStatus.QUOTA_EXCEEDED
+    peer.status = AccountStatus.QUOTA_EXCEEDED if peer_quota == "exhausted" else AccountStatus.ACTIVE
+    secondary = {owner.id: _usage_row(1, owner.id, window="secondary", used_percent=100.0)}
+    if peer_quota != "unknown":
+        usage = _usage_row(2, peer.id, window="secondary", used_percent=20.0 if peer_quota == "subscription" else 100.0)
+        usage.credits_has = peer_quota == "credits"
+        usage.credits_balance = 50.0 if usage.credits_has else 0.0
+        secondary[peer.id] = usage
+    balancer, _, _, _ = _balancer([owner, peer], selection_cache, secondary=secondary)
+
+    selection = await balancer.select_account(
+        routing_strategy="weekly_first", required_account_id=owner.id, required_continuity_owner=True
+    )
+
+    assert selection.account is None
+    assert selection.lease is None
+    if peer_quota == "exhausted":
+        assert selection.error_code == "usage_limit_reached"
+        assert selection.exhausted_owner_id == owner.id
+    else:
+        assert selection.error_code == "continuity_owner_unavailable"
+        assert selection.resets_at is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("known_reset", [False, True])
+async def test_pinned_quota_ignores_reset_of_unexhausted_short_window(
+    selection_cache: AccountSelectionCache, known_reset: bool
+) -> None:
+    owner = _account("owner")
+    owner.status = AccountStatus.QUOTA_EXCEEDED
+    primary = _usage_row(1, owner.id, window="primary", used_percent=10.0)
+    weekly = _usage_row(2, owner.id, window="secondary", used_percent=100.0)
+    weekly.reset_at = int(datetime.now(UTC).timestamp()) + 3600 if known_reset else None
+    owner.reset_at = weekly.reset_at
+    balancer, _, _, _ = _balancer([owner], selection_cache, primary={owner.id: primary}, secondary={owner.id: weekly})
+
+    selection = await balancer.select_account(required_account_id=owner.id, required_continuity_owner=True)
+
+    assert selection.account is None
+    assert selection.error_code == "usage_limit_reached"
+    assert selection.resets_at == weekly.reset_at
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("scope", ["single_account", "api_key", "blocked_owner", "unknown_reset"])
 async def test_pinned_quota_uses_only_eligible_evidence(selection_cache: AccountSelectionCache, scope: str) -> None:
     owner, peer = _account("owner"), _account("peer")

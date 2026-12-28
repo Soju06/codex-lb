@@ -166,20 +166,26 @@ or model-output item: `reasoning`, `function_call`, `file_search_call`,
 `custom_tool_call`, `apply_patch_call`, `tool_search_call`, `web_search_call`,
 `mcp_call`, `local_shell_call`, `image_generation_call`, `computer_call`, or
 `code_interpreter_call`) remain bridge-eligible and are forwarded unchanged
-below the size budget. Bypassing the bridge does not force upstream
-HTTP: an `input_image` request keeps upstream HTTP only when its payload exceeds
-the WebSocket frame budget or still carries an external image URL, and otherwise
-follows the ordinary transport precedence. Oversize is not a bypass but a
-terminal failure: a shape-valid image over the decoded budget (5,000,000 bytes
-inclusive; 5,000,001 is rejected, as is an encoded segment longer than 6,666,668
-characters) fails before the send with HTTP400 `payload_too_large`
-(`param=input`). When upstream closes an active connection with 1009, the
+below the size budget. Bypassing the bridge does not by itself force upstream
+HTTP: an `input_image` request keeps upstream HTTP when its payload exceeds
+the WebSocket frame budget, still carries an external image URL, or (with
+inline-image admission enabled) contains a shape-valid inline image over the
+5,000,000-byte decoded per-image budget (over 6,666,668 encoded base64
+characters), and otherwise follows the ordinary transport precedence. A
+shape-valid image over the decoded budget (5,000,001 bytes or more) bypasses
+the bridge (`http_bridge_routing{stage="bypass",reason="image"}` within the
+stock WebSocket payload budget, or `reason="payload_size"` above it) and
+forces upstream HTTP rather than failing locally with HTTP400
+`payload_too_large`. When upstream closes an active connection with 1009, the
 outcome depends on dispatch state: for a single pending, unacknowledged
-attributable dispatch, the bridge ends the request the same way (`payload_too_large`,
-HTTP400); after acknowledgement or with multiple pending requests, it ends with
-`stream_incomplete` instead. In both 1009 outcomes, automatic replay and
-account rotation are suppressed. The complete serialized frame, installation
-metadata included, is measured against 67,108,864 bytes (64 MiB). Setting
+attributable dispatch, the bridge ends the request with `payload_too_large`
+(HTTP400, `param=input`); after acknowledgement or with multiple pending
+requests, it ends with `stream_incomplete` instead. In both 1009 outcomes,
+automatic replay and account rotation are suppressed. For admitted requests
+(`<= 5,000,000` decoded bytes per image), the complete serialized frame,
+installation metadata included, is measured against 67,108,864 bytes (64 MiB)
+and fails before send with HTTP400 `payload_too_large` (`param=input`) if
+over that cap. Setting
 `CODEX_LB_HTTP_RESPONSES_SESSION_BRIDGE_INLINE_IMAGES_ENABLED=false` restores
 the previous blanket image bypass. Source-routed Chat requests keep their
 source.

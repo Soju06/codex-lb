@@ -1,11 +1,14 @@
-"""Inline-image bridge admission (allow-bounded-inline-images-on-bridge).
+"""Inline-image bridge admission (allow-bounded-inline-images-on-bridge,
+bypass-oversize-inline-images-to-http).
 
 Covers the default-on admission contract: the three-way verdict (unsupported /
 image_too_large / admitted) with the 5,000,000-byte decoded per-image budget
 and its pre-decode fast path, mixed-input precedence, the runtime config
 mapping of `CODEX_LB_HTTP_RESPONSES_SESSION_BRIDGE_INLINE_IMAGES_ENABLED`
 (default true, explicit false rollback), the `_stream_http_bridge_or_retry`
-routing gate, and the 64 MiB bridge receive-envelope plumbing.
+routing gate (bounded inline images stay bridged, over-budget inline images
+bypass the bridge and force upstream HTTP), and the 64 MiB bridge
+receive-envelope plumbing.
 """
 
 from __future__ import annotations
@@ -48,6 +51,7 @@ _PNG_DATA_URL = "data:image/png;base64,iVBORw0KGgo="
 _UNDER_BUDGET_IMAGE_URL = "data:image/jpeg;base64," + base64.b64encode(b"J" * 4_900_000).decode("ascii")
 _AT_BUDGET_IMAGE_URL = "data:image/jpeg;base64," + base64.b64encode(b"J" * 5_000_000).decode("ascii")
 _OVER_BUDGET_IMAGE_URL = "data:image/jpeg;base64," + base64.b64encode(b"J" * 5_000_001).decode("ascii")
+_REPRO_5_6MB_IMAGE_URL = "data:image/jpeg;base64," + base64.b64encode(b"J" * 5_623_872).decode("ascii")
 # Clearly over budget on the pre-decode fast path alone.
 _FAST_PATH_OVER_IMAGE_URL = "data:image/png;base64," + (
     "A" * (http_bridge_helpers._HTTP_BRIDGE_INLINE_IMAGE_MAX_ENCODED_FAST_PATH_BYTES + 4)
@@ -284,7 +288,7 @@ async def _run_bridge_or_retry(service: Any, payload: ResponsesRequest) -> list[
                     "output": [{"type": "input_image", "image_url": _OVER_BUDGET_IMAGE_URL}],
                 }
             ],
-            ("reject", None),
+            ("retry", "http"),
             id="oversize_nested_in_tool_output",
         ),
     ],
@@ -295,21 +299,64 @@ async def test_gate_routing_verdicts(monkeypatch, image_urls, extra_input, expec
         monkeypatch, runtime_config=_runtime_config(enabled=True, inline_images_enabled=True)
     )
     payload = _image_payload(*image_urls, extra_input=extra_input)
-    if expected[0] == "reject":
-        with pytest.raises(ProxyResponseError) as exc_info:
-            await _run_bridge_or_retry(service, payload)
-        assert exc_info.value.status_code == 400
-        error = exc_info.value.payload["error"]
-        assert error["code"] == "payload_too_large"
-        assert error["type"] == "invalid_request_error"
-        assert error["param"] == "input"
-        assert "5000001" in error["message"]
-        # Neither the raw path nor the bridge served the request.
-        assert calls == []
-        return
     output = await _run_bridge_or_retry(service, payload)
     assert output == ["data: retry\n\n"]
     assert calls == [expected]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "payload_factory",
+    [
+        pytest.param(lambda: _image_payload(_OVER_BUDGET_IMAGE_URL), id="top_level_5mb_plus_one"),
+        pytest.param(lambda: _image_payload(_REPRO_5_6MB_IMAGE_URL), id="top_level_5_62mb"),
+        pytest.param(
+            lambda: _image_payload(
+                _PNG_DATA_URL,
+                extra_input=[
+                    {
+                        "type": "custom_tool_call_output",
+                        "call_id": "call_custom_shot",
+                        "output": [{"type": "input_image", "image_url": _REPRO_5_6MB_IMAGE_URL}],
+                    }
+                ],
+            ),
+            id="custom_tool_call_output_5_62mb",
+        ),
+        pytest.param(
+            lambda: _image_payload(
+                _REPRO_5_6MB_IMAGE_URL,
+                extra_input=[
+                    {"role": "assistant", "content": [{"type": "output_text", "text": "seen"}]},
+                    {"role": "user", "content": [{"type": "input_text", "text": "continue"}]},
+                ],
+            ),
+            id="replayed_history_5_62mb",
+        ),
+    ],
+)
+async def test_gate_routes_oversize_inline_images_to_http_bypass(monkeypatch, payload_factory):
+    proxy_support.clear_upstream_websocket_transport_failure()
+    routing_counter = mock.Mock()
+    monkeypatch.setattr("app.modules.proxy._service.observability.http_bridge_routing_total", routing_counter)
+    service, calls = _make_service(
+        monkeypatch, runtime_config=_runtime_config(enabled=True, inline_images_enabled=True)
+    )
+    output = await _run_bridge_or_retry(service, payload_factory())
+    assert output == ["data: retry\n\n"]
+    assert calls == [("retry", "http")]
+    routing_counter.labels.assert_any_call(stage="bypass", reason="image")
+
+
+@pytest.mark.asyncio
+async def test_gate_keeps_exact_5mb_boundary_on_bridge(monkeypatch):
+    proxy_support.clear_upstream_websocket_transport_failure()
+    service, calls = _make_service(
+        monkeypatch, runtime_config=_runtime_config(enabled=True, inline_images_enabled=True)
+    )
+    output = await _run_bridge_or_retry(service, _image_payload(_AT_BUDGET_IMAGE_URL))
+    assert output == ["data: bridge\n\n"]
+    assert calls == [("bridge", True)]
 
 
 @pytest.mark.asyncio

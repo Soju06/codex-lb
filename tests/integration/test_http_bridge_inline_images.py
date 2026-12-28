@@ -1,16 +1,20 @@
-"""Bounded inline-image bridge contract + WS close 1009 (allow-bounded-inline-images-on-bridge).
+"""Bounded inline-image bridge contract + WS close 1009 (allow-bounded-inline-images-on-bridge,
+bypass-oversize-inline-images-to-http).
 
-Real `/v1/responses` routes drive the existing HTTP responses bridge with NO
-inline-image flag set (the production default is on): admissible inline
-images ride the bridge session verbatim (connection reuse, ``prompt_cache_key``
-continuity), a 5,000,001-byte decoded image and an over-budget complete frame
-are rejected with the explicit 400 ``payload_too_large`` before any upstream
-send (lane settled, same account serves the next request), the explicit-false
-rollback restores the blanket bypass, and an upstream websocket close 1009 is
-terminal (400 for a lone unacknowledged send, SSE ``response.failed`` with
-``stream_incomplete`` after acknowledgement) — while a generic disconnect keeps the
-legacy ``stream_incomplete`` semantics. Upstream frames are synthetic:
-compact single-line JSON only, no production image bytes.
+Real `/v1/responses` and `/backend-api/codex/responses` routes drive the
+existing HTTP responses bridge with NO inline-image flag set (the production
+default is on): admissible inline images (up to 5,000,000 decoded bytes) ride
+the bridge session verbatim (connection reuse, ``prompt_cache_key`` continuity),
+shape-valid inline images decoding above 5,000,000 bytes bypass the bridge and
+force upstream HTTP (even under ``always_websocket``, with no account penalty
+and follow-up text turns staying bridged), an over-budget complete frame for
+admitted images is rejected with the explicit 400 ``payload_too_large`` before
+any upstream send (lane settled, same account serves the next request), the
+explicit-false rollback restores the blanket bypass, and an upstream websocket
+close 1009 is terminal (400 for a lone unacknowledged send, SSE
+``response.failed`` with ``stream_incomplete`` after acknowledgement) — while a
+generic disconnect keeps the legacy ``stream_incomplete`` semantics. Upstream
+frames are synthetic: compact single-line JSON only, no production image bytes.
 """
 
 from __future__ import annotations
@@ -71,6 +75,8 @@ _PNG_SHAPE_DATA_URL = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUg=="
 _UNDER_BUDGET_IMAGE_URL = "data:image/jpeg;base64," + base64.b64encode(b"J" * 4_900_000).decode("ascii")
 # One decoded byte over the inclusive per-image budget.
 _OVER_BUDGET_IMAGE_URL = "data:image/jpeg;base64," + base64.b64encode(b"J" * 5_000_001).decode("ascii")
+# Production-size repro from the wedged Codex session (5,623,872 decoded bytes).
+_REPRO_5_6MB_IMAGE_URL = "data:image/jpeg;base64," + base64.b64encode(b"J" * 5_623_872).decode("ascii")
 _SMALL_LEGAL_IMAGE_URL = "data:image/png;base64," + base64.b64encode(b"P" * 2048).decode("ascii")
 # WebP is admitted by this consolidation alongside JPEG and PNG. Admission
 # checks the data-URL prefix, strict base64 and the decoded byte budget (it
@@ -348,29 +354,85 @@ async def test_five_legal_images_and_long_history_fit_the_retained_budget(async_
 
 
 @pytest.mark.asyncio
-async def test_over_budget_image_is_explicit_400_and_never_dispatched(async_client, inline_bridge_transport):
+@pytest.mark.parametrize("route", ["/v1/responses", "/backend-api/codex/responses"])
+@pytest.mark.parametrize(
+    ("image_url", "replayed"),
+    [
+        pytest.param(_OVER_BUDGET_IMAGE_URL, False, id="5mb_plus_one_current_turn"),
+        pytest.param(_REPRO_5_6MB_IMAGE_URL, False, id="5_62mb_current_turn"),
+        pytest.param(_REPRO_5_6MB_IMAGE_URL, True, id="5_62mb_replayed_history"),
+    ],
+)
+async def test_over_budget_image_bypasses_bridge_to_upstream_http_and_preserves_follow_up(
+    async_client, inline_bridge_transport, monkeypatch, route, image_url, replayed
+):
     state = inline_bridge_transport
-    response = await async_client.post("/v1/responses", json=_body(_image_turn(_OVER_BUDGET_IMAGE_URL)))
-    assert response.status_code == 400, response.text
-    error = response.json()["error"]
-    assert error["code"] == "payload_too_large"
-    assert error["type"] == "invalid_request_error"
-    assert error["param"] == "input"
-    assert "5000001" in error["message"]
-    # Nothing was dispatched upstream and no bridge connection was opened.
+    dashboard = _make_dashboard_settings()
+    dashboard.http_downstream_transport_policy = "always_websocket"
+    _install_proxy_settings(
+        monkeypatch,
+        app_settings=_make_app_settings(enabled=True),
+        dashboard_settings=dashboard,
+    )
+    routing_counter = Mock()
+    monkeypatch.setattr(observability, "http_bridge_routing_total", routing_counter)
+    raw_transports: list[str | None] = []
+    _raw_stream_recorder(monkeypatch, raw_transports)
+
+    items: list[dict[str, Any]] = [_image_turn(image_url)]
+    if replayed:
+        items.extend(
+            [
+                {"role": "assistant", "content": [{"type": "output_text", "text": "seen"}]},
+                _text_turn("continue"),
+            ]
+        )
+
+    response = await async_client.post(route, json=_body(*items))
+    assert response.status_code == 200, response.text
+    # Bypassed the bridge and forced raw upstream HTTP even under always_websocket.
     assert state.connects == 0
     assert state.upstreams[0].sent_text == []
-
-    # Settlement: the very next request on the same thread and account
-    # proceeds normally (no exclusion, no health penalty, no no_accounts
-    # mask).
-    follow_up = await _collect_sse_events(async_client, "/v1/responses", json_body=_body(_text_turn("after reject")))
-    _assert_created_text_delta_completed(follow_up)
-    assert state.connects == 1
+    assert raw_transports == ["http"]
+    routing_counter.labels.assert_any_call(stage="bypass", reason="image")
     assert state.stream_error_codes == []
     assert all(state.account.id not in excluded for excluded in state.selection_exclusions)
     runtime = get_proxy_service_for_app(state.app_instance)._load_balancer._runtime.get(state.account.id)
     assert runtime is None or runtime.error_count == 0
+
+    # A subsequent text-only turn without the oversize image still uses the bridge.
+    follow_up = await _collect_sse_events(async_client, route, json_body=_body(_text_turn("after bypass")))
+    _assert_created_text_delta_completed(follow_up)
+    assert state.connects == 1
+
+
+@pytest.mark.asyncio
+async def test_over_budget_image_over_ws_budget_records_payload_size_and_forces_http(
+    async_client, inline_bridge_transport, monkeypatch
+):
+    state = inline_bridge_transport
+    dashboard = _make_dashboard_settings()
+    dashboard.http_downstream_transport_policy = "always_websocket"
+    _install_proxy_settings(
+        monkeypatch,
+        app_settings=_make_app_settings(enabled=True),
+        dashboard_settings=dashboard,
+    )
+    routing_counter = Mock()
+    monkeypatch.setattr(observability, "http_bridge_routing_total", routing_counter)
+    raw_transports: list[str | None] = []
+    _raw_stream_recorder(monkeypatch, raw_transports)
+
+    # Pad history so serialized payload exceeds the 14 MiB stock WS payload budget.
+    long_history = "x" * (9 * 1024 * 1024)
+    response = await async_client.post(
+        "/backend-api/codex/responses",
+        json=_body(_text_turn(long_history), _image_turn(_REPRO_5_6MB_IMAGE_URL)),
+    )
+    assert response.status_code == 200, response.text
+    assert state.connects == 0
+    assert raw_transports == ["http"]
+    routing_counter.labels.assert_any_call(stage="bypass", reason="payload_size")
 
 
 @pytest.mark.asyncio

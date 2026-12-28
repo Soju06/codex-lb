@@ -380,6 +380,13 @@ class Settings(BaseSettings):
     # transcripts contain sensitive prompt/output content; the default keeps
     # the schema-only release's request path untouched.
     http_responses_session_bridge_complete_transcript_capture_enabled: bool = False
+    # T4 kill switch for the gated transcript-core recovery reader (the
+    # follow-up to wire-http-bridge-transcript-capture). When enabled, a
+    # stale-anchor ``previous_response_not_found`` may be retried from the
+    # durable complete transcript instead of failing the turn. Opt-in because
+    # it dispatches a server-constructed replay body without a client-visible
+    # anchor; the default keeps the request path on the fail-closed rewrite.
+    http_responses_session_bridge_complete_transcript_recovery_enabled: bool = False
     # T3 → dashboard (deprecated env alias, remove next minor)
     http_responses_session_bridge_request_budget_seconds: float = Field(default=7200.0, gt=0)
     # T3 → dashboard (deprecated env alias, remove next minor): the same-name

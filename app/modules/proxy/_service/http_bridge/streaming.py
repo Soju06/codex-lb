@@ -2548,6 +2548,42 @@ class _HTTPBridgeStreamingMixin:
                     effective_payload.previous_response_id,
                 )
         request_state.transport = _REQUEST_TRANSPORT_HTTP
+        if (
+            bool(
+                getattr(
+                    _service_get_settings(),
+                    "http_responses_session_bridge_complete_transcript_recovery_enabled",
+                    False,
+                )
+            )
+            and durable_lookup is not None
+            and durable_lookup.latest_response_id is not None
+            and request_state.previous_response_id is None
+            and (request_state.hard_continuity_anchor or bridge_session_key.strength == "hard")
+            and isinstance(effective_payload.input, list)
+            and effective_payload.input
+        ):
+            # A hard Codex request may carry a complete local history without
+            # previous_response_id. Preserve the durable predecessor even when
+            # the stored full-input fingerprint no longer matches (for
+            # example, after client compaction); the gated transcript recovery
+            # path proves and sanitizes the replay before dispatching it.
+            # The recovery trigger reads ``complete_transcript_recovery_anchor``
+            # and ``session.key.strength``; do NOT set
+            # ``hard_continuity_anchor`` here because that flag also suppresses
+            # account-model failover for unanchored hard requests, which must
+            # keep its ordinary behaviour outside the gated recovery path.
+            request_state.complete_transcript_recovery_anchor = durable_lookup.latest_response_id
+            _log_http_bridge_event(
+                "complete_transcript_root_recovery_armed",
+                bridge_session_key,
+                account_id=durable_lookup.account_id,
+                model=effective_payload.model,
+                detail=f"response_id={durable_lookup.latest_response_id}",
+                cache_key_family=bridge_session_key.affinity_kind,
+                model_class=_extract_model_class(effective_payload.model) if effective_payload.model else None,
+                owner_check_applied=True,
+            )
         request_state.request_stage = _http_bridge_request_stage(
             headers=headers,
             payload=effective_payload,

@@ -16,6 +16,7 @@ import app.modules.proxy.load_balancer as load_balancer_module
 from app.core.balancer import (
     ERROR_BACKOFF_THRESHOLD,
     HEALTH_TIER_PROBING,
+    PERMANENT_FAILURE_CODES,
     AccountState,
     evaluate_routing_pool,
     select_account,
@@ -845,6 +846,95 @@ async def test_owner_usage_authorization_uses_committed_policy_instead_of_cached
     assert not authorization.allowed
     assert authorization.usage_limit_state is not None
     assert authorization.usage_limit_state.value == "reached"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sticky", [None, StickySessionKind.PROMPT_CACHE, StickySessionKind.CODEX_SESSION])
+@pytest.mark.parametrize(
+    ("owner_status", "owner_usage", "peer_usage", "exhausted"),
+    [
+        (AccountStatus.QUOTA_EXCEEDED, 100.0, 100.0, True),
+        (AccountStatus.RATE_LIMITED, 100.0, 100.0, True),
+        (AccountStatus.QUOTA_EXCEEDED, 100.0, 10.0, False),
+        (AccountStatus.RATE_LIMITED, 10.0, 100.0, False),
+        (AccountStatus.PAUSED, 100.0, 100.0, False),
+        (AccountStatus.REAUTH_REQUIRED, 100.0, 100.0, False),
+    ],
+)
+async def test_pinned_exhaustion_requires_usage_evidence_for_owner_and_pool(
+    selection_cache: AccountSelectionCache,
+    sticky: StickySessionKind | None,
+    owner_status: AccountStatus,
+    owner_usage: float,
+    peer_usage: float,
+    exhausted: bool,
+) -> None:
+    owner, peer = _account("owner"), _account("peer")
+    owner.status = owner_status
+    if owner_status == AccountStatus.REAUTH_REQUIRED:
+        owner.deactivation_reason = PERMANENT_FAILURE_CODES["token_revoked"]
+    if peer_usage == 100.0:
+        peer.status = AccountStatus.QUOTA_EXCEEDED
+    first_reset = int(datetime.now(UTC).timestamp()) + 3600
+    owner.reset_at = first_reset + 900
+    primary = {
+        owner.id: _usage_row(1, owner.id, window="primary", used_percent=owner_usage),
+        peer.id: _usage_row(2, peer.id, window="primary", used_percent=peer_usage),
+    }
+    primary[owner.id].reset_at = owner.reset_at
+    primary[peer.id].reset_at = first_reset
+    balancer, _, _, sticky_repo = _balancer([owner, peer], selection_cache, primary=primary)
+    sticky_repo.account_id = owner.id
+
+    selection = await balancer.select_account(
+        sticky_key="pinned" if sticky else None,
+        sticky_kind=sticky,
+        required_account_id=owner.id,
+        required_continuity_owner=True,
+        lease_kind="stream",
+    )
+
+    assert selection.account is None
+    assert selection.lease is None
+    if sticky == StickySessionKind.CODEX_SESSION:
+        assert sticky_repo.account_id == owner.id
+    if exhausted:
+        assert selection.error_code == "usage_limit_reached"
+        assert selection.resets_at == first_reset
+    else:
+        assert selection.error_code in {"continuity_owner_unavailable", "hard_affinity_saturated"}
+        assert selection.resets_at is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scope", ["single_account", "api_key", "blocked_owner", "unknown_reset"])
+async def test_pinned_quota_uses_only_eligible_evidence(selection_cache: AccountSelectionCache, scope: str) -> None:
+    owner, peer = _account("owner"), _account("peer")
+    owner.status = AccountStatus.QUOTA_EXCEEDED
+    usage = _usage_row(1, owner.id, window="secondary", used_percent=100.0)
+    owner.reset_at = usage.reset_at
+    if scope == "blocked_owner":
+        owner.deactivation_reason = PERMANENT_FAILURE_CODES["token_revoked"]
+    if scope == "unknown_reset":
+        usage.reset_at = None
+    balancer, _, _, _ = _balancer([owner, peer], selection_cache, secondary={owner.id: usage})
+
+    selection = await balancer.select_account(
+        routing_strategy="single_account" if scope == "single_account" else "usage_weighted",
+        required_account_id=owner.id,
+        required_continuity_owner=scope != "single_account",
+        account_ids=None if scope == "single_account" else {owner.id},
+    )
+
+    assert selection.account is None
+    if scope == "blocked_owner":
+        assert selection.error_code == "continuity_owner_unavailable"
+        assert selection.resets_at is None
+    else:
+        assert selection.error_code == "usage_limit_reached"
+        assert selection.resets_at == usage.reset_at
+        if scope == "unknown_reset":
+            assert "resets_at" not in selection_failure_response(selection)[1]["error"]
 
 
 @pytest.mark.asyncio

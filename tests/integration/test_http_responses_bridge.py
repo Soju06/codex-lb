@@ -9787,6 +9787,117 @@ async def test_backend_responses_http_bridge_startup_error_omits_turn_state_head
     assert "x-codex-turn-state" not in response.headers
 
 
+async def _seed_exhausted_owner_and_peer(async_client) -> tuple[str, int]:
+    owner = await _import_account(async_client, "acc_quota_owner", "quota-owner@example.com")
+    peer = await _import_account(async_client, "acc_quota_peer", "quota-peer@example.com")
+    first_reset = int(time.time()) + 3600
+    async with SessionLocal() as session:
+        for account_id, reset_at in ((owner, first_reset + 900), (peer, first_reset)):
+            await session.execute(
+                update(Account)
+                .where(Account.id == account_id)
+                .values(status=AccountStatus.QUOTA_EXCEEDED, reset_at=reset_at)
+            )
+            await UsageRepository(session).add_entry(
+                account_id, 100.0, window="primary", window_minutes=300, reset_at=reset_at
+            )
+    return owner, first_reset
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hard", [False, True])
+async def test_http_bridge_bound_reconnect_preserves_pool_exhaustion(async_client, app_instance, monkeypatch, hard):
+    _install_bridge_settings(monkeypatch, enabled=True)
+    owner, first_reset = await _seed_exhausted_owner_and_peer(async_client)
+    service = get_proxy_service_for_app(app_instance)
+    key = proxy_module._HTTPBridgeSessionKey("session_header" if hard else "prompt_cache", "quota", None)
+    session = _make_dummy_bridge_session(key)
+    session.account = await _get_account(owner)
+    service._http_bridge_sessions[key] = session
+    request = proxy_module._WebSocketRequestState(
+        request_id="req_quota",
+        model=session.request_model,
+        service_tier=None,
+        reasoning_effort=None,
+        api_key_reservation=None,
+        started_at=time.monotonic(),
+        previous_response_id="resp_quota",
+        preferred_account_id=owner,
+    )
+
+    with pytest.raises(ProxyResponseError) as exc:
+        await asyncio.wait_for(
+            service._reconnect_http_bridge_session(
+                session, request_state=request, require_preferred_account=not hard, require_same_account=hard
+            ),
+            timeout=_TEST_SYNC_TIMEOUT_SECONDS,
+        )
+
+    assert exc.value.status_code == 429
+    error = exc.value.payload["error"]
+    assert error["type"] == error["code"] == "usage_limit_reached"
+    assert error["resets_at"] == first_reset
+    assert session.closed and not session.handoff_in_progress
+    assert key not in service._http_bridge_sessions
+    assert key not in service._http_bridge_inflight_sessions
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("path", ["/backend-api/codex/responses", "/v1/responses"])
+@pytest.mark.parametrize("transport", ["always_websocket", "always_http"])
+async def test_required_response_owner_reports_full_pool_exhaustion(
+    async_client, app_instance, monkeypatch, path, transport
+):
+    dashboard = _make_dashboard_settings()
+    dashboard.http_downstream_transport_policy = transport
+    _install_proxy_settings(monkeypatch, app_settings=_make_app_settings(enabled=True), dashboard_settings=dashboard)
+    owner, first_reset = await _seed_exhausted_owner_and_peer(async_client)
+
+    service = get_proxy_service_for_app(app_instance)
+    durable = await service._durable_bridge.claim_live_session(
+        session_key_kind="session_header",
+        session_key_value="quota",
+        api_key_id=None,
+        instance_id="instance-a",
+        owner_process_epoch="test-process",
+        lease_ttl_seconds=60.0,
+        account_id=owner,
+        model="gpt-5.1",
+        service_tier=None,
+        latest_turn_state=None,
+        latest_response_id="resp_quota",
+        allow_takeover=True,
+    )
+    await service._durable_bridge.register_previous_response_id(
+        session_id=durable.session_id,
+        api_key_id=None,
+        instance_id="instance-a",
+        owner_epoch=durable.owner_epoch,
+        response_id="resp_quota",
+        lease_ttl_seconds=60.0,
+    )
+    service._remember_websocket_previous_response_owner(
+        previous_response_id="resp_quota", api_key_id=None, account_id=owner, session_id="quota"
+    )
+    async with _client_reporting_committed_stream_failures(app_instance) as client:
+        response = await asyncio.wait_for(
+            client.post(
+                path,
+                headers={"session_id": "quota", "user-agent": "codex_exec/0.153.4"},
+                json={"model": "gpt-5.1", "input": "continue", "previous_response_id": "resp_quota", "stream": True},
+            ),
+            timeout=_TEST_SYNC_TIMEOUT_SECONDS,
+        )
+
+    assert response.status_code == 429, response.text
+    error = response.json()["error"]
+    assert error["type"] == error["code"] == "usage_limit_reached"
+    assert error["resets_at"] == first_reset
+    assert "retry-after" not in response.headers
+    assert not service._http_bridge_inflight_sessions
+    assert not service._http_bridge_sessions
+
+
 @pytest.mark.asyncio
 async def test_backend_responses_http_bridge_pool_usage_exhaustion_returns_429(async_client, monkeypatch):
     _install_bridge_settings(monkeypatch, enabled=True)

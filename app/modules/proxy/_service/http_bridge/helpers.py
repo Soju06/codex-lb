@@ -228,10 +228,10 @@ from app.modules.proxy.ring_membership import (
     RING_STALE_THRESHOLD_SECONDS,
     RingMembershipService,
 )
-from app.modules.proxy.selection_errors import selection_failure_response
+from app.modules.proxy.selection_errors import USAGE_LIMIT_REACHED, selection_failure_response
 
 if TYPE_CHECKING:
-    from app.modules.proxy.load_balancer import AccountLease
+    from app.modules.proxy.load_balancer import AccountLease, AccountSelection
 
 logger = logging.getLogger("app.modules.proxy.service")
 _TASK_CANCEL_TIMEOUT_SECONDS = 1.0
@@ -5244,10 +5244,12 @@ def _http_bridge_previous_response_owner_unavailable_error() -> ProxyResponseErr
 
 
 def _http_bridge_reconnect_selection_failure(
-    selection: Any,
+    selection: AccountSelection,
     required_preferred_account_id: str | None,
 ) -> ProxyResponseError:
-    if required_preferred_account_id is not None:
+    if required_preferred_account_id is not None and not (
+        selection.error_code == USAGE_LIMIT_REACHED and selection.exhausted_owner_id == required_preferred_account_id
+    ):
         return _http_bridge_previous_response_owner_unavailable_error()
     status_code, error_payload = selection_failure_response(selection)
     return ProxyResponseError(status_code, error_payload)

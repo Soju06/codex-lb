@@ -1,0 +1,21 @@
+## Context
+
+A response belongs to one account. Its owner can be the only safe dispatch
+target even though other accounts are eligible for fresh work.
+
+## Decisions
+
+Use the same request-scoped state and usage windows as ordinary selection.
+Require evidence for the owner as well as the eligible pool. Keep peer states
+out of dispatch, sticky mutations and lease acquisition. Reuse the existing
+usage-limit envelope so only authoritative reset times reach the client.
+
+Preserve the ownership rules for accepted replays and file-bound work. An
+unavailable owner, a local cap or a retry hint alone cannot establish quota
+exhaustion.
+
+## Verification
+
+Exercise native and public Responses requests, bridge reconnect and direct
+WebSocket selection. Check healthy peers, missing usage evidence, non-quota
+owner failures and lease cleanup.

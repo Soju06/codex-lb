@@ -193,6 +193,7 @@ from app.modules.proxy.fair_share import (
     evaluate_stream_fair_share,
 )
 from app.modules.proxy.repo_bundle import ProxyRepoFactory, ProxyRepositories
+from app.modules.proxy.selection_errors import USAGE_LIMIT_REACHED
 from app.modules.quota_planner.logic import PlannerSettings
 from app.modules.usage.additional_quota_keys import (
     canonicalize_additional_quota_key,
@@ -235,6 +236,9 @@ class AccountSelection:
     # own ``exclude_account_ids``: the wait a transient owner outage earns
     # cannot clear this one (``_hard_affinity_owner_excluded_by_caller``).
     hard_affinity_owner_excluded: bool = False
+    # A quota error on a reconnect is actionable only if the selection proved
+    # exhaustion for this owner and its eligible peers, even without a reset.
+    exhausted_owner_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -1117,6 +1121,11 @@ class LoadBalancer:
                 error_code=selection_error_code,
                 resets_at=selection_resets_at,
                 hard_affinity_owner_excluded=hard_affinity_owner_excluded,
+                exhausted_owner_id=(
+                    required_account_id
+                    if owner_restricted_selection and selection_error_code == USAGE_LIMIT_REACHED
+                    else None
+                ),
             )
         if not circuit_breaker_open:
             set_normal()
@@ -1716,7 +1725,6 @@ class LoadBalancer:
         self,
         selection_inputs: SelectionInputsProtocol,
         *,
-        required_account_id: str | None,
         redact_sensitive_details: bool,
         routing_tunables: RoutingTunables,
         soft_drain_enabled: bool | None = None,
@@ -1726,7 +1734,6 @@ class LoadBalancer:
             self,
             selection_inputs,
             build_states=_build_states,
-            required_account_id=required_account_id,
             redact_sensitive_details=redact_sensitive_details,
             routing_tunables=routing_tunables,
             soft_drain_enabled=soft_drain_enabled,

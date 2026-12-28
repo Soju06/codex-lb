@@ -2214,13 +2214,14 @@ class _HTTPBridgeMixin(
                     continue
                 bound_account = required_preferred_account_id is not None or hard_close_account_bound
                 if selection.error_code in {USAGE_LIMIT_REACHED, CONTINUITY_OWNER_UNAVAILABLE} and bound_account:
-                    await fail_owner_unavailable_after_probe()
-                    raise _http_bridge_previous_response_owner_unavailable_error()
+                    owner_id = required_preferred_account_id or session.account.id
+                    failure = _http_bridge_reconnect_selection_failure(selection, owner_id)
+                    await fail_owner_unavailable_after_probe(failure.payload["error"]["code"])
+                    raise failure
                 if selection.error_code == USAGE_LIMIT_REACHED:
                     record_selected_account_takeover(None)
-                    status_code, error_payload = selection_failure_response(selection)
                     complete_failed_handoff()
-                    raise ProxyResponseError(status_code, error_payload)
+                    raise _http_bridge_reconnect_selection_failure(selection, None)
                 try:
                     may_wait = bound_account or not prefer_same_account
                     should_retry_selection = may_wait and await _sleep_for_account_selection_recovery(

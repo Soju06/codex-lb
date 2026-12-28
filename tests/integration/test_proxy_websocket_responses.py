@@ -79,6 +79,7 @@ from app.modules.proxy.capability_routing import (
 from app.modules.proxy.load_balancer import SECURITY_WORK_AUTHORIZED_ACCOUNTS_EXHAUSTED
 from app.modules.proxy.sticky_repository import StickySessionsRepository
 from app.modules.usage.authorization import OwnerAuthorization, OwnerAuthorizationKind
+from app.modules.usage.repository import UsageRepository
 
 pytestmark = pytest.mark.integration
 
@@ -919,6 +920,42 @@ def _websocket_response_create(text: str) -> dict[str, object]:
         "input": text,
         "stream": True,
     }
+
+
+@pytest.mark.parametrize("path", ["/backend-api/codex/responses", "/v1/responses"])
+def test_websocket_pinned_owner_preserves_pool_usage_exhaustion(app_instance, monkeypatch, path):
+    owner = "acct_ws_quota_owner"
+    reset_at = int(time.time()) + 3600
+
+    async def seed_owner():
+        await _seed_subagent_ws_accounts(owner)
+        async with SessionLocal() as session:
+            await session.execute(
+                update(Account)
+                .where(Account.id == owner)
+                .values(status=AccountStatus.QUOTA_EXCEEDED, reset_at=reset_at)
+            )
+            await UsageRepository(session).add_entry(
+                owner, 100.0, window="primary", window_minutes=300, reset_at=reset_at
+            )
+
+    asyncio.run(seed_owner())
+    with TestClient(app_instance, client=("127.0.0.1", 50000)) as client:
+        service = get_proxy_service_for_app(app_instance)
+        service._remember_websocket_previous_response_owner(
+            previous_response_id="resp_ws_quota", api_key_id=None, account_id=owner
+        )
+        connect = AsyncMock(side_effect=AssertionError("exhausted owner must not dispatch"))
+        monkeypatch.setattr(service, "_open_upstream_websocket_with_budget", connect)
+        with client.websocket_connect("ws://localhost" + path) as websocket:
+            websocket.send_json({**_websocket_response_create("continue"), "previous_response_id": "resp_ws_quota"})
+            event = websocket.receive_json()
+
+    connect.assert_not_awaited()
+    assert event["type"] == "error"
+    assert event["status"] == 429, event
+    assert event["error"]["type"] == event["error"]["code"] == "usage_limit_reached"
+    assert event["error"]["resets_at"] == reset_at
 
 
 def test_backend_responses_websocket_preserves_recorded_previous_response_account_owner(

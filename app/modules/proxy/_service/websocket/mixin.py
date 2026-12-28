@@ -4830,7 +4830,11 @@ class _WebSocketMixin:
             # last connection failure from the caller's failover loop.
             raise _WebSocketConnectFailureEmitted
         if require_preferred_account and preferred_account_id is not None:
-            if error_code == ACCOUNT_USAGE_LIMIT_REACHED_ERROR_CODE or _facade()._is_local_account_cap_code(error_code):
+            if (
+                (error_code == USAGE_LIMIT_REACHED and selection.exhausted_owner_id == preferred_account_id)
+                or error_code == ACCOUNT_USAGE_LIMIT_REACHED_ERROR_CODE
+                or _facade()._is_local_account_cap_code(error_code)
+            ):
                 status_code, error_payload = selection_failure_response(selection)
                 await proxy._emit_websocket_connect_failure(
                     websocket,

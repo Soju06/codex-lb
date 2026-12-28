@@ -81,6 +81,15 @@ recovery remain separate constraints. Missing or invalid metadata, including
 JSON booleans, retains the established fallback. No setting or migration is
 required for this change.
 
+A required Responses owner narrows dispatch, while quota evidence still comes
+from the eligible pool before that restriction. The selector checks the
+owner's own usage first because paused or missing accounts can be absent from
+pool calculations. A healthy peer keeps the existing retirement path available.
+When all eligible accounts are exhausted, the earliest confirmed reset may
+belong to a peer. Where dashboard single-account routing applies, only the
+configured account counts. A previous-response reconnect keeps its existing
+[owner and API-key scope](../sticky-session-operations/spec.md#scenario-previous-response-owner-retains-required-preferred-semantics).
+
 ## Fast Mode and Service Tiers
 
 codex-lb accepts the OpenAI/Codex `service_tier` field on Responses and Chat

@@ -1897,6 +1897,12 @@ class ProxyService(
                         sticky_source,
                         legacy_sticky_key,
                     )
+                    # Reattachment can require the same account without changing
+                    # its routing provenance. File-only overrides stay owner-scoped.
+                    check_owner_pool = not preferred_account_overrides_single_account_routing and (
+                        (required_continuity and kind in {"stream", "http_bridge", "websocket"})
+                        or (kind == "http_bridge" and request_stage == "reattach")
+                    )
                     preferred_selection = await self._load_balancer.select_account(
                         dashboard_settings=settings,  # C2-3 resilience toggles
                         sticky_key=preferred_sticky_inputs[0],
@@ -1939,7 +1945,7 @@ class ProxyService(
                         traffic_class=effective_traffic_class,
                         concurrency_caps=concurrency_caps,
                         redact_sensitive_details=redact_sensitive_details,
-                        allow_usage_exhaustion_error=not required_preferred_account,
+                        allow_usage_exhaustion_error=not required_preferred_account or check_owner_pool,
                         api_key_id=api_key_id,
                         api_key_stream_fair_share_threshold_pct=api_key_fair_share_threshold_pct,
                     )

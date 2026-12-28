@@ -29,6 +29,7 @@ from app.modules.proxy._load_balancer.sticky_selection import (
     _filter_states_for_usage_limit_and_account_caps,
     _probing_result_requires_recovery_reservation,
     _release_selection_resources,
+    _scope_required_account,
     _select_account_preferring_budget_safe,
 )
 from app.modules.proxy._load_balancer.tunables import RoutingTunables
@@ -168,10 +169,16 @@ async def run_unbound_selection_path(
             selection_now = owner._clock.time()
             states, account_map = owner._prepare_sticky_selection_states(
                 selection_inputs,
-                required_account_id=required_account_id,
                 redact_sensitive_details=redact_sensitive_details,
                 routing_tunables=routing_tunables,
                 model=request.model,
+            )
+            states, account_map, quota_states = _scope_required_account(
+                states,
+                account_map,
+                required_account_id,
+                check_owner_pool=request.owner_restricted_selection and allow_usage_exhaustion_error,
+                now=selection_now,
             )
             effective_routing_costs = (
                 routing_costs_by_account_id
@@ -253,7 +260,7 @@ async def run_unbound_selection_path(
                         now=selection_now,
                         redact_sensitive_details=redact_sensitive_details,
                         allow_usage_exhaustion_error=allow_usage_exhaustion_error,
-                        usage_exhaustion_states=states,
+                        usage_exhaustion_states=quota_states,
                     )
 
                 # Fresh admissions prefer accounts upstream is not currently

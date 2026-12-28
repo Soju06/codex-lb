@@ -11955,8 +11955,10 @@ async def test_complete_transcript_recovery_arming_keeps_account_model_failover(
         session.pending_requests.append(request_state)
         session.queued_request_count = 1
         # The queued None sentinel terminates the stream.
+        request_event_queue = request_state.event_queue
+        assert request_event_queue is not None
         while True:
-            item = await request_state.event_queue.get()
+            item = await request_event_queue.get()
             if item is None:
                 break
         if False:

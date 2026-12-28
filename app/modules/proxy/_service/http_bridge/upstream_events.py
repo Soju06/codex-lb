@@ -1340,6 +1340,15 @@ async def _try_complete_transcript_recovery(
     request_state.fresh_upstream_request_text = replay_text
     request_state.fresh_upstream_request_is_retry_safe = True
     request_state.complete_transcript_recovery_anchor = recovery_anchor
+    # Retain the denial provenance before clearing the anchor for the
+    # unanchored replay: if the fresh retry declines without dispatching, the
+    # caller still runs the fail-closed rewrite and the denied-anchor
+    # retirement, whose selector reads the current ``previous_response_id``
+    # and proxy-injection flag. The retained provenance is restored below on
+    # that failure path so the denial is still retired.
+    denied_anchor_response_id = (
+        request_state.previous_response_id if request_state.proxy_injected_previous_response_id else None
+    )
     request_state.previous_response_id = None
     request_state.proxy_injected_previous_response_id = False
     request_state.hard_continuity_anchor = False
@@ -1477,6 +1486,14 @@ async def _try_complete_transcript_recovery(
             request_state.request_id,
             exc_info=True,
         )
+    if denied_anchor_response_id is not None:
+        # The replacement send never dispatched, so the caller's fail-closed
+        # denial bookkeeping (``_retire_denied_http_bridge_anchor``) still runs
+        # and selects the denied anchor from the request state.  Restore the
+        # retained proxy-injection provenance so the retirement can still find
+        # the anchor the recovery cleared for the unanchored replay.
+        request_state.previous_response_id = denied_anchor_response_id
+        request_state.proxy_injected_previous_response_id = True
     return False
 
 

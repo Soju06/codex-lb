@@ -36,6 +36,7 @@ from app.modules.proxy.sticky_repository import StickyOwnerLookup, StickySession
 from app.modules.request_logs.repository import RequestLogsRepository
 from app.modules.usage.mappers import usage_history_to_window_row
 from app.modules.usage.repository import AccountUsageLimitSnapshot, AdditionalUsageRepository, UsageRepository
+from tests.simulation.virtual_time import VirtualClock
 
 pytestmark = pytest.mark.unit
 
@@ -955,6 +956,61 @@ async def test_weekly_first_pinned_quota_requires_no_remaining_funding(
         assert selection.error_code == "usage_limit_reached"
         assert selection.exhausted_owner_id == owner.id
         assert selection.resets_at == (secondary[owner.id].reset_at if peer_quota == "exhausted" else peer.reset_at)
+    else:
+        assert selection.error_code == ("hard_affinity_saturated" if mapped else "continuity_owner_unavailable")
+        assert selection.resets_at is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mapped", [False, True])
+@pytest.mark.parametrize("window", ["owner_weekly", "peer_weekly", "peer_short"])
+@pytest.mark.parametrize("elapsed", [0.999, 1.0], ids=["before-reset", "at-reset"])
+async def test_weekly_first_rechecks_pinned_quota_at_selection(
+    selection_cache: AccountSelectionCache, monkeypatch: pytest.MonkeyPatch, mapped: bool, window: str, elapsed: float
+) -> None:
+    owner, peer = _account("owner"), _account("peer")
+    owner.status = peer.status = AccountStatus.QUOTA_EXCEEDED
+    owner_weekly = _usage_row(1, owner.id, window="secondary", used_percent=100.0)
+    peer_weekly = _usage_row(2, peer.id, window="secondary", used_percent=100.0)
+    expiring = owner_weekly if window == "owner_weekly" else peer_weekly
+    primary: dict[str, UsageHistory] = {}
+    if window == "peer_short":
+        peer.status = AccountStatus.RATE_LIMITED
+        peer_weekly.used_percent = 20.0
+        expiring = _usage_row(3, peer.id, window="primary", used_percent=100.0)
+        primary[peer.id] = expiring
+    clock = VirtualClock(epoch_value=int(time.time()))
+    expiring.reset_at = int(clock.time()) + 1
+    owner.reset_at = owner_weekly.reset_at
+    peer.reset_at = primary.get(peer.id, peer_weekly).reset_at
+    balancer, _, _, sticky_repo = _balancer(
+        [owner, peer], selection_cache, primary=primary, secondary={owner.id: owner_weekly, peer.id: peer_weekly}
+    )
+    balancer._clock = clock
+    if mapped:
+        sticky_repo.account_id = owner.id
+    evaluate = balancer._evaluate_weekly_first_selection_inputs
+
+    async def advance_after_filtering(*args: Any, **kwargs: Any) -> tuple[load_balancer_module.SelectionInputs, bool]:
+        snapshot = await evaluate(*args, **kwargs)
+        clock.step_to(elapsed)
+        return snapshot
+
+    monkeypatch.setattr(balancer, "_evaluate_weekly_first_selection_inputs", advance_after_filtering)
+    selection = await balancer.select_account(
+        routing_strategy="weekly_first",
+        sticky_key="pinned" if mapped else None,
+        sticky_kind=StickySessionKind.CODEX_SESSION if mapped else None,
+        required_account_id=owner.id,
+        required_continuity_owner=True,
+    )
+
+    assert selection.account is None and selection.lease is None
+    if mapped:
+        assert sticky_repo.account_id == owner.id and sticky_repo.updated_at is None
+    if elapsed < 1:
+        assert selection.error_code == "usage_limit_reached"
+        assert selection.resets_at == expiring.reset_at
     else:
         assert selection.error_code == ("hard_affinity_saturated" if mapped else "continuity_owner_unavailable")
         assert selection.resets_at is None

@@ -7511,6 +7511,7 @@ routing while checking quota across the request's eligible accounts.
 - **AND** the mapping stays unchanged and no unfunded account is admitted
 - **AND** a full short window counts even if the account has weekly quota or purchased credits
 - **AND** a weekly sample in the primary slot never counts as a separate short window
+- **AND** a window that has reset by selection time contributes neither exhaustion nor a reset time
 - **AND** missing weekly evidence cannot establish pool exhaustion
 - **AND** a long window covered by usable credits contributes neither exhaustion nor a reset, even during cooldown
 

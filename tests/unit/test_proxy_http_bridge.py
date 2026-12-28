@@ -11343,6 +11343,12 @@ async def test_complete_transcript_recovery_rolls_back_ambiguous_rebind_exceptio
             with pytest.raises(asyncio.CancelledError):
                 await recovery_task
             assert recovery_task.cancelled()
+            # The compensation await was entered but interrupted before it
+            # could detach the operation identity; the registration is
+            # preserved untouched so the bounded CAS fence keeps the claim
+            # safe (worst case: a lost retry, never a duplicate dispatch).
+            assert request_state.operation_registered is True
+            assert request_state.operation_id == original_operation.operation_id
         finally:
             release_compensation.set()
             if not recovery_task.done():
@@ -11468,7 +11474,16 @@ async def test_complete_transcript_recovery_blocks_second_fresh_replay(
     request_state.hard_continuity_anchor = True
     update_operation = AsyncMock(return_value=True)
     record_operation = AsyncMock()
-    rebind_operation = AsyncMock()
+    rebind_operation = AsyncMock(
+        return_value=_make_recovery_snapshot(
+            operation_id="op-recovery-after-fresh-replay",
+            session_id="durable-recovery-after-fresh-replay",
+        )
+    )
+    original_operation = _make_recovery_snapshot(
+        operation_id="op-recovery-after-fresh-replay",
+        session_id="durable-recovery-after-fresh-replay",
+    )
     service._durable_bridge = cast(
         Any,
         SimpleNamespace(
@@ -11476,6 +11491,7 @@ async def test_complete_transcript_recovery_blocks_second_fresh_replay(
             update_operation=update_operation,
             record_operation=record_operation,
             rebind_operation_for_complete_transcript=rebind_operation,
+            get_operation=AsyncMock(return_value=original_operation),
         ),
     )
     monkeypatch.setattr(
@@ -11504,6 +11520,85 @@ async def test_complete_transcript_recovery_blocks_second_fresh_replay(
     assert request_state.complete_transcript_recovery_anchor == "resp-stale-after-fresh-replay"
     assert rebind_operation.await_args is None
     assert retry.await_count == 0
+
+
+@pytest.mark.asyncio
+async def test_complete_transcript_recovery_fresh_replay_control_dispatches(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Control for the second-replay guard above: an otherwise-identical
+    # eligible request that has NOT been replayed yet reaches the retry,
+    # proving the guard (not a missing snapshot or ineligible state) is what
+    # blocks the second dispatch.
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    session = _make_bridge_session(key_value="recovery-fresh-replay-control")
+    session.durable_session_id = "durable-recovery-fresh-replay-control"
+    session.durable_owner_epoch = 4
+    session.last_completed_response_id = "resp-stale-fresh-replay-control"
+    request_state = _make_recovery_request_state("recovery-fresh-replay-control")
+    request_state.previous_response_id = None
+    request_state.complete_transcript_recovery_anchor = "resp-stale-fresh-replay-control"
+    request_state.complete_transcript_recovery_count = 0
+    request_state.complete_transcript_recovery_retry_authorized = False
+    request_state.operation_parent_response_id = None
+    request_state.operation_created = False
+    request_state.operation_dispatched = True
+    request_state.replay_count = 0
+    request_state.fresh_upstream_request_text = '{"type":"response.create","input":[{"type":"message"}]}'
+    request_state.fresh_upstream_request_is_retry_safe = True
+    request_state.proxy_injected_previous_response_id = False
+    request_state.hard_continuity_anchor = True
+    rebind_operation = AsyncMock(
+        return_value=SimpleNamespace(
+            rebound=True,
+            created=False,
+            recovery_dispatch_count=1,
+            rebound_from_session_id="durable-recovery-fresh-replay-control",
+            rebound_from_account_id="acc-original",
+            rebound_from_model="gpt-original",
+            rebound_from_parent_response_id="resp-original",
+            rebound_from_request_text='{"type":"response.create","previous_response_id":"resp-stale","input":[]}',
+        )
+    )
+    original_operation = _make_recovery_snapshot(
+        operation_id="op-recovery-fresh-replay-control",
+        session_id="durable-recovery-fresh-replay-control",
+    )
+    service._durable_bridge = cast(
+        Any,
+        SimpleNamespace(
+            get_complete_transcript=AsyncMock(return_value=[object()]),
+            update_operation=AsyncMock(return_value=True),
+            record_operation=AsyncMock(),
+            rebind_operation_for_complete_transcript=rebind_operation,
+            get_operation=AsyncMock(return_value=original_operation),
+        ),
+    )
+    monkeypatch.setattr(
+        http_bridge_upstream_events_module,
+        "build_complete_replay_payload",
+        lambda *_args, **_kwargs: '{"type":"response.create","input":[{"type":"message"},{"type":"assistant"}]}',
+    )
+    _make_recovery_settings(monkeypatch, instance_id="instance-recovery-fresh-replay-control")
+    retry = AsyncMock(return_value=True)
+    service._retry_http_bridge_request_on_fresh_upstream = retry
+    monkeypatch.setattr(
+        service,
+        "_http_bridge_retry_circuit_generation",
+        AsyncMock(return_value=(True, None)),
+    )
+
+    recovered = await http_bridge_upstream_events_module._try_complete_transcript_recovery(
+        service,
+        session,
+        request_state,
+    )
+
+    assert recovered is True
+    assert request_state.complete_transcript_recovery_count == 1
+    assert request_state.complete_transcript_recovery_retry_authorized is True
+    assert rebind_operation.await_count == 1
+    assert retry.await_count == 1
 
 
 def _make_recovery_trigger_request_state(request_id: str) -> proxy_service._WebSocketRequestState:
@@ -11652,37 +11747,101 @@ async def test_complete_transcript_recovery_arming_keeps_account_model_failover(
 ) -> None:
     # With the recovery flag on, root-recovery arming must not set
     # ``hard_continuity_anchor``: that flag also suppresses account-model
-    # failover for unanchored hard requests (upstream_events.py:5472), so an
-    # armed request would fail where the flag-off path recovers. A plain
-    # history that hits a first-account model rejection still fails over to a
-    # replacement account, exactly as it does with the flag off.
+    # failover for unanchored hard requests (upstream_events.py:5543), so an
+    # armed request would fail where the flag-off path recovers. Drive the real
+    # ``_stream_via_http_bridge`` path with a durable lookup carrying a
+    # ``latest_response_id`` and an unanchored hard request: the arming branch
+    # (streaming.py:2551-2576) must record the recovery anchor without the
+    # continuity flag, so a subsequent first-account model rejection still
+    # fails over to a replacement account, exactly as it does with the flag
+    # off.
     service = proxy_service.ProxyService(cast(Any, nullcontext()))
-    request_state = proxy_service._WebSocketRequestState(
-        request_id="req-recovery-failover",
-        model="gpt-5.4",
-        service_tier=None,
-        reasoning_effort=None,
-        api_key_reservation=None,
-        started_at=time.monotonic(),
-        awaiting_response_created=True,
-        event_queue=asyncio.Queue(),
-        # An unanchored hard request: no previous_response_id. Arming records
-        # the durable recovery anchor without setting hard_continuity_anchor.
-        previous_response_id=None,
-        hard_continuity_anchor=False,
-        request_text='{"type":"response.create","model":"gpt-5.4","input":"hello"}',
-        transport="http",
-        skip_request_log=True,
+    payload = proxy_service.ResponsesRequest.model_validate(
+        {
+            "model": "gpt-5.4",
+            "instructions": "hi",
+            "input": [{"role": "user", "content": [{"type": "input_text", "text": "hello"}]}],
+        }
     )
+    event_queue = asyncio.Queue()
+    await event_queue.put(None)
+
+    def fake_prepare(
+        _prepared_payload: proxy_service.ResponsesRequest,
+        _headers: dict[str, str] | Any,
+        *,
+        api_key: proxy_service.ApiKeyData | None,
+        api_key_reservation: proxy_service.ApiKeyUsageReservationData | None,
+        request_id: str,
+        client_ip: str | None = None,
+    ) -> tuple[proxy_service._WebSocketRequestState, str]:
+        del api_key, api_key_reservation, request_id, client_ip
+        request_state = proxy_service._WebSocketRequestState(
+            request_id="req-recovery-failover",
+            model="gpt-5.4",
+            service_tier=None,
+            reasoning_effort=None,
+            api_key_reservation=None,
+            started_at=time.monotonic(),
+            awaiting_response_created=True,
+            event_queue=event_queue,
+            # An unanchored hard request: no previous_response_id. Arming
+            # records the durable recovery anchor without setting
+            # hard_continuity_anchor.
+            previous_response_id=None,
+            hard_continuity_anchor=False,
+            request_text='{"type":"response.create","model":"gpt-5.4","input":"hello"}',
+            transport="http",
+            skip_request_log=True,
+        )
+        return request_state, '{"type":"response.create"}'
+
     session = _make_bridge_session(
         key=proxy_service._HTTPBridgeSessionKey("session_header", "bridge-recovery-failover", None),
         key_value="bridge-recovery-failover",
-        pending_requests=deque([request_state]),
-        queued_request_count=1,
     )
     session.account = cast(Any, SimpleNamespace(id="acc-rejected", status=AccountStatus.ACTIVE))
     session.last_upstream_close_code = 1011
     session.upstream = cast(Any, SimpleNamespace(send_text=AsyncMock(), close=AsyncMock()))
+    service._http_bridge_sessions[session.key] = session
+
+    durable_lookup = DurableBridgeLookup(
+        session_id="durable-recovery-failover",
+        canonical_kind="session_header",
+        canonical_key="bridge-recovery-failover",
+        api_key_scope="__anonymous__",
+        account_id="acc-rejected",
+        owner_instance_id=_make_app_settings(
+            http_responses_session_bridge_complete_transcript_recovery_enabled=True
+        ).http_responses_session_bridge_instance_id,
+        owner_epoch=1,
+        lease_expires_at=datetime.now(timezone.utc) + timedelta(seconds=60),
+        state=HttpBridgeSessionState.ACTIVE,
+        latest_turn_state="http_turn_recovered",
+        latest_response_id="resp-armed-root",
+    )
+
+    captured_request_state: dict[str, Any] = {}
+
+    async def fake_stream_events_with_terminator(
+        _session: proxy_service._HTTPBridgeSession,
+        *,
+        request_state: proxy_service._WebSocketRequestState,
+        text_data: str,
+        **_kwargs: object,
+    ):
+        del text_data
+        captured_request_state["value"] = request_state
+        session.pending_requests.append(request_state)
+        session.queued_request_count = 1
+        # The queued None sentinel terminates the stream.
+        while True:
+            item = await request_state.event_queue.get()
+            if item is None:
+                break
+        if False:
+            yield ""
+
     monkeypatch.setattr(
         proxy_service,
         "get_settings",
@@ -11691,13 +11850,70 @@ async def test_complete_transcript_recovery_arming_keeps_account_model_failover(
     monkeypatch.setattr(
         proxy_service,
         "get_settings_cache",
-        lambda: SimpleNamespace(get=AsyncMock(return_value=DashboardSettings())),
+        lambda: cast(
+            Any,
+            SimpleNamespace(
+                get=AsyncMock(
+                    return_value=SimpleNamespace(
+                        sticky_threads_enabled=False,
+                        openai_cache_affinity_max_age_seconds=1800,
+                        http_responses_session_bridge_prompt_cache_idle_ttl_seconds=3600,
+                        http_responses_session_bridge_gateway_safe_mode=False,
+                    )
+                )
+            ),
+        ),
     )
+    monkeypatch.setattr(
+        service._durable_bridge,
+        "lookup_request_targets",
+        AsyncMock(return_value=durable_lookup),
+    )
+    monkeypatch.setattr(service._durable_bridge, "lookup_retry_circuit", AsyncMock(return_value=None))
+    # A live local session keeps the fresh-reattach durable-anchor injection
+    # (streaming.py:2451-2468) from rewriting ``effective_payload`` with the
+    # durable anchor; the arming branch must therefore see the untouched,
+    # unanchored payload.
+    monkeypatch.setattr(service, "_http_bridge_has_live_local_session", AsyncMock(return_value=True))
+    monkeypatch.setattr(service, "_prepare_http_bridge_request", fake_prepare)
+    monkeypatch.setattr(service, "_get_or_create_http_bridge_session", AsyncMock(return_value=session))
+    monkeypatch.setattr(service, "_submit_http_bridge_request", AsyncMock())
+    monkeypatch.setattr(service, "_stream_http_bridge_session_events", fake_stream_events_with_terminator)
+    monkeypatch.setattr(service, "_detach_http_bridge_request", AsyncMock())
     reconnect = AsyncMock()
     monkeypatch.setattr(service, "_reconnect_http_bridge_session", reconnect)
-    release_lease = AsyncMock()
-    monkeypatch.setattr(service._load_balancer, "release_account_lease", release_lease)
+    monkeypatch.setattr(service, "_release_request_state_account_response_create_lease", AsyncMock())
+    monkeypatch.setattr(service._load_balancer, "release_account_lease", AsyncMock())
+    monkeypatch.setattr(service, "_retire_http_bridge_after_drain_if_ready", AsyncMock())
 
+    chunks = [
+        chunk
+        async for chunk in service._stream_via_http_bridge(
+            payload,
+            headers={"x-codex-session-id": "bridge-recovery-failover"},
+            codex_session_affinity=True,
+            propagate_http_errors=False,
+            openai_cache_affinity=True,
+            api_key=None,
+            api_key_reservation=None,
+            suppress_text_done_events=False,
+            idle_ttl_seconds=120.0,
+            codex_idle_ttl_seconds=1800.0,
+            max_sessions=8,
+            queue_limit=4,
+        )
+    ]
+
+    assert chunks == []
+    request_state = captured_request_state.get("value")
+    assert isinstance(request_state, proxy_service._WebSocketRequestState)
+    # The recovery flag armed the durable predecessor without setting the
+    # continuity anchor: that flag would suppress account-model failover.
+    assert request_state.complete_transcript_recovery_anchor == "resp-armed-root"
+    assert request_state.hard_continuity_anchor is False
+
+    # Deliver the first-account model rejection to the reader and confirm the
+    # armed request still fails over to a replacement account.
     model_rejection_frame = json.dumps(
         {
             "type": "response.failed",
@@ -37988,6 +38204,7 @@ async def test_retry_http_bridge_request_on_fresh_upstream_reconnects_without_re
         request_state=request_state,
         restart_reader=True,
         require_same_account=False,
+        require_bound_account=False,
         require_preferred_account=False,
     )
     send_text.assert_not_awaited()
@@ -38046,6 +38263,7 @@ async def test_retry_http_bridge_request_on_fresh_upstream_requires_file_pin_own
         request_state=request_state,
         restart_reader=True,
         require_same_account=False,
+        require_bound_account=False,
         require_preferred_account=True,
     )
 

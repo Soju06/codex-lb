@@ -5166,6 +5166,7 @@ class _HTTPBridgeRequestSubmitMixin:
         text_data: str,
         send_request: bool = True,
         require_same_account: bool = False,
+        require_bound_account: bool = False,
         on_send_started: Callable[[], None] | None = None,
     ) -> bool:
         clock = clock_for(self)
@@ -5211,6 +5212,7 @@ class _HTTPBridgeRequestSubmitMixin:
                 request_state=request_state,
                 restart_reader=True,
                 require_same_account=require_same_account,
+                require_bound_account=require_bound_account,
                 require_preferred_account=request_state.file_required_preferred_account,
             )
             if send_request:

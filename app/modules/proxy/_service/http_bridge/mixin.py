@@ -1979,6 +1979,7 @@ class _HTTPBridgeMixin(
         release_account_response_create_lease: bool = False,
         require_security_work_authorized: bool = False,
         require_same_account: bool = False,
+        require_bound_account: bool = False,
         prefer_same_account: bool = False,
         require_preferred_account: bool = False,
         owner_rebind_affinity: _AffinityPolicy | None = None,
@@ -2075,7 +2076,13 @@ class _HTTPBridgeMixin(
                 ("account-neutral recovery", session.account.id if account_neutral_recovery else None),
             )
             close_skips_account = not prefer_same_account and session.last_upstream_close_code == 1011
+            # The gated transcript recovery authorizes the replay on a durable
+            # rebound operation bound to one account; its fresh send must honor
+            # that choice even on a soft-affinity session, where the ordinary
+            # reconnect would otherwise fall back from the preferred account.
             hard_close_account_bound = session.key.strength == "hard" and (close_skips_account or require_same_account)
+            if require_bound_account and not hard_close_account_bound:
+                hard_close_account_bound = True
             skip_same_account = (
                 session.key.strength != "hard" and close_skips_account and required_preferred_account_id is None
             )

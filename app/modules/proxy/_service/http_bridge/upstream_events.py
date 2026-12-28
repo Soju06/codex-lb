@@ -1427,6 +1427,7 @@ async def _try_complete_transcript_recovery(
             request_state=request_state,
             text_data=replay_text,
             require_same_account=True,
+            require_bound_account=True,
             on_send_started=mark_recovery_send_started,
         )
         if retried:
@@ -5277,7 +5278,14 @@ class _HTTPBridgeUpstreamEventsMixin:
             # opted in; every failure leaves the fail-closed rewrite below
             # untouched. The unsafe partial-replay path is out of scope for
             # this flag.
-            if await _try_complete_transcript_recovery(self, session, status_request_state):
+            # The handoff reconnects the whole session but resends only the
+            # selected turn, so authorize it only when no sibling request is
+            # pending on the old connection: a sibling dispatched on it would
+            # lose its remaining output. The fail-closed rewrite still covers
+            # every request when a sibling is pending.
+            if not has_other_pending_requests and await _try_complete_transcript_recovery(
+                self, session, status_request_state
+            ):
                 return
             status_request_state.error_http_status_override = 502
             status_request_state.previous_response_not_found_rewritten = (

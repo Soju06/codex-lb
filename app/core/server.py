@@ -13,6 +13,7 @@ from typing import NoReturn
 import uvicorn
 
 from app.core import shutdown as shutdown_state
+from app.core.windows_accept import keep_listening_after_aborted_accept
 
 logger = logging.getLogger("uvicorn.error")
 
@@ -68,6 +69,7 @@ class GracefulDrainServer(uvicorn.Server):
         # handlers. Lifespan startup is too late: SIGTERM may already have
         # committed the one-way barrier by then.
         shutdown_state.prepare_server_start()
+        keep_listening_after_aborted_accept()
         await super().serve(sockets=sockets)
 
     def handle_exit(self, sig: int, frame: FrameType | None) -> None:

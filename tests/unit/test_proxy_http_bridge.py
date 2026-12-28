@@ -11742,6 +11742,90 @@ async def test_complete_transcript_recovery_trigger_fails_closed_when_reader_dec
 
 
 @pytest.mark.asyncio
+async def test_complete_transcript_recovery_failed_replay_still_retires_denied_anchor(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A proxy-injected full-resend anchor whose recovery declines after the
+    # durable rebind must still reach the ordinary denial cleanup. The
+    # recovery clears ``previous_response_id``/``proxy_injected_previous_response_id``
+    # to authorize the unanchored replay; when the fresh retry returns False
+    # the reader restores the retained provenance so the fail-closed
+    # ``_retire_denied_http_bridge_anchor`` can still select the denied anchor
+    # (upstream_events.py:3151-3163 selector) instead of silently keeping the
+    # dead anchor in the session.
+    service = proxy_service.ProxyService(cast(Any, nullcontext()))
+    session = _make_bridge_session(key_value="recovery-denied-anchor-retained")
+    session.durable_session_id = "durable-recovery-denied-anchor-retained"
+    session.durable_owner_epoch = 3
+    session.last_completed_response_id = "resp-denied-retained"
+    request_state = _make_recovery_request_state("recovery-denied-anchor-retained")
+    request_state.previous_response_id = "resp-denied-retained"
+    request_state.proxy_injected_previous_response_id = True
+    request_state.proxy_injected_anchor_had_full_resend_payload = True
+    rebind_operation = AsyncMock(
+        return_value=SimpleNamespace(
+            rebound=True,
+            created=False,
+            recovery_dispatch_count=1,
+            rebound_from_session_id="durable-original",
+            rebound_from_account_id="acc-original",
+            rebound_from_model="gpt-original",
+            rebound_from_parent_response_id="resp-original",
+            rebound_from_request_text='{"type":"response.create","previous_response_id":"resp-denied-retained","input":[]}',
+        )
+    )
+    rollback_operation = AsyncMock(return_value=True)
+    service._durable_bridge = cast(
+        Any,
+        SimpleNamespace(
+            get_complete_transcript=AsyncMock(return_value=[SimpleNamespace(represented_turn_count=1)]),
+            rebind_operation_for_complete_transcript=rebind_operation,
+            rollback_operation_before_dispatch=rollback_operation,
+            get_operation=AsyncMock(
+                return_value=_make_recovery_snapshot(
+                    operation_id="op-recovery-denied-anchor-retained",
+                    session_id="durable-recovery-denied-anchor-retained",
+                )
+            ),
+        ),
+    )
+    monkeypatch.setattr(
+        http_bridge_upstream_events_module,
+        "build_complete_replay_payload",
+        lambda *_args, **_kwargs: '{"type":"response.create","input":[{"type":"message"}]}',
+    )
+    _make_recovery_settings(monkeypatch, instance_id="instance-recovery-denied-anchor-retained")
+    monkeypatch.setattr(
+        service,
+        "_http_bridge_retry_circuit_generation",
+        AsyncMock(return_value=(True, None)),
+    )
+    # The replacement send never dispatches: the retry path declines before
+    # the socket send, so the fallback runs and the recovery returns False.
+    retry = AsyncMock(return_value=False)
+    service._retry_http_bridge_request_on_fresh_upstream = retry
+
+    recovered = await http_bridge_upstream_events_module._try_complete_transcript_recovery(
+        service,
+        session,
+        request_state,
+    )
+
+    assert recovered is False
+    # The failure path restores the retained proxy-injection provenance so the
+    # caller's retirement selector can still find the denied anchor.
+    assert request_state.previous_response_id == "resp-denied-retained"
+    assert request_state.proxy_injected_previous_response_id is True
+    denied_anchor_id = http_bridge_upstream_events_module._denied_proxy_injected_anchor_id([request_state])
+    assert denied_anchor_id == "resp-denied-retained"
+    # The dispatch fence is untouched: the operation was never dispatched, so
+    # the pre-dispatch cleanup rolls the rebind back and the request state
+    # keeps the fenced registration it needs for the fail-closed fallback.
+    rollback_operation.assert_awaited_once()
+    assert request_state.operation_dispatched is False
+
+
+@pytest.mark.asyncio
 async def test_complete_transcript_recovery_arming_keeps_account_model_failover(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

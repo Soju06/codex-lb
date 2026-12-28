@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import sys
 import time
-from collections.abc import Collection
-from dataclasses import dataclass, replace
+from collections.abc import Collection, Mapping
+from dataclasses import dataclass, field, replace
 
 from app.modules.proxy import limit_backoff
 from app.modules.proxy.account_cache import get_account_selection_cache
@@ -25,6 +25,8 @@ class AnthropicQuotaEligibility:
     weekly_exhausted_count: int = 0
     paid_fallback_account_ids: frozenset[str] = frozenset()
     burn_first_account_ids: frozenset[str] = frozenset()
+    reserve_floor_blocks: Mapping[str, int | None] = field(default_factory=dict)
+    reserve_floor_count: int = 0
 
 
 def filter_attempted_eligibility(

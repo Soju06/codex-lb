@@ -13,12 +13,14 @@ class CallerSelectionPolicy:
     traffic_class: TrafficClass
     allow_personal_fallback: bool
     is_unauthenticated: bool = False
+    owner_traffic: bool = False
 
 
 def resolve_caller_selection_policy(
     api_key: ApiKeyData | None,
     *,
     traffic_class: TrafficClass = TRAFFIC_CLASS_FOREGROUND,
+    owner_traffic: bool = False,
 ) -> CallerSelectionPolicy:
     app_settings = get_settings()
     scoped_account_ids = (
@@ -44,4 +46,5 @@ def resolve_caller_selection_policy(
         traffic_class=effective_traffic_class,
         allow_personal_fallback=allow_personal_fallback,
         is_unauthenticated=api_key is None,
+        owner_traffic=owner_traffic,
     )

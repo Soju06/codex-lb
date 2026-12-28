@@ -117,6 +117,7 @@ def _account_recovery_at(state: AccountState, current: float) -> float | None:
             state.error_rule_cooldown_until,
             state.cooldown_until,
             _account_transient_backoff_until(state),
+            state.reserve_floor_until,
         )
         if ts is not None and ts > current
     ]
@@ -140,7 +141,7 @@ def _selection_failure(
                 else (state.reset_at if state.reset_at is not None else state.primary_reset_at)
             ),
             cooldown_until=_timestamp_as_utc(_account_cooldown_until(state, current)),
-            deactivation_reason=state.deactivation_reason,
+            deactivation_reason="reserve_floor" if state.reserve_floor_blocked else state.deactivation_reason,
             plan_type=state.plan_type,
             transient_backoff_until=_timestamp_as_utc(_account_transient_backoff_until(state)),
         )

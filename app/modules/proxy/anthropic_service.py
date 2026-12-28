@@ -138,6 +138,7 @@ from app.modules.proxy.error_rule_actions import (
 from app.modules.proxy.load_balancer import LoadBalancer
 from app.modules.proxy.openrouter_usage import chat_usage, collect_chat_usage
 from app.modules.proxy.repo_bundle import ProxyRepoFactory
+from app.modules.proxy.reserve_floor import is_owner_traffic
 from app.modules.proxy.runtime_state import AccountLease
 from app.modules.usage.anthropic_live_quota import observe_anthropic_quota
 
@@ -201,6 +202,7 @@ class AnthropicProxyService(AnthropicCountTokensMixin):
         useragent, useragent_group = _request_log_useragent_fields(inbound_headers)
         if provider_name == ANTHROPIC_PROVIDER_NAME:
             require_claude_code_client(useragent_group)
+        owner_traffic = is_owner_traffic(useragent)
         sticky_key = messages_sticky_key(
             payload,
             inbound_headers,
@@ -232,6 +234,14 @@ class AnthropicProxyService(AnthropicCountTokensMixin):
         try:
             pinned_account = await anchor.pinned()
             if pinned_account is not None:
+                if not owner_traffic:
+                    await self._require_anchor_allowed(
+                        pinned_account.id,
+                        payload.model,
+                        provider_name=provider_name,
+                        quota_key=quota_key,
+                        api_key=api_key,
+                    )
                 first_account = pinned_account
             else:
                 first_account, first_lease = await self._select_account(
@@ -242,6 +252,7 @@ class AnthropicProxyService(AnthropicCountTokensMixin):
                     quota_key=quota_key,
                     api_key=api_key,
                     lease_kind="stream",
+                    owner_traffic=owner_traffic,
                 )
         except AnthropicProxyError as exc:
             if not wait_enabled or exc.retry_at is None:
@@ -302,6 +313,7 @@ class AnthropicProxyService(AnthropicCountTokensMixin):
                                     quota_key=quota_key,
                                     api_key=api_key,
                                     lease_kind="stream",
+                                    owner_traffic=owner_traffic,
                                 )
                                 lease_holder.set(lease)
                                 selected_account_ids.add(account.id)

@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 from app.core.balancer.opportunistic import _filter_opportunistic_candidates
 from app.core.balancer.state import HEALTH_TIER_HEALTHY, TRAFFIC_CLASS_OPPORTUNISTIC, AccountState, TrafficClass
-from app.core.balancer.tiers import reserve_account_ids, shared_first
+from app.core.balancer.tiers import reserve_account_ids, reserve_floors, shared_first
 from app.core.config.settings import get_settings
 from app.db.models import AccountStatus
 
@@ -58,6 +58,8 @@ def eligible_accounts(
                 state.reset_at = None
             elif not bypass_standard_quota:
                 continue
+        if state.reserve_floor_blocked:
+            continue
         if state.error_rule_cooldown_until is not None:
             if current < state.error_rule_cooldown_until:
                 continue
@@ -112,6 +114,11 @@ def prefer_regular_accounts(
             allow_personal_fallback=allow_personal_fallback,
             ignore_standard_quota=ignore_standard_quota,
         ).available
+
+    floored = reserve_floors()
+    if any(state.account_id not in floored for state in available):
+        available = [state for state in available if state.account_id not in floored]
+        states = [state for state in states if state.account_id not in floored]
 
     def healthy(state: AccountState) -> bool:
         primary = state.raw_used_percent if state.raw_used_percent is not None else state.used_percent

@@ -4,6 +4,7 @@ import hashlib
 import re
 from datetime import datetime, timedelta, timezone
 
+from app.core.balancer.tiers import reserve_floors
 from app.core.providers import normalize_provider_name
 from app.db.models import AccountStatus
 from app.modules.accounts.schemas import AccountSummary
@@ -159,10 +160,21 @@ def quota_windows(summary: AccountSummary) -> list[tuple[str, float | None, date
     return out
 
 
+def agent_windows(summary: AccountSummary) -> list[tuple[str, float | None, datetime | None]]:
+    floor = reserve_floors().get(summary.account_id, 0.0)
+    observed = _utc(summary.quota_observed_at)
+    if floor and (observed is None or datetime.now(timezone.utc) - observed > STALE_AFTER):
+        floor = 100.0
+    return [
+        (kind, None if remaining is None else max(0.0, remaining - floor), reset)
+        for kind, remaining, reset in quota_windows(summary)
+    ]
+
+
 def headroom_usable(summary: AccountSummary) -> bool:
     if summary.status != AccountStatus.ACTIVE.value or not is_pool_usable(summary):
         return False
-    return all(remaining is None or remaining > 0 for _, remaining, _ in quota_windows(summary))
+    return all(remaining is None or remaining > 0 for _, remaining, _ in agent_windows(summary))
 
 
 def codex_windows(summary: AccountSummary, now: datetime) -> tuple[float, datetime, float | None] | None:

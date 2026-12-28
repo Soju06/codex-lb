@@ -290,6 +290,15 @@ returns from reserve. When all other eligible accounts are unavailable or draini
 85% short-window or 90% long-window usage), healthy reserves can take the full load. If neither group
 is healthy, normal fallback rules apply. Caller restrictions and explicit single-account scopes still apply.
 
+To keep part of a Claude account for its owner's own apps, set `AGENT_LB_POOL_RESERVE_FLOORS` to
+`local-account-id=20`. Agents then use that account only when no other account can serve them, and stop when 20%
+of either the short or the weekly window is left. They also stop when the last usage reading is older than 30
+minutes. Sticky sessions and thread continuations follow the same rule. Refusals carry the reset time. Requests
+whose Claude Code entrypoint is listed in `AGENT_LB_POOL_RESERVE_OWNER_ENTRYPOINTS` (default `local_projects`,
+Claude Projects) may use the remainder. Traffic that goes straight to Anthropic never passes the floor. Set the
+same value on every proxy that can use the account. The headroom guard for callers without an API key still
+applies first; set `AGENT_LB_PROXY_UNAUTHENTICATED_HEADROOM_FLOOR_PERCENT=0` if those callers include the owner.
+
 The Docker Compose `postgres` profile uses the Postgres 18 image and mounts the named data volume at
 `/var/lib/postgresql`, the parent of the image's versioned `PGDATA` directory.
 

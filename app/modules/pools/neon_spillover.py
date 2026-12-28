@@ -5,7 +5,7 @@ from typing import Any
 from app.core.providers import normalize_provider_name
 from app.core.utils.task_class import normalize_task_class
 from app.modules.accounts.schemas import AccountSummary
-from app.modules.pools.account_rows import headroom_usable, quota_windows
+from app.modules.pools.account_rows import agent_windows, headroom_usable
 
 NEON_FIVE_HOUR_SPILLOVER_PCT = 15.0
 _NEON_WEEKLY_DRAIN_FLOOR_PCT = 10.0
@@ -38,13 +38,13 @@ def anthropic_health(summaries: list[AccountSummary]) -> dict[str, Any]:
     five_hour_vals = [
         remaining
         for summary in usable
-        for kind, remaining, _ in quota_windows(summary)
+        for kind, remaining, _ in agent_windows(summary)
         if kind == "5h" and remaining is not None
     ]
     weekly_vals = [
         remaining
         for summary in usable
-        for kind, remaining, _ in quota_windows(summary)
+        for kind, remaining, _ in agent_windows(summary)
         if kind == "weekly" and remaining is not None
     ]
     five_hour_avg = round(sum(five_hour_vals) / len(five_hour_vals), 2) if five_hour_vals else None

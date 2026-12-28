@@ -15,11 +15,11 @@ from app.db.models import AccountStatus
 from app.dependencies import AccountsContext, get_accounts_context
 from app.modules.accounts.schemas import AccountSummary
 from app.modules.pools.account_rows import (
+    agent_windows,
     build_rows,
     codex_fallback_eligible,
     codex_windows,
     headroom_usable,
-    quota_windows,
 )
 from app.modules.pools.gemini_quota import gemini_pool
 from app.modules.pools.neon_pick import build_neon_pick
@@ -47,11 +47,11 @@ def _utc(value: datetime | None) -> datetime | None:
 
 
 def _first(summary: AccountSummary, kind: str) -> float | None:
-    return next((remaining for name, remaining, _ in quota_windows(summary) if name == kind), None)
+    return next((remaining for name, remaining, _ in agent_windows(summary) if name == kind), None)
 
 
 def _recovery_at(summary: AccountSummary, now: datetime) -> datetime | None:
-    blocking = [reset for _, remaining, reset in quota_windows(summary) if remaining is not None and remaining <= 0]
+    blocking = [reset for _, remaining, reset in agent_windows(summary) if remaining is not None and remaining <= 0]
     if summary.status in _LIMITED and summary.rate_limit_reset_at is not None:
         blocking.append(_utc(summary.rate_limit_reset_at))
     future = [reset for reset in blocking if reset is not None and reset > now]
@@ -92,7 +92,7 @@ def provider_headroom(
             if _first(summary, "5h") is None:
                 five_hour.append(100.0)
     capacity = sum(
-        min([remaining for _, remaining, _ in quota_windows(summary) if remaining is not None] or [100.0]) / 100.0
+        min([remaining for _, remaining, _ in agent_windows(summary) if remaining is not None] or [100.0]) / 100.0
         for summary in usable
     )
     workers = math.floor(capacity * workers_per_account)
@@ -102,13 +102,13 @@ def provider_headroom(
     weekly_resets = [
         reset
         for summary in routable
-        for kind, _, reset in quota_windows(summary)
+        for kind, _, reset in agent_windows(summary)
         if kind == "weekly" and reset is not None and reset > now
     ]
     five_hour_resets = [
         reset
         for summary in routable
-        for kind, _, reset in quota_windows(summary)
+        for kind, _, reset in agent_windows(summary)
         if kind == "5h" and reset is not None and reset > now
     ]
     weekly_resets_at = min(weekly_resets, default=None)

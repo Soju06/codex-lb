@@ -4,11 +4,12 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import Annotated, Literal
 
-from pydantic import Field, model_validator
+from pydantic import AfterValidator, Field, model_validator
 from pydantic_settings import NoDecode, SettingsConfigDict
 
 from app.core.auth.dashboard_mode import DashboardAuthMode
 from app.core.config.error_rule_schema import ErrorRule
+from app.core.config.reserve_floors import valid_reserve_floors
 from app.core.config.settings_defaults import (
     DEFAULT_CONVERSATION_ARCHIVE_DIR,
     DEFAULT_DATABASE_URL,
@@ -277,6 +278,8 @@ class SettingsFields(GeminiSettingsFields):
     proxy_unauthenticated_post_reset_window_seconds: int = Field(default=3600, ge=0)
     pool_personal_account_ids: str = ""
     pool_reserve_account_ids: str = ""
+    pool_reserve_floors: Annotated[str, AfterValidator(valid_reserve_floors)] = ""
+    pool_reserve_owner_entrypoints: str = "local_projects"
     pool_headroom_workers_per_account: int = Field(default=4, ge=1)
 
     identity_enabled: bool = True

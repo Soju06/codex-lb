@@ -1,8 +1,9 @@
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import Protocol, TypeVar
 
+from app.core.config.reserve_floors import parse_reserve_floors
 from app.core.config.settings import get_settings
 
 
@@ -15,7 +16,11 @@ T = TypeVar("T", bound=_HasAccountId)
 
 def reserve_account_ids() -> frozenset[str]:
     raw = get_settings().pool_reserve_account_ids
-    return frozenset(part.strip() for part in raw.split(",") if part.strip())
+    return frozenset(part.strip() for part in raw.split(",") if part.strip()) | reserve_floors().keys()
+
+
+def reserve_floors() -> Mapping[str, float]:
+    return parse_reserve_floors(get_settings().pool_reserve_floors)
 
 
 def personal_prefixes() -> tuple[str, ...]:

@@ -25,11 +25,13 @@ from app.modules.proxy.anthropic_rate_limits import (
     bounded_retry_at,
     kimi_monthly_selection_state,
 )
+from app.modules.proxy.caller_policy import CallerSelectionPolicy
 from app.modules.proxy.load_balancer_policy import (
     _ROUTING_POLICY_NORMAL,
     _normalize_account_routing_policy,
     _usage_refresh_interval_seconds,
 )
+from app.modules.proxy.reserve_floor import floor_block
 from app.modules.proxy.runtime_state import RuntimeState
 from app.modules.proxy.usage_credit_snapshot import extract_credit_status
 from app.modules.usage.mappers import usage_history_to_window_row
@@ -49,6 +51,7 @@ def _build_states(
     ignore_primary_quota_account_ids: frozenset[str] = frozenset(),
     burn_first_account_ids: frozenset[str] = frozenset(),
     sticky_key: str | None = None,
+    caller_policy: CallerSelectionPolicy | None = None,
 ) -> tuple[list[AccountState], dict[str, Account]]:
     states: list[AccountState] = []
     account_map: dict[str, Account] = {}
@@ -72,6 +75,11 @@ def _build_states(
         if account.id in burn_first_account_ids and state.routing_policy == _ROUTING_POLICY_NORMAL:
             state.routing_policy = ROUTING_POLICY_BURN_FIRST
         state.ignore_standard_quota = account.id in ignore_standard_quota_account_ids
+        if caller_policy is None or not caller_policy.owner_traffic:
+            block = floor_block(account.id, (latest_primary.get(account.id), secondary_entry))
+            if block is not None:
+                state.reserve_floor_blocked = True
+                state.reserve_floor_until = block.until
         states.append(state)
         account_map[account.id] = account
     return states, account_map

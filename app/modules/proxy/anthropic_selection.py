@@ -7,6 +7,7 @@ from functools import partial
 from app.core.anthropic.models import AnthropicMessageRequest
 from app.core.anthropic.quota_keys import model_quota_key
 from app.core.balancer import TRAFFIC_CLASS_FOREGROUND, TrafficClass
+from app.core.balancer.tiers import reserve_floors
 from app.core.config.settings import get_settings
 from app.core.providers import ANTHROPIC_PROVIDER_NAME
 from app.core.utils.time import format_reset_time
@@ -24,8 +25,10 @@ from app.modules.proxy.anthropic_account_guard import (
 )
 from app.modules.proxy.anthropic_eligibility import AnthropicEligibilityMixin
 from app.modules.proxy.anthropic_selection_details import AnthropicSelectionDetails
+from app.modules.proxy.anthropic_thread_anchor import thread_not_found
 from app.modules.proxy.caller_policy import resolve_caller_selection_policy
 from app.modules.proxy.load_balancer import LoadBalancer
+from app.modules.proxy.reserve_floor import agent_eligibility, refusal_to_report, selection_passes
 from app.modules.proxy.runtime_state import AccountLease, AccountLeaseKind
 
 
@@ -43,12 +46,15 @@ class AnthropicSelectionMixin(AnthropicEligibilityMixin, AnthropicSelectionDetai
         api_key: ApiKeyData | None = None,
         traffic_class: TrafficClass = TRAFFIC_CLASS_FOREGROUND,
         lease_kind: AccountLeaseKind | None = None,
+        owner_traffic: bool = False,
     ) -> tuple[Account, AccountLease | None]:
         if provider_name == ANTHROPIC_PROVIDER_NAME:
             quota_key = model_quota_key(model, quota_key)
         eligibility = await self._provider_quota_eligibility(
             provider_name, quota_key, model=model, attempted_account_ids=exclude_account_ids
         )
+        if not owner_traffic:
+            eligibility = agent_eligibility(eligibility)
         if provider_name == ANTHROPIC_PROVIDER_NAME and not eligibility.account_ids and eligibility.blocked_count == 0:
             if eligibility.model_ineligible_count > 0:
                 raise selection_refusal.SelectionRefusal(
@@ -94,6 +100,11 @@ class AnthropicSelectionMixin(AnthropicEligibilityMixin, AnthropicSelectionDetai
                 if eligibility.weekly_exhausted_count
                 else ""
             )
+            floor_suffix = (
+                " The reserve account is at its floor and kept for its owner."
+                if eligibility.reserve_floor_count
+                else ""
+            )
             raise selection_refusal.SelectionRefusal(
                 429,
                 (
@@ -101,13 +112,15 @@ class AnthropicSelectionMixin(AnthropicEligibilityMixin, AnthropicSelectionDetai
                     f"for quota '{quota_key}'.{reset_suffix}"
                     if eligibility.cooldown_blocked_count == eligibility.blocked_count
                     else f"No {provider_label(provider_name)} accounts are currently eligible "
-                    f"for quota '{quota_key}'.{weekly_suffix}{hold_suffix}{reset_suffix}"
+                    f"for quota '{quota_key}'.{weekly_suffix}{hold_suffix}{floor_suffix}{reset_suffix}"
                 ),
                 code=quota_cooldown_code(provider_name),
                 retry_at=eligibility.next_reset_at,
             )
         app_settings = get_settings()
-        caller_policy = resolve_caller_selection_policy(api_key, traffic_class=traffic_class)
+        caller_policy = resolve_caller_selection_policy(
+            api_key, traffic_class=traffic_class, owner_traffic=owner_traffic
+        )
         scoped_account_ids = caller_policy.scoped_account_ids
 
         hold_until_exhausted = app_settings.anthropic_sticky_hold_until_exhausted
@@ -142,9 +155,16 @@ class AnthropicSelectionMixin(AnthropicEligibilityMixin, AnthropicSelectionDetai
             if scoped_account_ids is not None
             else eligibility.preferred_account_ids
         )
-        selection = await select(account_ids=preferred if preferred else eligible_account_ids)
-        if selection.account is None and preferred and len(preferred) < len(eligible_account_ids):
-            selection = await select(account_ids=eligible_account_ids)
+        first_pass, *later_passes = selection_passes(list(preferred), eligible_account_ids) or [eligible_account_ids]
+        selection = await select(account_ids=first_pass)
+        failures = [selection]
+        for account_ids in later_passes:
+            if selection.account is not None:
+                break
+            selection = await select(account_ids=account_ids)
+            failures.append(selection)
+        if selection.account is None:
+            selection = refusal_to_report(failures)
         if selection.account is None:
             labeled = f"No available {provider_label(provider_name)} accounts"
             raw_fallback = selection.error_message or labeled
@@ -177,6 +197,29 @@ class AnthropicSelectionMixin(AnthropicEligibilityMixin, AnthropicSelectionDetai
                 retry_at=retry_at,
             )
         return selection.account, selection.lease
+
+    async def _require_anchor_allowed(
+        self, account_id: str, model: str, *, provider_name: str, quota_key: str, api_key: ApiKeyData | None
+    ) -> None:
+        floored = reserve_floors()
+        if account_id not in floored:
+            return
+        eligibility = await self._provider_quota_eligibility(provider_name, quota_key, model=model)
+        if account_id not in eligibility.reserve_floor_blocks:
+            try:
+                _, lease = await self._select_account(
+                    model,
+                    provider_name=provider_name,
+                    exclude_account_ids=set(floored),
+                    sticky_key=None,
+                    quota_key=quota_key,
+                    api_key=api_key,
+                    lease_kind="stream",
+                )
+            except selection_refusal.SelectionRefusal:
+                return
+            await self._load_balancer.release_account_lease(lease)
+        raise thread_not_found()
 
     async def claim_session_route(
         self,

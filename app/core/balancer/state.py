@@ -90,6 +90,8 @@ class AccountState:
 
     raw_used_percent: float | None = None
     raw_secondary_used_percent: float | None = None
+    reserve_floor_blocked: bool = False
+    reserve_floor_until: float | None = None
 
 
 @dataclass

@@ -6,7 +6,6 @@ import logging
 from collections.abc import Collection
 from dataclasses import replace
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -89,12 +88,10 @@ from app.modules.proxy.model_account_filter import filter_accounts_for_model
 from app.modules.proxy.orm_clone import clone_account, clone_standard_usage_history, clone_usage_history
 from app.modules.proxy.repo_bundle import ProxyRepoFactory, ProxyRepositories
 from app.modules.proxy.request_policy import resolve_model_alias
+from app.modules.proxy.reserve_floor import is_hard_sticky
 from app.modules.proxy.runtime_state import AccountLease, AccountLeaseKind, RuntimeState
 from app.modules.proxy.selection_state_persistence import optional_repo_context
 from app.modules.quota_planner.logic import PlannerSettings, build_routing_costs
-
-if TYPE_CHECKING:
-    pass
 
 logger = logging.getLogger(__name__)
 
@@ -232,6 +229,7 @@ class LoadBalancer(LoadBalancerLeaseMixin, LoadBalancerStickyMixin):
                         ignore_primary_quota_account_ids=request_ignore_primary_quota_ids,
                         burn_first_account_ids=request_burn_first_ids,
                         sticky_key=sticky_key,
+                        caller_policy=caller_policy,
                     )
                     effective_routing_costs = (
                         routing_costs_by_account_id
@@ -407,6 +405,7 @@ class LoadBalancer(LoadBalancerLeaseMixin, LoadBalancerStickyMixin):
                         ignore_primary_quota_account_ids=request_ignore_primary_quota_ids,
                         burn_first_account_ids=request_burn_first_ids,
                         sticky_key=sticky_key,
+                        caller_policy=caller_policy,
                     )
                     effective_routing_costs = (
                         routing_costs_by_account_id
@@ -424,9 +423,7 @@ class LoadBalancer(LoadBalancerLeaseMixin, LoadBalancerStickyMixin):
                             kind=sticky_kind,
                             max_age_seconds=sticky_max_age_seconds,
                         )
-                    hard_sticky = sticky_kind == StickySessionKind.CODEX_SESSION and isinstance(
-                        sticky_existing_account_id, str
-                    )
+                    hard_sticky = is_hard_sticky(sticky_kind, sticky_existing_account_id, account_map)
                     selection_states, blocked_result, selection_error_code = filter_candidates_for_caller(
                         states,
                         is_unauthenticated=is_unauthenticated,

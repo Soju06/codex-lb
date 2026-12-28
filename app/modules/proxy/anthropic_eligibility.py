@@ -24,6 +24,7 @@ from app.modules.proxy.load_balancer import selectable_accounts
 from app.modules.proxy.quota_eligibility_cache import AnthropicQuotaEligibility, get_quota_eligibility_cache
 from app.modules.proxy.repo_bundle import ProxyRepoFactory
 from app.modules.proxy.request_policy import resolve_model_alias
+from app.modules.proxy.reserve_floor import floor_block
 
 _ANTHROPIC_FABLE_ACCESS_QUOTA_KEY = "anthropic_fable_access"
 _ANTHROPIC_FABLE_ACCESS_WINDOW = "primary"
@@ -145,6 +146,16 @@ class AnthropicEligibilityMixin:
                     route_paid_extra=settings.anthropic_route_to_extra_usage,
                 )
             }
+            reserve_floor_blocks = {
+                account_id: block.until
+                for account_id in account_ids
+                if extra_usage_gate
+                and (
+                    block := floor_block(
+                        account_id, (primary_usage.get(account_id), secondary_usage.get(account_id)), now=now
+                    )
+                )
+            }
             fable_access_markers: dict[str, tuple[float, int | None]] = {}
             fable_scoped_markers: dict[str, tuple[float, int | None, int]] = {}
             if fable_routing:
@@ -162,6 +173,10 @@ class AnthropicEligibilityMixin:
                     _ANTHROPIC_FABLE_SCOPED_WEEKLY_WINDOW,
                     account_ids=account_ids,
                 )
+                if is_fable_model(model):
+                    for account_id in account_ids:
+                        if block := floor_block(account_id, (fable_scoped.get(account_id),), now=now):
+                            reserve_floor_blocks[account_id] = block.until
                 fable_scoped_markers = {
                     account_id: (
                         float(entry.used_percent),
@@ -304,6 +319,7 @@ class AnthropicEligibilityMixin:
                 weekly_exhausted_count=weekly_exhausted_count,
                 paid_fallback_account_ids=paid_fallback_account_ids,
                 burn_first_account_ids=burn_first_account_ids,
+                reserve_floor_blocks=reserve_floor_blocks,
             ),
             gen,
             attempted_account_ids,

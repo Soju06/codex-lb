@@ -47,6 +47,7 @@ from app.modules.proxy.anthropic_transport import AnthropicTransport, upstream_b
 from app.modules.proxy.claude_codex_bridge import estimate_claude_input_tokens
 from app.modules.proxy.compat_errors import model_ineligible_error
 from app.modules.proxy.mirror_tokens import MirrorTokenRefresh
+from app.modules.proxy.reserve_floor import is_owner_traffic
 
 _FRAME_UNAVAILABLE_STATUSES = frozenset(
     {AccountStatus.PAUSED, AccountStatus.REAUTH_REQUIRED, AccountStatus.EXCHANGE_UNCERTAIN, AccountStatus.DEACTIVATED}
@@ -216,6 +217,7 @@ class AnthropicCountTokensMixin(
                     quota_key=count_tokens_quota_key(provider_name),
                     api_key=api_key,
                     lease_kind="response_create",
+                    owner_traffic=is_owner_traffic(_request_log_useragent_fields(inbound_headers)[0]),
                 )
             except (selection_refusal.SelectionRefusal, AnthropicProxyError):
                 if last_result is not None:

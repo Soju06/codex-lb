@@ -23146,6 +23146,37 @@ def _denied_anchor_turn_inputs() -> tuple[list[dict[str, Any]], list[dict[str, A
 
 
 @pytest.mark.asyncio
+async def test_native_codex_http_bridge_incompatible_handoff_returns_503_before_commit(
+    async_client, app_instance, monkeypatch
+):
+    _install_bridge_settings(monkeypatch, enabled=True)
+    service = get_proxy_service_for_app(app_instance)
+    key = proxy_module._HTTPBridgeSessionKey("session_header", "native-handoff", None)
+    session = _make_dummy_bridge_session(key)
+    session.account.id = "handoff-account"
+    session.closed = True
+    session.admission_waiter_count = 1
+    service._http_bridge_sessions[key] = session
+    service._remember_websocket_previous_response_owner(
+        previous_response_id="resp_anchored", api_key_id=None, account_id="other-account", session_id=key.affinity_key
+    )
+
+    async with _client_reporting_committed_stream_failures(app_instance) as client:
+        response = await client.post(
+            "/backend-api/codex/responses",
+            headers={"session_id": key.affinity_key, "user-agent": "codex_exec/0.153.4"},
+            json={"model": "gpt-5.4", "input": "continue", "previous_response_id": "resp_anchored"},
+        )
+
+    assert response.status_code == 503, response.text
+    assert response.json()["error"] == {
+        "code": "upstream_unavailable",
+        "type": "server_error",
+        "message": "HTTP responses session bridge is preserving an incompatible admission handoff",
+    }
+
+
+@pytest.mark.asyncio
 async def test_native_codex_http_bridge_denied_anchor_refusal_returns_502_before_commit(
     async_client,
     app_instance,

@@ -7504,11 +7504,21 @@ routing while checking quota across the request's eligible accounts.
 - **AND** the proxy does not wait for local capacity or dispatch on another account
 - **AND** an unexhausted short window does not contribute a reset time
 
-#### Scenario: Weekly funding filters out every account
+#### Scenario: Weekly funding filters out the required owner
 
-- **WHEN** weekly-first selection has no funded candidate and the owner and eligible pool have confirmed exhaustion
-- **THEN** the proxy preserves the usage-limit response without admitting an unfunded account
-- **AND** missing weekly evidence or available purchased credits cannot establish pool exhaustion
+- **WHEN** weekly-first selection removes the owner and every eligible account has confirmed usage exhaustion
+- **THEN** the proxy reports the usage limit even with an existing hard session mapping
+- **AND** the mapping stays unchanged and no unfunded account is admitted
+- **AND** a full short window counts even if the account has weekly quota or purchased credits
+- **AND** a weekly sample in the primary slot never counts as a separate short window
+- **AND** missing weekly evidence cannot establish pool exhaustion
+- **AND** a long window covered by usable credits contributes neither exhaustion nor a reset, even during cooldown
+
+#### Scenario: An existing WebSocket rechecks a pinned turn
+
+- **WHEN** owner revalidation on a reused socket proves pool exhaustion before dispatch
+- **THEN** the turn receives a `response.failed` event with error type and code `usage_limit_reached`
+- **AND** the error carries the authoritative reset when known and the turn is not sent upstream
 
 #### Scenario: A pending owner-bound turn loses its connection before output
 

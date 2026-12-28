@@ -391,7 +391,7 @@ def _scope_required_account(
     # restricts dispatch only, and must itself have usable quota evidence.
     quota_states = pinned
     if check_owner_pool:
-        quota_states = weekly_exhaustion_states or states
+        quota_states = weekly_exhaustion_states if weekly_exhaustion_states is not None else states
         owner = next((state for state in quota_states if state.account_id == required_account_id), None)
         if owner is None or owner.blocks_routing or pool_usage_exhaustion([owner], current=now) is None:
             quota_states = []
@@ -1229,9 +1229,18 @@ async def run_sticky_selection_path(
             selection_error_code = API_KEY_STREAM_FAIR_SHARE_ERROR_CODE
             result = SelectionResult(None, fair_share_denial_message(fair_share_denial))
         elif hard_sticky and not selection_states:
-            selection_error_code = "hard_affinity_saturated"
-            selection_resets_at = None
-            result = SelectionResult(None, "Hard affinity owner account is unavailable")
+            exhaustion = (
+                pool_usage_exhaustion(quota_states, current=selection_now)
+                if required_account_id is not None
+                and request.owner_restricted_selection
+                and allow_usage_exhaustion_error
+                else None
+            )
+            result = exhaustion or SelectionResult(
+                None, "Hard affinity owner account is unavailable", error_code="hard_affinity_saturated"
+            )
+            selection_error_code = result.error_code
+            selection_resets_at = result.resets_at
         elif account_caps_exhausted:
             selection_error_code = _account_cap_error_code(lease_kind)
             selection_resets_at = None

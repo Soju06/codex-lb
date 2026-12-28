@@ -9837,22 +9837,28 @@ async def test_http_bridge_bound_replay_reports_pool_exhaustion(async_client, ap
     assert error["resets_at"] == reset_at
 
 
-async def _seed_exhausted_owner_and_peer(async_client, *, weekly: bool = False) -> tuple[str, int]:
+async def _seed_exhausted_owner_and_peer(
+    async_client, *, weekly: bool = False, short_peer: bool = False
+) -> tuple[str, int]:
     owner = await _import_account(async_client, "acc_quota_owner", "quota-owner@example.com")
     peer = await _import_account(async_client, "acc_quota_peer", "quota-peer@example.com")
     first_reset = int(time.time()) + 3600
     async with SessionLocal() as session:
         for account_id, reset_at in ((owner, first_reset + 900), (peer, first_reset)):
+            short = short_peer and account_id == peer
+            status = AccountStatus.RATE_LIMITED if short else AccountStatus.QUOTA_EXCEEDED
             await session.execute(
-                update(Account)
-                .where(Account.id == account_id)
-                .values(status=AccountStatus.QUOTA_EXCEEDED, reset_at=reset_at)
+                update(Account).where(Account.id == account_id).values(status=status, reset_at=reset_at)
             )
+            if short:
+                await UsageRepository(session).add_entry(
+                    peer, 20.0, window="secondary", window_minutes=10_080, reset_at=first_reset + 7200
+                )
             await UsageRepository(session).add_entry(
                 account_id,
                 100.0,
-                window="secondary" if weekly else "primary",
-                window_minutes=10_080 if weekly else 300,
+                window="secondary" if weekly and not short else "primary",
+                window_minutes=10_080 if weekly and not short else 300,
                 reset_at=reset_at,
                 credits_has=False,
                 credits_balance=0.0,
@@ -9932,15 +9938,19 @@ async def test_http_bridge_bound_reconnect_preserves_pool_exhaustion(async_clien
 @pytest.mark.asyncio
 @pytest.mark.parametrize("path", ["/backend-api/codex/responses", "/v1/responses"])
 @pytest.mark.parametrize("transport", ["always_websocket", "always_http"])
-@pytest.mark.parametrize("strategy", ["usage_weighted", "weekly_first"])
+@pytest.mark.parametrize(
+    ("strategy", "short_peer"), [("usage_weighted", False), ("weekly_first", False), ("weekly_first", True)]
+)
 async def test_required_response_owner_reports_full_pool_exhaustion(
-    async_client, app_instance, monkeypatch, path, transport, strategy
+    async_client, app_instance, monkeypatch, path, transport, strategy, short_peer
 ):
     dashboard = _make_dashboard_settings()
     dashboard.http_downstream_transport_policy = transport
     dashboard.routing_strategy = strategy
     _install_proxy_settings(monkeypatch, app_settings=_make_app_settings(enabled=True), dashboard_settings=dashboard)
-    owner, first_reset = await _seed_exhausted_owner_and_peer(async_client, weekly=strategy == "weekly_first")
+    owner, first_reset = await _seed_exhausted_owner_and_peer(
+        async_client, weekly=strategy == "weekly_first", short_peer=short_peer
+    )
 
     service = get_proxy_service_for_app(app_instance)
     durable = await service._durable_bridge.claim_live_session(

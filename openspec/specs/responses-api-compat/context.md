@@ -86,8 +86,11 @@ from the eligible pool before that restriction. The selector checks the
 owner's own usage first because paused or missing accounts can be absent from
 pool calculations. A healthy peer keeps the existing retirement path available.
 When all eligible accounts are exhausted, the earliest confirmed reset may
-belong to a peer. Where dashboard single-account routing applies, only the
-configured account counts. A previous-response reconnect keeps its existing
+belong to a peer. Purchased credits can cover a full weekly window during
+cooldown, but a full short window still limits the account. The same reset
+applies when a turn fails revalidation on a reused socket. Where dashboard
+single-account routing applies, only the configured account counts.
+A previous-response reconnect keeps its existing
 [owner and API-key scope](../sticky-session-operations/spec.md#scenario-previous-response-owner-retains-required-preferred-semantics).
 
 ## Fast Mode and Service Tiers

@@ -9,9 +9,12 @@ Use the same request-scoped state and usage windows as ordinary selection.
 Require evidence for the owner as well as the eligible pool. Keep peer states
 out of dispatch, sticky mutations and lease acquisition. Reuse the existing
 usage-limit envelope so only exhausted windows contribute a reset time.
-Weekly-first filtering can empty the candidate list, so keep the snapshot
-for error classification when all weekly balances are spent. During bridge
-cleanup, attach the error to the reconnecting turn before settling the queue.
+Weekly-first filtering can hide a pinned owner before selection. Retain the
+eligible snapshot when each account has a known full short window or an
+unfunded full weekly window. Credits cover only the long window. An existing
+hard mapping must survive the refusal. On WebSocket reuse, keep the same quota
+metadata in the turn's terminal event. During bridge cleanup, attach the error
+to the reconnecting turn before settling the queue.
 
 Preserve the ownership rules for accepted replays and file-bound work. An
 unavailable owner, a local cap or a retry hint alone cannot establish quota

@@ -56,7 +56,7 @@ from app.core.resilience.degradation import get_status as get_degradation_status
 from app.core.resilience.degradation import set_degraded, set_normal
 from app.core.resilience.toggles import resolve_resilience_toggles
 from app.core.usage import select_long_window_entry as _select_long_window_entry
-from app.core.usage.quota import apply_usage_quota, usage_windows_allow_recovery
+from app.core.usage.quota import apply_usage_quota, has_usable_credits, usage_windows_allow_recovery
 from app.core.usage.refresh_policy import USAGE_REFRESH_INTERVAL_SECONDS, usage_freshness_horizon_seconds
 from app.core.utils.time import to_utc_naive, utcnow
 from app.db.models import Account, AccountStatus, AdditionalUsageHistory, StickySessionKind, UsageHistory
@@ -643,18 +643,13 @@ class LoadBalancer:
             stream_reserve_slots=stream_reserve_slots,
             traffic_class=traffic_class,
         )
-        # Weekly funding can remove every account before normal selection.
-        # Retain the evidence only for a known shortfall, never for dispatch.
+        # Funding can hide the owner even when a paid peer remains in the
+        # candidate list but is blocked by its short window. Keep the original
+        # pool for classification only, never for dispatch.
         exhausted = None
-        if (
-            not candidates
-            and required_account_id is not None
-            and all(
-                quota.used is not None and quota.used >= 100 and not quota.purchased_available
-                for quota in weekly_quota.values()
-            )
-        ):
-            exhausted = [state for state in probe_states if state.account_id not in excluded_ids]
+        if required_account_id is not None:
+            scoped = [state for state in probe_states if state.account_id not in excluded_ids]
+            exhausted = scoped if all(weekly_quota[state.account_id].confirms_exhaustion for state in scoped) else []
         return replace(
             selection_inputs, accounts=candidates, weekly_quota=weekly_quota, weekly_exhaustion_states=exhausted
         ), discovery.should_refresh_before_selection
@@ -2761,6 +2756,9 @@ def _state_from_account(
         # making the short window's reset an authoritative retry time.
         priority_used_percent=primary_used if usage_exhaustion_evidence_status else None,
         priority_secondary_used_percent=secondary_used if usage_exhaustion_evidence_status else None,
+        has_usable_credits=has_usable_credits(
+            credits_has=credits_has, credits_unlimited=credits_unlimited, credits_balance=credits_balance
+        ),
         access_token_expires_at=access_token_expires_at,
         inflight_response_creates=runtime.inflight_response_creates,
         inflight_streams=runtime.inflight_streams,

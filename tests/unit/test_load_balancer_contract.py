@@ -907,33 +907,86 @@ async def test_pinned_exhaustion_requires_usage_evidence_for_owner_and_pool(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("peer_quota", ["exhausted", "subscription", "credits", "unknown"])
+@pytest.mark.parametrize("mapped", [False, True])
+@pytest.mark.parametrize(
+    "peer_quota", ["exhausted", "short", "paid_short", "subscription", "credits", "unknown", "old_weekly"]
+)
 async def test_weekly_first_pinned_quota_requires_no_remaining_funding(
-    selection_cache: AccountSelectionCache, peer_quota: str
+    selection_cache: AccountSelectionCache, peer_quota: str, mapped: bool
 ) -> None:
     owner, peer = _account("owner"), _account("peer")
     owner.status = AccountStatus.QUOTA_EXCEEDED
-    peer.status = AccountStatus.QUOTA_EXCEEDED if peer_quota == "exhausted" else AccountStatus.ACTIVE
+    primary: dict[str, UsageHistory] = {}
     secondary = {owner.id: _usage_row(1, owner.id, window="secondary", used_percent=100.0)}
     if peer_quota != "unknown":
-        usage = _usage_row(2, peer.id, window="secondary", used_percent=20.0 if peer_quota == "subscription" else 100.0)
-        usage.credits_has = peer_quota == "credits"
+        used = 20.0 if peer_quota in {"subscription", "short", "old_weekly"} else 100.0
+        usage = _usage_row(2, peer.id, window="secondary", used_percent=used)
+        usage.credits_has = peer_quota in {"credits", "paid_short"}
         usage.credits_balance = 50.0 if usage.credits_has else 0.0
         secondary[peer.id] = usage
-    balancer, _, _, _ = _balancer([owner, peer], selection_cache, secondary=secondary)
+    if peer_quota == "exhausted":
+        peer.status = AccountStatus.QUOTA_EXCEEDED
+    if peer_quota in {"short", "paid_short", "old_weekly"}:
+        peer.status = AccountStatus.RATE_LIMITED
+        row = _usage_row(3, peer.id, window="primary", used_percent=100.0)
+        if peer_quota == "old_weekly":
+            row.window_minutes = 10_080
+            row.recorded_at -= timedelta(seconds=60)
+        primary[peer.id] = row
+        peer.reset_at = row.reset_at
+    balancer, _, _, sticky_repo = _balancer([owner, peer], selection_cache, primary=primary, secondary=secondary)
+    if mapped:
+        sticky_repo.account_id = owner.id
 
     selection = await balancer.select_account(
-        routing_strategy="weekly_first", required_account_id=owner.id, required_continuity_owner=True
+        routing_strategy="weekly_first",
+        sticky_key="pinned" if mapped else None,
+        sticky_kind=StickySessionKind.CODEX_SESSION if mapped else None,
+        required_account_id=owner.id,
+        required_continuity_owner=True,
     )
 
     assert selection.account is None
     assert selection.lease is None
-    if peer_quota == "exhausted":
+    if mapped:
+        assert sticky_repo.account_id == owner.id
+        assert sticky_repo.updated_at is None
+    if peer_quota in {"exhausted", "short", "paid_short"}:
         assert selection.error_code == "usage_limit_reached"
         assert selection.exhausted_owner_id == owner.id
+        assert selection.resets_at == (secondary[owner.id].reset_at if peer_quota == "exhausted" else peer.reset_at)
     else:
-        assert selection.error_code == "continuity_owner_unavailable"
+        assert selection.error_code == ("hard_affinity_saturated" if mapped else "continuity_owner_unavailable")
         assert selection.resets_at is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("primary_full", [False, True])
+async def test_pinned_quota_credits_cover_only_the_long_window_during_cooldown(
+    selection_cache: AccountSelectionCache, primary_full: bool
+) -> None:
+    owner, peer = _account("owner"), _account("peer")
+    owner.status = AccountStatus.QUOTA_EXCEEDED
+    peer.status = AccountStatus.RATE_LIMITED
+    now = int(datetime.now(UTC).timestamp())
+    peer.blocked_at = now - 10
+    peer.reset_at = now + 290
+    short = _usage_row(1, peer.id, window="primary", used_percent=100.0 if primary_full else 10.0)
+    weekly = _usage_row(2, peer.id, window="secondary", used_percent=100.0)
+    weekly.credits_has = True
+    weekly.credits_balance = 50.0
+    balancer, _, _, _ = _balancer(
+        [owner, peer],
+        selection_cache,
+        primary={peer.id: short},
+        secondary={owner.id: _usage_row(3, owner.id, window="secondary", used_percent=100.0), peer.id: weekly},
+    )
+
+    selection = await balancer.select_account(required_account_id=owner.id, required_continuity_owner=True)
+
+    assert selection.account is None
+    assert selection.error_code == ("usage_limit_reached" if primary_full else "continuity_owner_unavailable")
+    assert selection.resets_at == (short.reset_at if primary_full else None)
 
 
 @pytest.mark.asyncio

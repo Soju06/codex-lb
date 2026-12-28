@@ -11804,6 +11804,28 @@ async def test_complete_transcript_recovery_failed_replay_still_retires_denied_a
     # the socket send, so the fallback runs and the recovery returns False.
     retry = AsyncMock(return_value=False)
     service._retry_http_bridge_request_on_fresh_upstream = retry
+    # Exercise the real retirement the trigger site runs after a declined
+    # recovery: the durable clear mock records the exact anchor the
+    # retirement selects, proving the restored provenance reaches the
+    # ordinary denial cleanup end to end.
+    clear_denied_anchor = AsyncMock(return_value=None)
+    service._durable_bridge = cast(
+        Any,
+        SimpleNamespace(
+            get_complete_transcript=AsyncMock(return_value=[SimpleNamespace(represented_turn_count=1)]),
+            rebind_operation_for_complete_transcript=rebind_operation,
+            rollback_operation_before_dispatch=rollback_operation,
+            clear_live_session_response_anchor_if_matches=clear_denied_anchor,
+            get_operation=AsyncMock(
+                return_value=_make_recovery_snapshot(
+                    operation_id="op-recovery-denied-anchor-retained",
+                    session_id="durable-recovery-denied-anchor-retained",
+                )
+            ),
+        ),
+    )
+    service._unregister_http_bridge_previous_response_id = AsyncMock()
+    monkeypatch.setattr(proxy_service, "get_settings", lambda: _make_app_settings())
 
     recovered = await http_bridge_upstream_events_module._try_complete_transcript_recovery(
         service,
@@ -11816,8 +11838,22 @@ async def test_complete_transcript_recovery_failed_replay_still_retires_denied_a
     # caller's retirement selector can still find the denied anchor.
     assert request_state.previous_response_id == "resp-denied-retained"
     assert request_state.proxy_injected_previous_response_id is True
-    denied_anchor_id = http_bridge_upstream_events_module._denied_proxy_injected_anchor_id([request_state])
-    assert denied_anchor_id == "resp-denied-retained"
+    # Run the real retirement the trigger site performs after the declined
+    # recovery: the restored provenance must let it select and retire the
+    # denied anchor instead of silently keeping the dead anchor in the
+    # session.
+    await http_bridge_upstream_events_module._retire_denied_http_bridge_anchor(
+        service,
+        session,
+        request_states=(request_state,),
+    )
+    clear_denied_anchor.assert_awaited_once_with(
+        session_id="durable-recovery-denied-anchor-retained",
+        api_key_id=None,
+        instance_id="instance-recovery-denied-anchor-retained",
+        owner_epoch=3,
+        response_id="resp-denied-retained",
+    )
     # The dispatch fence is untouched: the operation was never dispatched, so
     # the pre-dispatch cleanup rolls the rebind back and the request state
     # keeps the fenced registration it needs for the fail-closed fallback.

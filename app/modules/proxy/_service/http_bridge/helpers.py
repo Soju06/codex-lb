@@ -4149,12 +4149,16 @@ def _raise_http_bridge_incompatible_admission_handoff(
         request_service_tier=request_service_tier,
         service_tier_supported=service_tier_supported,
     )
+    # This refusal runs during session acquisition before enqueue or upstream
+    # send, so mark it as local so a native Codex client receives the 503
+    # instead of an empty 200 (issue #2388).
     raise ProxyResponseError(
         503,
         openai_error(
             "upstream_unavailable",
             "HTTP responses session bridge is preserving an incompatible admission handoff",
         ),
+        local_pre_dispatch_refusal=True,
     )
 
 

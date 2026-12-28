@@ -52,6 +52,10 @@ class WeeklyQuota:
     purchased_available: bool
     latest_usage_at: datetime
 
+    @property
+    def confirms_exhaustion(self) -> bool:
+        return self.used is not None and (self.short_window_full or (self.used >= 100 and not self.purchased_available))
+
 
 StandardQuotaWindows = dict[str, tuple[UsageHistory | None, UsageHistory | None]]
 
@@ -298,11 +302,11 @@ def normalize_usage_inputs(
         effective_secondary_entry = None
     primary_row = usage_history_to_window_row(primary_entry) if primary_entry is not None else None
     secondary_row = usage_history_to_window_row(secondary_entry) if secondary_entry is not None else None
-    # Weekly-only accounts may not emit a dedicated secondary row; treat the
-    # weekly primary row as quota-window input for balancer decisions. When
-    # both rows exist, prefer the newer weekly snapshot.
-    if primary_row is not None and usage_core.should_use_weekly_primary(primary_row, secondary_row):
-        effective_secondary_entry = primary_entry
+    # A weekly row in the primary slot is never short-window evidence,
+    # even when a newer secondary snapshot wins the comparison.
+    if primary_row is not None and usage_core.is_weekly_window_minutes(primary_row.window_minutes):
+        if usage_core.should_use_weekly_primary(primary_row, secondary_row):
+            effective_secondary_entry = primary_entry
         primary_used = None
         primary_reset = None
         primary_window_minutes = None

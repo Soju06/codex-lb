@@ -56,7 +56,7 @@ from app.core.resilience.degradation import get_status as get_degradation_status
 from app.core.resilience.degradation import set_degraded, set_normal
 from app.core.resilience.toggles import resolve_resilience_toggles
 from app.core.usage import select_long_window_entry as _select_long_window_entry
-from app.core.usage.quota import apply_usage_quota, usage_windows_allow_recovery
+from app.core.usage.quota import apply_usage_quota, has_usable_credits, usage_windows_allow_recovery
 from app.core.usage.refresh_policy import USAGE_REFRESH_INTERVAL_SECONDS, usage_freshness_horizon_seconds
 from app.core.utils.time import to_utc_naive, utcnow
 from app.db.models import Account, AccountStatus, AdditionalUsageHistory, StickySessionKind, UsageHistory
@@ -193,6 +193,7 @@ from app.modules.proxy.fair_share import (
     evaluate_stream_fair_share,
 )
 from app.modules.proxy.repo_bundle import ProxyRepoFactory, ProxyRepositories
+from app.modules.proxy.selection_errors import USAGE_LIMIT_REACHED
 from app.modules.quota_planner.logic import PlannerSettings
 from app.modules.usage.additional_quota_keys import (
     canonicalize_additional_quota_key,
@@ -235,6 +236,9 @@ class AccountSelection:
     # own ``exclude_account_ids``: the wait a transient owner outage earns
     # cannot clear this one (``_hard_affinity_owner_excluded_by_caller``).
     hard_affinity_owner_excluded: bool = False
+    # A quota error on a reconnect is actionable only if the selection proved
+    # exhaustion for this owner and its eligible peers, even without a reset.
+    exhausted_owner_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -639,9 +643,16 @@ class LoadBalancer:
             stream_reserve_slots=stream_reserve_slots,
             traffic_class=traffic_class,
         )
-        return replace(selection_inputs, accounts=candidates, weekly_quota=weekly_quota), (
-            discovery.should_refresh_before_selection
-        )
+        # Funding can hide the owner even when a paid peer remains in the
+        # candidate list but is blocked by its short window. Keep the original
+        # pool for classification only, never for dispatch.
+        exhausted = None
+        if required_account_id is not None:
+            scoped = [state for state in probe_states if state.account_id not in excluded_ids]
+            exhausted = scoped if all(weekly_quota[state.account_id].confirms_exhaustion for state in scoped) else []
+        return replace(
+            selection_inputs, accounts=candidates, weekly_quota=weekly_quota, weekly_exhaustion_states=exhausted
+        ), discovery.should_refresh_before_selection
 
     async def select_account(
         self,
@@ -1117,6 +1128,11 @@ class LoadBalancer:
                 error_code=selection_error_code,
                 resets_at=selection_resets_at,
                 hard_affinity_owner_excluded=hard_affinity_owner_excluded,
+                exhausted_owner_id=(
+                    required_account_id
+                    if owner_restricted_selection and selection_error_code == USAGE_LIMIT_REACHED
+                    else None
+                ),
             )
         if not circuit_breaker_open:
             set_normal()
@@ -1716,7 +1732,6 @@ class LoadBalancer:
         self,
         selection_inputs: SelectionInputsProtocol,
         *,
-        required_account_id: str | None,
         redact_sensitive_details: bool,
         routing_tunables: RoutingTunables,
         soft_drain_enabled: bool | None = None,
@@ -1726,7 +1741,6 @@ class LoadBalancer:
             self,
             selection_inputs,
             build_states=_build_states,
-            required_account_id=required_account_id,
             redact_sensitive_details=redact_sensitive_details,
             routing_tunables=routing_tunables,
             soft_drain_enabled=soft_drain_enabled,
@@ -2738,8 +2752,13 @@ def _state_from_account(
         plan_type=account.plan_type,
         capacity_credits=capacity_credits,
         health_tier=new_tier,
-        priority_used_percent=used_percent if usage_exhaustion_evidence_status else None,
+        # A full long window can raise the routing percentage to 100 without
+        # making the short window's reset an authoritative retry time.
+        priority_used_percent=primary_used if usage_exhaustion_evidence_status else None,
         priority_secondary_used_percent=secondary_used if usage_exhaustion_evidence_status else None,
+        has_usable_credits=has_usable_credits(
+            credits_has=credits_has, credits_unlimited=credits_unlimited, credits_balance=credits_balance
+        ),
         access_token_expires_at=access_token_expires_at,
         inflight_response_creates=runtime.inflight_response_creates,
         inflight_streams=runtime.inflight_streams,

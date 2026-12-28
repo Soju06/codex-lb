@@ -203,6 +203,7 @@ class AccountState:
     # error rate. Deterministic strategies ignore it.
     selection_weight_multiplier: float = 1.0
     weekly_subscription_used: float | None = None
+    has_usable_credits: bool = False
 
     @property
     def blocks_routing(self) -> bool:
@@ -233,9 +234,21 @@ def pool_usage_exhaustion(
     ignored_account_ids = set(ignore_standard_quota_account_ids or ())
 
     def _primary_usage_evidence(state: AccountState) -> float | None:
-        return state.priority_used_percent if state.priority_used_percent is not None else state.used_percent
+        if state.primary_reset_at is not None and state.primary_reset_at <= current:
+            return None
+        # A full weekly window can raise used_percent to 100 even without
+        # a short window. Use the measured values when either is available.
+        if state.priority_used_percent is not None or state.priority_secondary_used_percent is not None:
+            return state.priority_used_percent
+        return state.used_percent
 
     def _secondary_usage_evidence(state: AccountState) -> float | None:
+        if state.secondary_reset_at is not None and state.secondary_reset_at <= current:
+            return None
+        # Purchased credits cover the subscription window even during a
+        # persisted cooldown. They never clear a short-window limit.
+        if state.has_usable_credits:
+            return None
         if state.limit_scoped_usage and state.priority_secondary_used_percent is None:
             return _primary_usage_evidence(state)
         return (

@@ -1448,6 +1448,7 @@ class _WebSocketRequestState:
     error_code_override: str | None = None
     error_message_override: str | None = None
     error_type_override: str | None = None
+    error_resets_at_override: int | float | None = None
     error_param_override: OpenAIErrorParam | JsonValue | None = None
     failure_phase_override: str | None = None
     failure_detail_override: str | None = None
@@ -2131,6 +2132,7 @@ def _clear_websocket_request_error_overrides(request_state: _WebSocketRequestSta
     request_state.error_code_override = None
     request_state.error_message_override = None
     request_state.error_type_override = None
+    request_state.error_resets_at_override = None
     request_state.error_param_override = None
     request_state.failure_phase_override = None
     request_state.failure_detail_override = None

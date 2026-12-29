@@ -116,6 +116,27 @@ async def test_inject_sse_keepalives_no_pings_when_source_is_fast():
 
 
 @pytest.mark.asyncio
+async def test_keepalives_drain_a_bounded_burst_without_backpressure() -> None:
+    """Mirror the native reader: one nonblocking dispatch per event-loop turn."""
+    queue: asyncio.Queue[str] = asyncio.Queue(maxsize=32)
+    chunks = [f"data: {i}\n\n" for i in range(256)]
+
+    async def dispatch() -> None:
+        for chunk in chunks:
+            queue.put_nowait(chunk)
+            await asyncio.sleep(0)
+
+    async def source() -> AsyncIterator[str]:
+        for _ in chunks:
+            yield await queue.get()
+
+    async with asyncio.timeout(5), asyncio.TaskGroup() as tasks:
+        tasks.create_task(dispatch())
+        received = [chunk async for chunk in inject_sse_keepalives(source(), 30)]
+    assert received == chunks
+
+
+@pytest.mark.asyncio
 async def test_inject_sse_keepalives_emits_pings_on_idle_gap():
     callbacks: list[str] = []
     out = [

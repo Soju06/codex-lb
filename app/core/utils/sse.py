@@ -91,6 +91,10 @@ async def inject_sse_keepalives(
                     # timeout, so a quiet upstream accumulates callbacks (and
                     # O(n) remove scans) until the next chunk arrives.
                     async with idle_timer:
+                        # Give the pull one turn before installing a proxy waiter.
+                        # A buffered chunk can then use the done() fast path instead
+                        # of falling behind the native reader by two callbacks per event.
+                        await asyncio.sleep(0)
                         chunk = await wait_on_shared_future(pending)
                 except asyncio.TimeoutError:
                     # A source timeout is terminal, not an idle heartbeat.
@@ -117,8 +121,10 @@ async def inject_sse_keepalives(
                 pending = None
                 yield chunk
         finally:
-            if pending is not None and not pending.done():
-                pending.cancel()
+            if pending is not None:
+                # Cancellation can race a completed pull before its waiter attaches.
+                if not pending.done():
+                    pending.cancel()
                 try:
                     # Not ``await pending``: a level-cancelled consumer scope
                     # re-cancels this task on every loop iteration, and a

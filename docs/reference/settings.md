@@ -7,7 +7,7 @@ Regenerate with `uv run python scripts/generate_settings_reference.py`;
 `tests/unit/test_settings_reference.py` fails when this page drifts from
 `app/core/config/settings.py`.
 
-codex-lb currently exposes 99 settings. Every setting is an environment
+codex-lb currently exposes 100 settings. Every setting is an environment
 variable, normally with the `CODEX_LB_` prefix (process environment or `.env` /
 `.env.local` next to the process); aliased settings list every accepted name.
 All defaults work with zero configuration —
@@ -119,6 +119,7 @@ anything else belongs in `app/core/config/settings.py`.
 | Environment variable | Tier | Type | Default |
 | --- | --- | --- | --- |
 | `CODEX_LB_ACCOUNT_BUNDLE_MAX_BYTES` | T1 | `int` | `8388608` |
+| `CODEX_LB_ENCRYPTION_KEY` | T0 | `SecretStr \| None` | `None` |
 | `CODEX_LB_ENCRYPTION_KEY_FILE` | T0 | `Path` | `<data_dir>/encryption.key` |
 | `CODEX_LB_ENCRYPTION_KEY_FINGERPRINT_MODE` | T0 | `'enforce' \| 'warn' \| 'off'` | `'enforce'` |
 

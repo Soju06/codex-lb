@@ -101,11 +101,16 @@ async def verify_encryption_key_fingerprint(
     if stored is None or stored == local_fingerprint:
         return
 
+    key_source = (
+        "set the same CODEX_LB_ENCRYPTION_KEY"
+        if get_settings().encryption_key is not None
+        else "mount the same encryption.key file"
+    )
     message = (
         "Encryption key mismatch across replicas: this replica's key fingerprint "
         f"{_fingerprint_prefix(local_fingerprint)}... does not match the fingerprint "
         f"{_fingerprint_prefix(stored)}... stamped in the shared database. Every replica must "
-        "mount the same encryption.key file. If you rotated the key intentionally, delete the "
+        f"{key_source}. If you rotated the key intentionally, delete the "
         f"'{ENCRYPTION_KEY_FINGERPRINT_SENTINEL}' row from runtime_sentinels, or set "
         "CODEX_LB_ENCRYPTION_KEY_FINGERPRINT_MODE=warn to bypass this check."
     )

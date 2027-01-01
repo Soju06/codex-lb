@@ -72,8 +72,10 @@ max_items = 5
 # (T4 kill switch for the gated transcript-core capture writer — the
 # follow-up to add-http-bridge-transcript-core. Transcripts retain
 # sensitive prompt/output content, so persisting them cannot be a default;
-# see the wire-http-bridge-transcript-capture openspec change).
-max = 99
+# see the wire-http-bridge-transcript-capture openspec change);
+# 99 -> 100 encryption_key (T0 bootstrap Fernet key for stateless replicas,
+# #1572 — deployment-specific secret that cannot have a hardcoded default).
+max = 100
 
 [root_files]
 # Complete allowlist of tracked repository-root entries (files and

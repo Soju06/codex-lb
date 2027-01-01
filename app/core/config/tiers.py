@@ -87,6 +87,7 @@ SETTING_TIERS: Final[dict[str, Tier]] = {
     "automations_scheduler_enabled": "T3",
     "telemetry_enabled": "T3",
     "telemetry_endpoint": "T1",
+    "encryption_key": "T0",
     "encryption_key_file": "T0",
     # Per-deployment ingress and memory budget for account bundle requests.
     "account_bundle_max_bytes": "T1",

@@ -76,7 +76,7 @@ Contract: [database-migrations](https://github.com/Soju06/codex-lb/tree/main/ope
 
 The Helm chart auto-configures HTTP `/responses` owner handoff for multi-replica installs using a headless-service DNS name per pod. The default cluster domain is `cluster.local`; set Helm `clusterDomain` if your cluster uses a different suffix. Override `config.sessionBridgeAdvertiseBaseUrl` only if pods must be reached through a different internal address.
 
-In multi-replica setups, replicas must share the same encryption key (the Helm chart default) for bootstrap-token restart recovery and encrypted-data access to work.
+In multi-replica setups, replicas must share the same encryption key (via `CODEX_LB_ENCRYPTION_KEY` or a shared key file at `CODEX_LB_ENCRYPTION_KEY_FILE`, the Helm chart default) for bootstrap-token restart recovery and encrypted-data access to work.
 
 ### Account concurrency caps are cluster-wide
 

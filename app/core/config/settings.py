@@ -11,8 +11,9 @@ from pathlib import Path
 from typing import Annotated, Literal
 from urllib.parse import urlparse
 
+from cryptography.fernet import Fernet
 from dotenv import dotenv_values
-from pydantic import AliasChoices, Field, field_validator, model_validator
+from pydantic import AliasChoices, Field, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 from app.core.auth.dashboard_mode import DashboardAuthMode, normalize_dashboard_auth_proxy_header
@@ -314,6 +315,7 @@ class Settings(BaseSettings):
         env_file=ENV_FILES,
         env_file_encoding="utf-8",
         extra="ignore",
+        hide_input_in_errors=True,
     )
 
     data_dir: Path = Field(default_factory=_default_home_dir)
@@ -424,6 +426,9 @@ class Settings(BaseSettings):
     # first-boot opt-out fallback; a persisted dashboard decision always wins.
     telemetry_enabled: bool | None = None
     telemetry_endpoint: str = "https://telemetry.tokmaxxing.com"
+    # Optional raw Fernet key (env ``CODEX_LB_ENCRYPTION_KEY``) for stateless
+    # replicas. Takes precedence over ``encryption_key_file`` when set.
+    encryption_key: SecretStr | None = None
     encryption_key_file: Path = DEFAULT_ENCRYPTION_KEY_FILE
     # Portable account-bundle uploads and decrypted payloads share this bound.
     # Eight MiB is ample for many token records while limiting KDF/decode memory
@@ -651,6 +656,20 @@ class Settings(BaseSettings):
                 path = value[len(prefix) :]
                 if path.startswith("~"):
                     return f"{prefix}{Path(path).expanduser()}"
+        return value
+
+    @field_validator("encryption_key", mode="after")
+    @classmethod
+    def _validate_encryption_key(cls, value: SecretStr | None) -> SecretStr | None:
+        if value is None:
+            return None
+        raw = value.get_secret_value()
+        if not raw.strip():
+            raise ValueError("encryption_key must not be empty")
+        try:
+            Fernet(raw.encode("utf-8"))
+        except Exception:
+            raise ValueError("encryption_key must be a valid Fernet key") from None
         return value
 
     @field_validator("encryption_key_file", mode="before")

@@ -20,8 +20,13 @@ def _get_or_create_key(key_file: Path) -> bytes:
 class TokenEncryptor:
     def __init__(self, key: bytes | None = None, key_file: Path | None = None) -> None:
         settings = get_settings()
-        resolved_file = key_file or settings.encryption_key_file
-        resolved_key = key or _get_or_create_key(resolved_file)
+        if key is not None:
+            resolved_key = key
+        elif settings.encryption_key is not None:
+            resolved_key = settings.encryption_key.get_secret_value().encode("utf-8")
+        else:
+            resolved_file = key_file or settings.encryption_key_file
+            resolved_key = _get_or_create_key(resolved_file)
         self._fernet = Fernet(resolved_key)
 
     def encrypt(self, token: str) -> bytes:
@@ -33,5 +38,7 @@ class TokenEncryptor:
 
 def get_or_create_key(key_file: Path | None = None) -> bytes:
     settings = get_settings()
+    if settings.encryption_key is not None:
+        return settings.encryption_key.get_secret_value().encode("utf-8")
     resolved_file = key_file or settings.encryption_key_file
     return _get_or_create_key(resolved_file)

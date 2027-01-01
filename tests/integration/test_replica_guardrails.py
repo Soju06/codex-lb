@@ -181,6 +181,34 @@ async def test_lifespan_refuses_startup_on_divergent_fingerprint(app_instance):
             pytest.fail("startup must not complete with a divergent encryption-key fingerprint")
 
 
+@pytest.mark.asyncio
+async def test_fingerprint_env_key_matches_and_diverges_without_file(db_setup, monkeypatch, tmp_path: Path):
+    from cryptography.fernet import Fernet
+
+    from app.core.config.settings import get_settings
+
+    env_key_a = Fernet.generate_key().decode("utf-8")
+    env_key_b = Fernet.generate_key().decode("utf-8")
+    missing_file = tmp_path / "never-created" / "encryption.key"
+
+    monkeypatch.setenv("CODEX_LB_ENCRYPTION_KEY", env_key_a)
+    get_settings.cache_clear()
+    try:
+        await verify_encryption_key_fingerprint(key_file=missing_file)
+        assert not missing_file.exists()
+        assert await _stored_sentinel_values() == [compute_encryption_key_fingerprint(missing_file)]
+
+        monkeypatch.setenv("CODEX_LB_ENCRYPTION_KEY", env_key_b)
+        get_settings.cache_clear()
+        with pytest.raises(EncryptionKeyFingerprintMismatchError):
+            await verify_encryption_key_fingerprint(key_file=missing_file)
+
+        await verify_encryption_key_fingerprint(key_file=missing_file, mode="warn")
+    finally:
+        monkeypatch.delenv("CODEX_LB_ENCRYPTION_KEY", raising=False)
+        get_settings.cache_clear()
+
+
 # --- Dashboard settings optimistic locking ---
 
 

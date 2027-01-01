@@ -58,7 +58,7 @@ concurrent first boot, and SQLite's single-writer lock makes insert-or-noop atom
 ### Runbook: intentional key rotation
 
 1. Stop all replicas.
-2. Replace the mounted `encryption.key` on every replica (re-encrypt stored secrets as needed).
+2. Replace the key on every replica (re-encrypt stored secrets as needed): set the new `CODEX_LB_ENCRYPTION_KEY` if replicas use it (it takes precedence over the file), otherwise replace the mounted `encryption.key`.
 3. Delete the stale sentinel: `DELETE FROM runtime_sentinels WHERE name = 'encryption_key_fingerprint';`
 4. Start the replicas; the first one stamps the new fingerprint.
 

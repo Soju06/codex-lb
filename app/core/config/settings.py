@@ -663,14 +663,17 @@ class Settings(BaseSettings):
     def _validate_encryption_key(cls, value: SecretStr | None) -> SecretStr | None:
         if value is None:
             return None
-        raw = value.get_secret_value()
-        if not raw.strip():
+        # Strip surrounding whitespace (e.g. the trailing newline of a mounted
+        # secret) so the key bytes, and therefore the fingerprint, match the
+        # generated key file, which has none.
+        raw = value.get_secret_value().strip()
+        if not raw:
             raise ValueError("encryption_key must not be empty")
         try:
             Fernet(raw.encode("utf-8"))
         except Exception:
             raise ValueError("encryption_key must be a valid Fernet key") from None
-        return value
+        return SecretStr(raw)
 
     @field_validator("encryption_key_file", mode="before")
     @classmethod

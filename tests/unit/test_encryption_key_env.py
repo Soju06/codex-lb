@@ -62,7 +62,7 @@ def test_env_encryption_key_takes_precedence_over_file_and_skips_fs(
             # Explicit key argument still has highest precedence.
             enc_explicit = TokenEncryptor(key=explicit_key, key_file=key_file)
             explicit_cipher = enc_explicit.encrypt(payload)
-            assert TokenEncryptor(key=explicit_key).decrypt(explicit_cipher) == payload
+            assert Fernet(explicit_key).decrypt(explicit_cipher) == payload.encode("utf-8")
 
             # Bridge HMAC signing uses the same env key material.
             signed_body = '{"example":1}'
@@ -85,3 +85,21 @@ def test_env_encryption_key_takes_precedence_over_file_and_skips_fs(
         assert get_or_create_key() == file_key
     finally:
         _clear_settings_cache()
+
+
+def test_env_encryption_key_strips_surrounding_whitespace(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    key = Fernet.generate_key()
+    key_file = tmp_path / "encryption.key"
+    key_file.write_bytes(key)
+
+    monkeypatch.setenv("CODEX_LB_ENCRYPTION_KEY", f"  {key.decode('utf-8')}\n")
+    _clear_settings_cache()
+    try:
+        assert get_or_create_key() == key
+        env_fingerprint = key_fingerprint.compute_encryption_key_fingerprint()
+    finally:
+        monkeypatch.delenv("CODEX_LB_ENCRYPTION_KEY")
+        _clear_settings_cache()
+
+    # The same key read from a file (no trailing newline) gives the same fingerprint.
+    assert key_fingerprint.compute_encryption_key_fingerprint(key_file) == env_fingerprint

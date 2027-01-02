@@ -76,17 +76,16 @@ async def publish_account_pool_metrics() -> None:
             select(Account.id, Account.status, Account.deactivation_reason, Account.access_token_encrypted)
         )
         rows = result.all()
-    publish_account_status_counts({account_id: status for account_id, status, _, _ in rows})
-    if accounts_available is None:
-        return
+    # Count before setting either gauge, so a failure leaves both unchanged.
     encryptor = TokenEncryptor()
     now = time.time()
-    accounts_available.set(
-        sum(
-            account_is_routing_eligible(status, reason, access_token, encryptor, now=now)
-            for _, status, reason, access_token in rows
-        )
+    available = sum(
+        account_is_routing_eligible(status, reason, access_token, encryptor, now=now)
+        for _, status, reason, access_token in rows
     )
+    publish_account_status_counts({account_id: status for account_id, status, _, _ in rows})
+    if accounts_available is not None:
+        accounts_available.set(available)
 
 
 def build_account_pool_metrics_scheduler() -> AccountPoolMetricsScheduler:

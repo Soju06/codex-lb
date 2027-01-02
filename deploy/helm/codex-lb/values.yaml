@@ -395,8 +395,8 @@ metrics:
     relabelings: []
   prometheusRule:
     # @param metrics.prometheusRule.enabled Create PrometheusRule for alerting
-    # Requires Prometheus Operator. Includes alerts for: high error rate, circuit breaker open,
-    # all accounts exhausted, high request latency. See templates/prometheusrule.yaml for details.
+    # Requires Prometheus Operator. Includes alerts for: high error rate, high request latency,
+    # no available accounts, pods down, HPA at maximum. See templates/prometheusrule.yaml for details.
     enabled: false
     # @param metrics.prometheusRule.additionalLabels Additional labels for PrometheusRule
     additionalLabels: {}

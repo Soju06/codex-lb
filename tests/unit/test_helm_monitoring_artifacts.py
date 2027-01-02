@@ -109,6 +109,20 @@ def test_grafana_latency_quantiles_aggregate_selected_bucket_series_by_le() -> N
     }
 
 
+def test_no_available_accounts_alert_fires_only_for_a_configured_pool() -> None:
+    prometheus_rule = (_CHART_DIR / "templates" / "prometheusrule.yaml").read_text()
+    match = re.search(
+        r"(?ms)^\s*- alert: CodexLBNoAvailableAccounts\n\s+expr: \|\n(?P<expr>.*?)(?=^\s+for: 5m$)",
+        prometheus_rule,
+    )
+
+    assert match is not None
+    assert " ".join(match.group("expr").split()) == (
+        "max by (namespace, job) (codex_lb_accounts_available) == 0"
+        " and max by (namespace, job) (codex_lb_accounts_total) > 0"
+    )
+
+
 def test_high_latency_quantile_aggregates_bucket_series_by_scope_and_le() -> None:
     prometheus_rule = (_CHART_DIR / "templates" / "prometheusrule.yaml").read_text()
     match = re.search(

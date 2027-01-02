@@ -1,0 +1,4 @@
+- [x] 1.1 Add `CodexLBNoAvailableAccounts` to `deploy/helm/codex-lb/templates/prometheusrule.yaml`.
+- [x] 1.2 Correct the alert list in `deploy/helm/codex-lb/values.yaml` and mention the alert in `docs/metrics.md`.
+- [x] 1.3 Pin the expression in `tests/unit/test_helm_monitoring_artifacts.py`.
+- [x] 1.4 Strict OpenSpec validation.

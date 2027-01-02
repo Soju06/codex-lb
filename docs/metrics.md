@@ -23,6 +23,8 @@ A limited account counts again when its stored status returns to `active`. On an
 
 ## Alerts
 
+The Helm chart ships `CodexLBNoAvailableAccounts` when `metrics.prometheusRule.enabled` is `true`. It fires when accounts are configured and none has been available for 5 minutes. For other setups, or for a low-pool warning, add your own rules.
+
 All replicas read the same pool. Use `max`, not `sum`, across instances:
 
 ```yaml

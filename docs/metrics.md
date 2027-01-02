@@ -21,6 +21,23 @@ Available means eligible, not guaranteed. The gauge leaves out everything that d
 
 A limited account counts again when its stored status returns to `active`. On an idle instance that can be later than its reset time, because a request or a usage refresh makes the change.
 
+## Quota per account
+
+| Metric | Meaning |
+| --- | --- |
+| `codex_lb_account_quota_remaining_percent{account_id, window}` | Percent of the window that is left, as on the dashboard. |
+| `codex_lb_account_quota_reset_timestamp_seconds{account_id, window}` | Unix time of the next reset. Absent when unknown. |
+
+`window` is `primary` (5 hours), `secondary` (weekly) or `monthly`. An account has series only for the windows its plan reports. Once a window resets, its series are absent until usage is refreshed. Only `active`, `rate_limited` and `quota_exceeded` accounts have series, because usage is not refreshed for the others. `account_id` is the internal account ID, never the email.
+
+Prometheus can estimate the time to exhaustion from the trend, for example accounts that would use up their weekly window within a day:
+
+```
+predict_linear(codex_lb_account_quota_remaining_percent{window="secondary"}[6h], 86400) < 0
+```
+
+The estimate is rough right after a reset, when the value jumps back up.
+
 ## Alerts
 
 All replicas read the same pool. Use `max`, not `sum`, across instances:

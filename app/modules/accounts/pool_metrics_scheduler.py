@@ -15,6 +15,7 @@ from app.core.metrics.prometheus import PROMETHEUS_AVAILABLE, accounts_available
 from app.core.scheduling.task_shutdown import stop_task_after_grace
 from app.db.models import Account
 from app.db.session import get_background_session
+from app.modules.accounts.quota_metrics import publish_account_quota_metrics
 from app.modules.proxy.account_cache import publish_account_status_counts
 from app.modules.proxy.account_eligibility import account_is_routing_eligible
 
@@ -67,6 +68,10 @@ class AccountPoolMetricsScheduler:
             await publish_account_pool_metrics()
         except Exception:
             logger.warning("Account pool metrics update failed; gauges keep their last values", exc_info=True)
+        try:
+            await publish_account_quota_metrics()
+        except Exception:
+            logger.warning("Account quota metrics update failed; gauges keep their last values", exc_info=True)
 
 
 async def publish_account_pool_metrics() -> None:

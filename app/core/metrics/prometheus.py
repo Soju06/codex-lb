@@ -18,6 +18,7 @@ class GaugeLike(Protocol):
     def inc(self, amount: float = 1) -> None: ...
     def dec(self, amount: float = 1) -> None: ...
     def set(self, value: float) -> None: ...
+    def remove(self, *labelvalues: str) -> None: ...
     def labels(self, *args: str, **kwargs: str) -> "GaugeLike": ...
 
 
@@ -138,6 +139,20 @@ if PROMETHEUS_AVAILABLE:
         "Accounts eligible for routing by status and token expiry",
         registry=REGISTRY,
         # Every worker reports the same shared pool, so one live value is the count.
+        **({"multiprocess_mode": "livemostrecent"} if MULTIPROCESS_MODE else {}),
+    )
+    account_quota_remaining_percent = Gauge(
+        "codex_lb_account_quota_remaining_percent",
+        "Percent of the account's quota window that is left",
+        ["account_id", "window"],
+        registry=REGISTRY,
+        **({"multiprocess_mode": "livemostrecent"} if MULTIPROCESS_MODE else {}),
+    )
+    account_quota_reset_timestamp_seconds = Gauge(
+        "codex_lb_account_quota_reset_timestamp_seconds",
+        "Unix time at which the account's quota window resets",
+        ["account_id", "window"],
+        registry=REGISTRY,
         **({"multiprocess_mode": "livemostrecent"} if MULTIPROCESS_MODE else {}),
     )
     bridge_instance_mismatch_total = Counter(
@@ -497,6 +512,8 @@ else:
     circuit_breaker_state: GaugeLike | None = None
     accounts_total: GaugeLike | None = None
     accounts_available: GaugeLike | None = None
+    account_quota_remaining_percent: GaugeLike | None = None
+    account_quota_reset_timestamp_seconds: GaugeLike | None = None
     bridge_instance_mismatch_total: CounterLike | None = None
     prompt_cache_key_derivation_total: CounterLike | None = None
     bridge_prompt_cache_locality_miss_total: CounterLike | None = None
@@ -568,6 +585,8 @@ __all__ = [
     "account_lease_acquired_total",
     "account_lease_released_total",
     "account_lease_stale_reclaimed_total",
+    "account_quota_remaining_percent",
+    "account_quota_reset_timestamp_seconds",
     "accounts_available",
     "accounts_total",
     "api_key_fair_share_rejections_total",

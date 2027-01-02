@@ -196,6 +196,19 @@ def test_bridge_heartbeat_timestamp_gauge_uses_livemax_in_multiprocess_mode(
     assert gauge.multiprocess_mode == "livemax"
 
 
+def test_accounts_available_gauge_is_not_multiplied_by_workers_in_multiprocess_mode(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    monkeypatch.setenv("PROMETHEUS_MULTIPROC_DIR", str(tmp_path))
+    prometheus_module, _ = _load_metrics_modules(monkeypatch, prometheus_client_module=_fake_prometheus_client_module())
+
+    gauge = prometheus_module.accounts_available
+    assert gauge is not None
+    assert gauge.name == "codex_lb_accounts_available"
+    assert gauge.labelnames == ()
+    assert gauge.multiprocess_mode == "livemostrecent"
+
+
 def test_cap_partition_replicas_gauge_has_no_multiprocess_mode_in_single_process(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

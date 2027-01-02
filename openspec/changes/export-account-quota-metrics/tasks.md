@@ -1,0 +1,5 @@
+- [x] 1.1 Declare both gauges in `app/core/metrics/prometheus.py`.
+- [x] 1.2 Add `publish_account_quota_metrics()` and call it from `AccountPoolMetricsScheduler`.
+- [x] 1.3 Test windows, weekly-only plans, elapsed windows, removed series and failure isolation in `tests/unit/test_account_quota_metrics.py`.
+- [x] 1.4 Document the gauges in `docs/metrics.md`.
+- [x] 1.5 Lint, type check and strict OpenSpec validation.

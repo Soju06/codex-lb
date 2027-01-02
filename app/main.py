@@ -93,6 +93,7 @@ from app.db.session import (
 )
 from app.modules.accounts import api as accounts_api
 from app.modules.accounts.deletion import build_account_deletion_scheduler
+from app.modules.accounts.pool_metrics_scheduler import build_account_pool_metrics_scheduler
 from app.modules.accounts.repository import AccountsRepository
 from app.modules.accounts.usage_rollup_scheduler import build_account_usage_rollup_scheduler
 from app.modules.api_keys import api as api_keys_api
@@ -862,6 +863,7 @@ async def lifespan(app: FastAPI):
     account_deletion_scheduler = build_account_deletion_scheduler()
     data_retention_scheduler = build_data_retention_scheduler()
     telemetry_scheduler = build_telemetry_scheduler()
+    account_pool_metrics_scheduler = build_account_pool_metrics_scheduler()
     # Hold the instance: this lifespan owns it (and keeps it strongly rooted)
     # even if a nested lifespan on another loop replaces the module-global
     # singleton in the meantime; shutdown below stops exactly this instance.
@@ -881,6 +883,7 @@ async def lifespan(app: FastAPI):
     await account_deletion_scheduler.start()
     await data_retention_scheduler.start()
     await telemetry_scheduler.start()
+    await account_pool_metrics_scheduler.start()
     if settings.metrics_enabled and PROMETHEUS_AVAILABLE:
         from app.core.server import SignalNeutralServer
 
@@ -1142,6 +1145,7 @@ async def lifespan(app: FastAPI):
         await account_deletion_scheduler.stop()
         await data_retention_scheduler.stop()
         await telemetry_scheduler.stop()
+        await account_pool_metrics_scheduler.stop()
         # Release the scheduler leader lease only after every leader-gated
         # scheduler has stopped so no local tick re-acquires it; followers can
         # then take over immediately instead of waiting out the lease TTL.

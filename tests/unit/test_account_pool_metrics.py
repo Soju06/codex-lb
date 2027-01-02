@@ -201,6 +201,24 @@ async def test_failed_update_keeps_last_values_and_the_loop_recovers(
     await _wait_until(lambda: available.value == 2)
 
 
+async def test_failed_availability_count_changes_neither_gauge(
+    db_setup, gauges: tuple[_FakeGauge, _FakeGauge], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    total, available = gauges
+    await _insert(_account("acc-1", AccountStatus.ACTIVE))
+    await publish_account_pool_metrics()
+    await _insert(_account("acc-2", AccountStatus.ACTIVE))
+
+    def _fail() -> Any:
+        raise RuntimeError("key file unreadable")
+
+    monkeypatch.setattr(pool_metrics, "TokenEncryptor", _fail)
+    with pytest.raises(RuntimeError, match="key file unreadable"):
+        await publish_account_pool_metrics()
+
+    assert (available.value, total.children["active"].value) == (1, 1)
+
+
 @pytest.mark.parametrize(
     ("metrics_enabled", "client_installed"), [(False, True), (True, False)], ids=["metrics-off", "no-client"]
 )

@@ -43,6 +43,17 @@ spec:
           annotations:
             summary: "codex-lb high p99 latency"
             description: "p99 request latency is above 10 seconds"
+        - alert: CodexLBNoAvailableAccounts
+          expr: |
+            max by (namespace, job) (codex_lb_accounts_available) == 0
+            and
+            max by (namespace, job) (codex_lb_accounts_total) > 0
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: "codex-lb has no available accounts"
+            description: "Accounts are configured, but none has been eligible for routing for 5 minutes"
         - alert: CodexLBPodDown
           expr: |
             kube_statefulset_status_replicas_ready{statefulset="{{ include "codex-lb.workloadName" . }}"}

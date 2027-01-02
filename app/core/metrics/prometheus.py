@@ -133,6 +133,13 @@ if PROMETHEUS_AVAILABLE:
         registry=REGISTRY,
         **({"multiprocess_mode": "liveall"} if MULTIPROCESS_MODE else {}),
     )
+    accounts_available = Gauge(
+        "codex_lb_accounts_available",
+        "Accounts eligible for routing by status and token expiry",
+        registry=REGISTRY,
+        # Every worker reports the same shared pool, so one live value is the count.
+        **({"multiprocess_mode": "livemostrecent"} if MULTIPROCESS_MODE else {}),
+    )
     bridge_instance_mismatch_total = Counter(
         "codex_lb_bridge_instance_mismatch_total",
         "Total bridge instance mismatches handled via graceful fallback",
@@ -489,6 +496,7 @@ else:
     rate_limit_hits_total: CounterLike | None = None
     circuit_breaker_state: GaugeLike | None = None
     accounts_total: GaugeLike | None = None
+    accounts_available: GaugeLike | None = None
     bridge_instance_mismatch_total: CounterLike | None = None
     prompt_cache_key_derivation_total: CounterLike | None = None
     bridge_prompt_cache_locality_miss_total: CounterLike | None = None
@@ -560,6 +568,7 @@ __all__ = [
     "account_lease_acquired_total",
     "account_lease_released_total",
     "account_lease_stale_reclaimed_total",
+    "accounts_available",
     "accounts_total",
     "api_key_fair_share_rejections_total",
     "bridge_instance_mismatch_total",

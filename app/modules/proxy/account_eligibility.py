@@ -88,6 +88,27 @@ def reauth_account_is_routing_blocked(
     )
 
 
+def account_is_routing_eligible(
+    status: AccountStatus,
+    deactivation_reason: str | None,
+    encrypted_access_token: bytes | None,
+    encryptor: TokenEncryptor,
+    *,
+    now: float,
+) -> bool:
+    """Return whether stored state alone lets an account take new requests.
+
+    Covers status, a blocking re-auth reason and known token expiry. Quota,
+    cooldown, concurrency and request-specific filters are left to selection.
+    """
+    if status not in ROUTABLE_STATUSES or reauth_reason_blocks_routing(deactivation_reason):
+        return False
+    if status != AccountStatus.REAUTH_REQUIRED:
+        return True
+    expires_at = stored_access_token_expires_at(encrypted_access_token, encryptor)
+    return not reauth_access_token_is_expired(status, expires_at, now=now)
+
+
 def all_accounts_require_reauthentication(
     accounts: Collection[Account],
     encryptor: TokenEncryptor,

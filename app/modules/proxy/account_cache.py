@@ -321,7 +321,7 @@ class RoutingAvailabilityCache:
                                 self._advance_block_generation(account_id)
                             elif status != AccountStatus.REAUTH_REQUIRED:
                                 self._advance_repair_generation(account_id)
-                            _publish_account_status_counts(snapshot)
+                            publish_account_status_counts(snapshot)
                 if sql_error is not None:
                     await wait_on_shared_future(close_task)
                     raise sql_error
@@ -448,7 +448,7 @@ class RoutingAvailabilityCache:
                     not was_blocking or old_status != new_status or old_reason != new_reason or creds_changed
                 ):
                     self._advance_block_generation(account_id)
-            _publish_account_status_counts(snapshot)
+            publish_account_status_counts(snapshot)
 
     def reset(self) -> None:
         """Drop all state (snapshot back to unseeded). Test isolation helper."""
@@ -462,7 +462,7 @@ class RoutingAvailabilityCache:
         self._pending_persist_marks.clear()
 
 
-def _publish_account_status_counts(snapshot: Mapping[str, AccountStatus]) -> None:
+def publish_account_status_counts(snapshot: Mapping[str, AccountStatus]) -> None:
     """Set ``codex_lb_accounts_total{status}`` from a committed-status snapshot.
 
     Every ``AccountStatus`` gets a sample, so a status that empties reports 0

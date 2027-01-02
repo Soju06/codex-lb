@@ -2,4 +2,4 @@
 - [x] 1.2 Show the badge in `api-key-table.tsx` and add the labels to all locales.
 - [x] 1.3 Test thresholds, precedence, elapsed windows and disabled keys.
 - [x] 1.4 Frontend lint, type check, tests and strict OpenSpec validation.
-- [ ] 1.5 Add before/after screenshots to the PR.
+- [x] 1.5 Add before/after screenshots to the PR.

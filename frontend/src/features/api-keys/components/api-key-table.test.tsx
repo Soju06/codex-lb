@@ -82,6 +82,29 @@ describe("ApiKeyTable", () => {
     }
   });
 
+  it("marks active keys that are near or at a limit", () => {
+    const resetAt = new Date(Date.now() + 60 * 60 * 1000).toISOString();
+    const limit = { ...createApiKey().limits[0], resetAt };
+    const keyAt = (id: string, currentValue: number, isActive = true) =>
+      createApiKey({ id, name: id, isActive, limits: [{ ...limit, maxValue: 100, currentValue }] });
+    renderWithProviders(
+      <ApiKeyTable
+        keys={[keyAt("roomy", 50), keyAt("close", 95), keyAt("full", 100), keyAt("off", 100, false)]}
+        busy={false}
+        onEdit={vi.fn()}
+        onDelete={vi.fn()}
+        onRegenerate={vi.fn()}
+      />,
+    );
+
+    const row = (name: string) => within(screen.getByText(name).closest("tr")!);
+    expect(row("close").getByText("Near limit")).toBeInTheDocument();
+    expect(row("full").getByText("Limit reached")).toBeInTheDocument();
+    for (const name of ["roomy", "off"]) {
+      expect(row(name).queryByText(/near limit|limit reached/i)).not.toBeInTheDocument();
+    }
+  });
+
   it("renders traffic class labels in the traffic column", () => {
     const keys = [
       createApiKey({ id: "foreground-key", trafficClass: "foreground" }),

@@ -19,8 +19,10 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
+import { getLimitUsageState } from "@/features/api-keys/limit-usage";
 import type { ApiKey, LimitRule, LimitType } from "@/features/api-keys/schemas";
 import { useDateDisplayFormatStore, type DateDisplayFormat } from "@/hooks/use-date-format";
+import { cn } from "@/lib/utils";
 import { formatCompactNumber, formatCurrency, formatTimeLong } from "@/utils/formatters";
 
 function formatExpiry(value: string | null, neverLabel: string, displayFormat: DateDisplayFormat): string {
@@ -128,6 +130,7 @@ export function ApiKeyTable({ keys, busy, onEdit, onDelete, onRegenerate }: ApiK
         {keys.map((apiKey) => {
           const models = apiKey.allowedModels?.join(", ") || t("common.options.all");
           const trafficClass = apiKey.trafficClass === "opportunistic" ? t("common.traffic.opportunistic") : t("common.traffic.foreground");
+          const limitState = apiKey.isActive ? getLimitUsageState(apiKey.limits) : null;
 
           return (
             <TableRow key={apiKey.id}>
@@ -136,7 +139,14 @@ export function ApiKeyTable({ keys, busy, onEdit, onDelete, onRegenerate }: ApiK
               <TableCell className="truncate">{models}</TableCell>
               <TableCell className="truncate text-xs tabular-nums">{trafficClass}</TableCell>
               <TableCell className="text-xs tabular-nums leading-tight whitespace-normal">{getUsageValue(apiKey, t)}</TableCell>
-              <TableCell className="text-xs tabular-nums leading-tight whitespace-normal">{getLimitValue(apiKey, t)}</TableCell>
+              <TableCell className="text-xs tabular-nums leading-tight whitespace-normal">
+                {getLimitValue(apiKey, t)}
+                {limitState ? (
+                  <Badge className={cn("mt-1 flex text-white", limitState === "reached" ? "bg-red-600" : "bg-orange-700")}>
+                    {limitState === "reached" ? t("apiKeys.table.limitReached") : t("apiKeys.table.nearLimit")}
+                  </Badge>
+                ) : null}
+              </TableCell>
               <TableCell className="truncate text-xs text-muted-foreground">{formatExpiry(apiKey.expiresAt, t("common.time.never"), dateDisplayFormat)}</TableCell>
               <TableCell>
                 <Badge className={apiKey.isActive ? "bg-emerald-500 text-white" : "bg-zinc-500 text-white"}>
